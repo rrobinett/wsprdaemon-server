@@ -82,3 +82,90 @@ grid = "EM38ww"
 antenna = ""
 receiver_chain = ""
 coherence_group = ""
+
+# Added 2026-11-30 (survey section 6.2 A): reporter ids that send CODAR or HFDL arrivals but had no
+# row.  Grid6 from fleet.station_map (exact reporter match; AB4EJ spells a site the map
+# keys under AB4EJ-RX888).  host_id and radiod_id stay empty: a shared radiod_id would stop
+# _at_radiod relabelling.  KFS-MAIN and KFS/MAIN get NO row: Michael ruled them transporters to
+# KFS-OMNI on 2026-11-13 (transporters.toml); a row would make them a second station.
+
+[[receiver]]
+reporter_id = "AB4EJ"
+host_id = ""
+radiod_id = ""
+grid = "EM63fj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "AB4EJ-RX888"
+host_id = ""
+radiod_id = ""
+grid = "EM63fj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "AC0G/B1B"
+host_id = ""
+radiod_id = ""
+grid = "EM38ww"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "AC0G/S"
+host_id = ""
+radiod_id = ""
+grid = "EM38ww"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "AC1SN"
+host_id = ""
+radiod_id = ""
+grid = "FN42hn"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KJ6MKI"
+host_id = ""
+radiod_id = ""
+grid = "CM88oi"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KPH2"
+host_id = ""
+radiod_id = ""
+grid = "CM88mc"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "N8UR-SIGMOND"
+host_id = ""
+radiod_id = ""
+grid = "EM79vr"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "W0WWV"
+host_id = ""
+radiod_id = ""
+grid = "DN70mq"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
