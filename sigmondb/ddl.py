@@ -211,7 +211,7 @@ _SPEC = {
         cols=[
             ("time", "DateTime64(3)"), ("reporter_id", "String"), ("band", LC),
             ("freq_hz", "Float64"), ("direction", LC), ("gs_id", "UInt16"),
-            ("ac_icao", "String"), ("pdu_type", LC), ("slot", LC),
+            ("ac_icao", "String"), ("lpdu_seq", "UInt8"), ("pdu_type", LC), ("slot", LC),
             ("bit_rate", "UInt16"), ("sig_level_db", "Float32"),
             ("noise_level_db", "Float32"), ("freq_skew_hz", "Float32"),
             ("lat", NF64), ("lon", NF64), ("alt_ft", NF32),
@@ -219,7 +219,7 @@ _SPEC = {
             ("detector_version", LC), ("schema_version", "UInt16"),
         ] + ENGINEERING + RECEIVED,
         part="toYYYYMM(time)",
-        order="reporter_id, gs_id, freq_hz, time",
+        order="reporter_id, gs_id, freq_hz, time, lpdu_seq",
     ),
     "hfdl_heard": dict(
         cols=[

@@ -2421,7 +2421,8 @@ def main():
                             'status/ peer subdir '
                             '(also honors WSPRDAEMON_INGEST_STATUS=1 env var)')
     parser.add_argument('--ingest-chirp', action='store_true',
-                       help='Enable sigmondb.{arrival,capture,station_drift} ingestion from the '
+                       help='Enable sigmondb ingestion of the chirp/ tables (arrival, capture, station_drift, '
+                            'sweep, scout_dwell, hfdl_frame, hfdl_heard, hfdl_listen) from the '
                             'chirp/ peer subdir '
                             '(also honors WSPRDAEMON_INGEST_CHIRP=1 env var)')
     parser.add_argument('--ingest-psk', action='store_true',

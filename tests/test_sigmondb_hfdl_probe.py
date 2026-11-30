@@ -14,7 +14,7 @@ RX = datetime(2026, 11, 29, 1, 0, 0)
 NAMES = {
     "hfdl_frame": [
         "time", "reporter_id", "band", "freq_hz", "direction", "gs_id", "ac_icao",
-        "pdu_type", "slot", "bit_rate", "sig_level_db", "noise_level_db", "freq_skew_hz",
+        "lpdu_seq", "pdu_type", "slot", "bit_rate", "sig_level_db", "noise_level_db", "freq_skew_hz",
         "lat", "lon", "alt_ft", "pos_time", "detector_version", "schema_version"],
     "hfdl_heard": [
         "time", "reporter_id", "ac_icao", "lat", "lon", "pos_time", "gs_id", "freq_hz",
@@ -26,7 +26,7 @@ NAMES = {
 
 FRAME = dict(
     time="2026-11-29T00:03:00.302603Z", reporter_id="AC0G/S", band="hfdl_8", freq_hz=8912000.0,
-    direction="squitter", gs_id=7, ac_icao="", pdu_type="squitter", slot="a", bit_rate=300,
+    direction="squitter", gs_id=7, ac_icao="", lpdu_seq=0, pdu_type="squitter", slot="a", bit_rate=300,
     sig_level_db=-40.5, noise_level_db=-60.0, freq_skew_hz=1.5, lat=None, lon=None,
     alt_ft=None, pos_time=None, detector_version="hfdl-probe-1", schema_version=1)
 HEARD = dict(
@@ -58,6 +58,14 @@ def test_frame_row_round_trip():
         assert out[cols.index(c)] is None
     assert out[cols.index("time")] == datetime(2026, 11, 29, 0, 3, 0, 302603)
     assert out[cols.index("received_at")] == RX
+
+
+def test_frame_lpdu_seq_round_trip_and_order_key():
+    out = _row("hfdl_frame", dict(FRAME, lpdu_seq=2))
+    cols = list(ddl.COLUMNS["hfdl_frame"])
+    assert out[cols.index("lpdu_seq")] == 2
+    assert cols.index("lpdu_seq") == cols.index("ac_icao") + 1
+    assert "ORDER BY (reporter_id, gs_id, freq_hz, time, lpdu_seq)" in ddl.TABLES["hfdl_frame"]
 
 
 def test_heard_row_round_trip():

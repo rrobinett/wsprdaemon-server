@@ -309,6 +309,7 @@ CREATE TABLE IF NOT EXISTS sigmondb.hfdl_frame
     `direction` LowCardinality(String) CODEC(ZSTD(3)),
     `gs_id` UInt16 CODEC(ZSTD(3)),
     `ac_icao` String CODEC(ZSTD(3)),
+    `lpdu_seq` UInt8 CODEC(ZSTD(3)),
     `pdu_type` LowCardinality(String) CODEC(ZSTD(3)),
     `slot` LowCardinality(String) CODEC(ZSTD(3)),
     `bit_rate` UInt16 CODEC(ZSTD(3)),
@@ -327,7 +328,7 @@ CREATE TABLE IF NOT EXISTS sigmondb.hfdl_frame
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(time)
-ORDER BY (reporter_id, gs_id, freq_hz, time);
+ORDER BY (reporter_id, gs_id, freq_hz, time, lpdu_seq);
 
 CREATE TABLE IF NOT EXISTS sigmondb.hfdl_heard
 (
