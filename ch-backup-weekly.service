@@ -9,4 +9,5 @@ User=root
 ExecStart=/usr/local/sbin/ch-backup-all --local
 StandardOutput=append:/var/log/wsprdaemon/ch-backup-weekly.log
 StandardError=append:/var/log/wsprdaemon/ch-backup-weekly.log
-TimeoutStartSec=6h
+# ~630 GB to the USB archive drive took over 6 h on 2026-11-29; leave room for growth.
+TimeoutStartSec=24h

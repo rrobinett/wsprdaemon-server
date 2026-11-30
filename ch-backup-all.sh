@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-VERSION="3.15.0"
+VERSION="3.16.0"
 CH_CONF="/etc/wsprdaemon/clickhouse.conf"
 STATE_FILE_NAME="backup-state.tsv"
 
@@ -90,6 +90,10 @@ find_backup_dir() {
     echo "${best%/}"
 }
 
+# Smallest table first.  The station tables (wsprdaemon.spots, psk.spots, sigmondb.*, fleet.*)
+# are small and kept nowhere else; the two big rx mirrors (pskreporter.rx, wspr.rx) can be
+# fetched again.  Largest-first let the 2026-11-29 run spend its whole timeout on the mirrors
+# and never reach the station tables.
 get_current_sizes() {
     ch_query "
         SELECT t.database, t.name, t.total_rows,
@@ -102,7 +106,7 @@ get_current_sizes() {
         ) p ON p.database = t.database AND p.table = t.name
         WHERE t.database NOT IN ('system','information_schema','INFORMATION_SCHEMA')
           AND t.engine NOT LIKE '%View%'
-        ORDER BY estimated_bytes DESC
+        ORDER BY estimated_bytes ASC
         FORMAT TSV"
 }
 
