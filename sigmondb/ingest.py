@@ -17,7 +17,8 @@ from sigmondb.rows import DATETIME_KEYS
 
 log = logging.getLogger(__name__)
 
-CHIRP_TABLES = ("arrival", "capture", "station_drift", "sweep", "scout_dwell")
+CHIRP_TABLES = ("arrival", "capture", "station_drift", "sweep", "scout_dwell",
+                "hfdl_frame", "hfdl_heard", "hfdl_listen")
 
 
 def _naive_utc(v):
@@ -28,6 +29,10 @@ def _naive_utc(v):
     if v.tzinfo is not None:
         v = v.astimezone(timezone.utc).replace(tzinfo=None)
     return v
+
+
+def _nullable_datetime(typ):
+    return typ.startswith("Nullable(DateTime")
 
 
 def _callsign(reporter):
@@ -111,7 +116,7 @@ def chirp_row(table, row, *, received_at, fallback_reporter, warned=None):
                 v = int(v) if isinstance(v, bool) else v
             elif c == "expected":
                 v = ({str(k): float(x) for k, x in v.items()} if isinstance(v, dict) else {})
-            elif c in DATETIME_KEYS and v is not None:
+            elif (c in DATETIME_KEYS or _nullable_datetime(typ)) and v is not None:
                 v = _naive_utc(v)
         except (TypeError, ValueError, AttributeError, OverflowError) as e:
             raise ValueError("%s: %s" % (c, e)) from e
@@ -120,7 +125,8 @@ def chirp_row(table, row, *, received_at, fallback_reporter, warned=None):
                 v = ""
             else:
                 raise ValueError("%s is None" % c)
-        if v is not None and c not in ("engineering", "expected") and c not in DATETIME_KEYS:
+        if (v is not None and c not in ("engineering", "expected")
+                and c not in DATETIME_KEYS and not _nullable_datetime(typ)):
             try:
                 v = _check(typ, v)
             except (TypeError, ValueError, OverflowError) as e:

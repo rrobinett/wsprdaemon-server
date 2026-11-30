@@ -300,6 +300,77 @@ ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(time)
 ORDER BY (reporter_id, view, centre_hz, time, detector_version);
 
+CREATE TABLE IF NOT EXISTS sigmondb.hfdl_frame
+(
+    `time` DateTime64(3) CODEC(Delta(8), ZSTD(3)),
+    `reporter_id` String CODEC(ZSTD(3)),
+    `band` LowCardinality(String) CODEC(ZSTD(3)),
+    `freq_hz` Float64 CODEC(ZSTD(3)),
+    `direction` LowCardinality(String) CODEC(ZSTD(3)),
+    `gs_id` UInt16 CODEC(ZSTD(3)),
+    `ac_icao` String CODEC(ZSTD(3)),
+    `pdu_type` LowCardinality(String) CODEC(ZSTD(3)),
+    `slot` LowCardinality(String) CODEC(ZSTD(3)),
+    `bit_rate` UInt16 CODEC(ZSTD(3)),
+    `sig_level_db` Float32 CODEC(ZSTD(3)),
+    `noise_level_db` Float32 CODEC(ZSTD(3)),
+    `freq_skew_hz` Float32 CODEC(ZSTD(3)),
+    `lat` Nullable(Float64) CODEC(ZSTD(3)),
+    `lon` Nullable(Float64) CODEC(ZSTD(3)),
+    `alt_ft` Nullable(Float32) CODEC(ZSTD(3)),
+    `pos_time` Nullable(DateTime64(3)) CODEC(ZSTD(3)),
+    `detector_version` LowCardinality(String) CODEC(ZSTD(3)),
+    `schema_version` UInt16 CODEC(ZSTD(3)),
+    `engineering` Map(String, String),
+    `received_at` Nullable(DateTime) CODEC(ZSTD(3)),
+    `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(time)
+ORDER BY (reporter_id, gs_id, freq_hz, time);
+
+CREATE TABLE IF NOT EXISTS sigmondb.hfdl_heard
+(
+    `time` DateTime64(3) CODEC(Delta(8), ZSTD(3)),
+    `reporter_id` String CODEC(ZSTD(3)),
+    `ac_icao` String CODEC(ZSTD(3)),
+    `lat` Nullable(Float64) CODEC(ZSTD(3)),
+    `lon` Nullable(Float64) CODEC(ZSTD(3)),
+    `pos_time` Nullable(DateTime64(3)) CODEC(ZSTD(3)),
+    `gs_id` UInt16 CODEC(ZSTD(3)),
+    `freq_hz` Float64 CODEC(ZSTD(3)),
+    `heard` UInt8 CODEC(ZSTD(3)),
+    `report_freq_hz` Float64 CODEC(ZSTD(3)),
+    `detector_version` LowCardinality(String) CODEC(ZSTD(3)),
+    `schema_version` UInt16 CODEC(ZSTD(3)),
+    `engineering` Map(String, String),
+    `received_at` Nullable(DateTime) CODEC(ZSTD(3)),
+    `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(time)
+ORDER BY (ac_icao, time, gs_id, freq_hz, reporter_id);
+
+CREATE TABLE IF NOT EXISTS sigmondb.hfdl_listen
+(
+    `time` DateTime64(3) CODEC(Delta(8), ZSTD(3)),
+    `reporter_id` String CODEC(ZSTD(3)),
+    `band` LowCardinality(String) CODEC(ZSTD(3)),
+    `span_s` UInt16 CODEC(ZSTD(3)),
+    `covered_s` Float32 CODEC(ZSTD(3)),
+    `frames` UInt32 CODEC(ZSTD(3)),
+    `squitters` UInt32 CODEC(ZSTD(3)),
+    `aircraft_frames` UInt32 CODEC(ZSTD(3)),
+    `detector_version` LowCardinality(String) CODEC(ZSTD(3)),
+    `schema_version` UInt16 CODEC(ZSTD(3)),
+    `engineering` Map(String, String),
+    `received_at` Nullable(DateTime) CODEC(ZSTD(3)),
+    `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(time)
+ORDER BY (reporter_id, band, time);
+
 CREATE TABLE IF NOT EXISTS sigmondb.chirp
 (
     `chirp_id` String CODEC(ZSTD(3)),

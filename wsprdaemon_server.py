@@ -56,8 +56,8 @@ DEFAULT_CONFIG = {
     'status_subdir': 'status',
     'max_status_per_insert': 50000,
     'batch_flush_status': 5000,
-    # sigmondb.{arrival,capture,station_drift} ingestion (chirp/ peer subdir): off by
-    # default, like psk and status.
+    # sigmondb.{arrival,capture,station_drift,sweep,scout_dwell,hfdl_frame,hfdl_heard,
+    # hfdl_listen} ingestion (chirp/ peer subdir): off by default, like psk and status.
     # Flip via env WSPRDAEMON_INGEST_CHIRP=1 or --ingest-chirp.
     'ingest_chirp': False,
     'chirp_subdir': 'chirp',

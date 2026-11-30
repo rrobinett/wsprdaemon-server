@@ -205,6 +205,43 @@ _SPEC = {
         part="toYYYYMM(time)",
         order="reporter_id, view, centre_hz, time, detector_version",
     ),
+    # HFDL propagation rows from a station's hfdl-recorder probe: one row per frame,
+    # one per (aircraft report, listed frequency), one per 10-minute listening span.
+    "hfdl_frame": dict(
+        cols=[
+            ("time", "DateTime64(3)"), ("reporter_id", "String"), ("band", LC),
+            ("freq_hz", "Float64"), ("direction", LC), ("gs_id", "UInt16"),
+            ("ac_icao", "String"), ("pdu_type", LC), ("slot", LC),
+            ("bit_rate", "UInt16"), ("sig_level_db", "Float32"),
+            ("noise_level_db", "Float32"), ("freq_skew_hz", "Float32"),
+            ("lat", NF64), ("lon", NF64), ("alt_ft", NF32),
+            ("pos_time", "Nullable(DateTime64(3))"),
+            ("detector_version", LC), ("schema_version", "UInt16"),
+        ] + ENGINEERING + RECEIVED,
+        part="toYYYYMM(time)",
+        order="reporter_id, gs_id, freq_hz, time",
+    ),
+    "hfdl_heard": dict(
+        cols=[
+            ("time", "DateTime64(3)"), ("reporter_id", "String"), ("ac_icao", "String"),
+            ("lat", NF64), ("lon", NF64), ("pos_time", "Nullable(DateTime64(3))"),
+            ("gs_id", "UInt16"), ("freq_hz", "Float64"), ("heard", "UInt8"),
+            ("report_freq_hz", "Float64"),
+            ("detector_version", LC), ("schema_version", "UInt16"),
+        ] + ENGINEERING + RECEIVED,
+        part="toYYYYMM(time)",
+        order="ac_icao, time, gs_id, freq_hz, reporter_id",
+    ),
+    "hfdl_listen": dict(
+        cols=[
+            ("time", "DateTime64(3)"), ("reporter_id", "String"), ("band", LC),
+            ("span_s", "UInt16"), ("covered_s", "Float32"), ("frames", "UInt32"),
+            ("squitters", "UInt32"), ("aircraft_frames", "UInt32"),
+            ("detector_version", LC), ("schema_version", "UInt16"),
+        ] + ENGINEERING + RECEIVED,
+        part="toYYYYMM(time)",
+        order="reporter_id, band, time",
+    ),
     # Chirp lifecycle.  Written by seeding and the chirp-state job, never by `load`.
     "chirp": dict(
         cols=[
