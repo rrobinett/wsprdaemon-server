@@ -621,12 +621,14 @@ def cmd_publish(a):
               file=sys.stderr)
         return 2
     built_at = publish.now_utc()
-    tables = publish.build_all(publish.read_source(connect(a.conf)), built_at)
+    window = publish.history_window(built_at, a.history_lookback_h, a.history_from)
+    tables = publish.build_all(publish.read_source(connect(a.conf), window=window), built_at)
     fails = publish.publish(tables, hosts, user, password, timeout=a.timeout,
-                            out=lambda s: print(s, flush=True))
+                            out=lambda s: print(s, flush=True), history_days=window["days"],
+                            retention_days=a.history_retention_days, now=built_at)
     if fails:
         print("publish: %d of %d host+table replacements FAILED"
-              % (len(fails), len(hosts) * len(publish.TABLES)), file=sys.stderr)
+              % (len(fails), len(hosts) * len(publish.ALL_TABLES)), file=sys.stderr)
         return 1
     return 0
 
@@ -847,6 +849,14 @@ def _grid6(text):
     return g[:2].upper() + g[2:4] + g[4:].lower()
 
 
+def _utc_day(text):
+    """argparse type: a UTC day YYYY-MM-DD, as the unix seconds of its start."""
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        raise argparse.ArgumentTypeError("want a UTC day YYYY-MM-DD, got %r" % text) from None
+
+
 def _utc_hour(text):
     """argparse type: a UTC hour, 0-23."""
     try:
@@ -993,6 +1003,14 @@ def build_parser():
                             "host in CH_PUB_HOSTS")
     s.add_argument("--conf", default=DEFAULT_CONF, help="this host's sigmondb credentials")
     s.add_argument("--timeout", type=float, default=30.0, help="seconds per HTTP request")
+    s.add_argument("--history-lookback-h", type=float, default=6.0,
+                   help="the history tables (heard_path_hourly, heard_listen_hourly) rebuild "
+                        "every UTC day from the one holding now minus this many hours "
+                        "(default 6)")
+    s.add_argument("--history-from", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="backfill: rebuild the history tables from this UTC day on")
+    s.add_argument("--history-retention-days", type=int, default=365,
+                   help="drop history days older than this (default 365)")
     s.set_defaults(fn=cmd_publish)
     s = sub.add_parser("set-aside",
                        help="keep a reporter's rows in a UTC window out of every product; "

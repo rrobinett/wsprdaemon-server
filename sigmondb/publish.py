@@ -62,6 +62,41 @@ in place and never stops the core tables.
 
 t3_calibration: no source yet; published EMPTY with its schema so clients see a valid table.
 
+HISTORY TABLES.  heard_path_hourly and heard_listen_hourly differ from every table above:
+  they keep history.  A modeller trains on months, and the whole-table swap above keeps only
+  what one build reads (the last 24 h or 7 d).  So the publisher never swaps these two whole.
+  Each run rebuilds a window of COMPLETED UTC hours, from the start of the UTC day that holds
+  (now - lookback) to the start of the current hour, and puts each UTC day of that window in
+  place with one ALTER TABLE ... REPLACE PARTITION (the tables partition by UTC day): the rows
+  go first into <t>__stage, then each day of the window swaps in whole.  A day of the window
+  with no rows has its partition dropped.  So a re-run for an hour replaces that hour's rows and
+  never doubles them, late uploads land on the next run inside the lookback, and a reader never
+  sees a half-replaced day.  Days outside the window stay as they were.  After the swap the
+  publisher drops every day older than the retention (default 365 days).  CREATE TABLE IF NOT
+  EXISTS makes the table on first use; a later schema change needs a hand migration (the stage
+  takes the code's schema, so REPLACE PARTITION refuses a mismatch loudly).  Backfill with a
+  wider window (cli publish --history-from).
+
+heard_path_hourly: HFDL paths heard, one row per (hour, kind, transmitter end, receiver end,
+  frequency); n counts the paths that hour.  Three kinds:
+  air_to_station  hfdl_frame air_to_ground rows with a position: aircraft -> our station.
+  gs_to_station   hfdl_frame squitter and ground_to_air rows: ground station -> our station.
+  gs_to_air       hfdl_heard rows with heard = 1 (an aircraft's Frequency data report says it
+                  hears that ground station on that frequency): ground station -> aircraft.
+                  DEDUPLICATED: several stations decode one report, and it counts once, on the
+                  key (ac_icao, pos_time or else time, gs_id, freq_hz); a row without an ICAO
+                  address dedupes only within its reporter.
+  PRIVACY.  Our stations appear only at their grid6 centre (build_index), with reporter_id and
+  grid6 as in receivers.  An aircraft appears only as a position rounded to 0.1 degree; no ICAO
+  address, flight, registration or message text leaves wd30 (the raw tables keep the ICAO).
+  A ground station sits at its published transmitter position, tx_id "hfdl:<gs_id>".
+  snr_med (dB, signal minus noise level) exists only for frames our stations decoded.
+  distance_km and the midpoint follow the published (rounded) ends.
+
+heard_listen_hourly: per reporter (grid6), HFDL band and hour, from hfdl_listen: covered
+  seconds and frame counts, so a reader can tell "not listening" from "listened, heard
+  nothing".  Join it to heard_path_hourly on (rx_id, band, hour_utc).
+
 The publisher's credentials come from the environment (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed from
 every message this module prints or returns.
@@ -83,6 +118,11 @@ from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 DATABASE = "sigmondb_public"
 TABLES = ("transmitter_offsets", "trust", "receivers", "transmitters", "groups", "heard",
           "t3_calibration", "ionosphere_hourly", "chirps", "chirp_reject_local", "chirp_menu")
+# Kept by UTC day, never swapped whole: replace_days(), and the module docstring.
+HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
+ALL_TABLES = TABLES + HISTORY_TABLES
+HISTORY_LOOKBACK_H = 6
+HISTORY_RETENTION_DAYS = 365
 NF64 = "Nullable(Float64)"
 SCHEMAS = {
     "transmitter_offsets": [
@@ -142,6 +182,25 @@ SCHEMAS = {
         ("timing_value", "Float64"), ("exploration_value", "Float64"), ("cost", "Float64"),
         ("shared_t6", "UInt16"), ("expected_snr_db", NF64), ("path", "Nullable(String)"),
         ("rank_timing", "UInt16"), ("rank_explore", "UInt16"), ("built_at_utc", "Float64")],
+    "heard_path_hourly": [
+        ("hour_utc", "Float64"), ("source", "String"), ("kind", "String"),
+        ("tx_id", "String"), ("tx_lat", "Float64"), ("tx_lon", "Float64"),
+        ("rx_id", "String"), ("rx_grid6", "String"), ("rx_lat", "Float64"),
+        ("rx_lon", "Float64"), ("band", "String"), ("freq_hz", "Float64"), ("n", "UInt32"),
+        ("snr_med", NF64), ("distance_km", "Float64"), ("mid_lat", "Float64"),
+        ("mid_lon", "Float64"), ("built_at_utc", "Float64")],
+    "heard_listen_hourly": [
+        ("hour_utc", "Float64"), ("source", "String"), ("rx_id", "String"),
+        ("rx_grid6", "String"), ("rx_lat", "Float64"), ("rx_lon", "Float64"),
+        ("band", "String"), ("spans", "UInt32"), ("span_s", "UInt32"),
+        ("covered_s", "Float64"), ("frames", "UInt32"), ("squitters", "UInt32"),
+        ("aircraft_frames", "UInt32"), ("built_at_utc", "Float64")],
+}
+# The history tables' layout on the public hosts (replace_days).
+HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
+HISTORY_ORDER = {
+    "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
+    "heard_listen_hourly": "hour_utc, rx_id, band",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
@@ -200,6 +259,69 @@ AGG_QUERIES = {
         "FROM sigmondb.arrival FINAL WHERE time > now() - INTERVAL 24 HOUR AND " + _CODAR_KEPT +
         " GROUP BY reporter_id, tx_id, group_key, hour"),
 }
+
+# The HFDL aggregates for the history tables, read only for a window (history_window()):
+# name -> (columns, SQL), {since:UInt32} and {until:UInt32} unix seconds, [since, until).
+# Every row inside an active 'hfdl' or 'all' set-aside window stays out.  The ICAO address
+# serves only as the gs_to_air dedupe key and never leaves the query.
+_HFDL_WIN = ("time >= toDateTime({since:UInt32}) AND time < toDateTime({until:UInt32}) AND "
+             + not_set_aside("hfdl"))
+_HOUR = "toUInt32(toUnixTimestamp(toStartOfHour(time)))"
+HFDL_AGG_QUERIES = {
+    "hfdl_air": (
+        ("hour", "reporter_id", "band", "freq_hz", "lat", "lon", "n", "snr_med"),
+        "/* hfdl:hfdl_air */ SELECT " + _HOUR + " AS hour, reporter_id, toString(band) AS band, "
+        "freq_hz, round(assumeNotNull(lat), 1) AS rlat, round(assumeNotNull(lon), 1) AS rlon, "
+        "count() AS n, median(sig_level_db - noise_level_db) AS snr_med "
+        "FROM sigmondb.hfdl_frame FINAL WHERE direction = 'air_to_ground' "
+        "AND lat IS NOT NULL AND lon IS NOT NULL AND " + _HFDL_WIN +
+        " GROUP BY hour, reporter_id, band, freq_hz, rlat, rlon"),
+    "hfdl_gs_station": (
+        ("hour", "reporter_id", "band", "freq_hz", "gs_id", "n", "snr_med"),
+        "/* hfdl:hfdl_gs_station */ SELECT " + _HOUR + " AS hour, reporter_id, "
+        "toString(band) AS band, freq_hz, gs_id, count() AS n, "
+        "median(sig_level_db - noise_level_db) AS snr_med "
+        "FROM sigmondb.hfdl_frame FINAL WHERE direction IN ('squitter', 'ground_to_air') AND "
+        + _HFDL_WIN + " GROUP BY hour, reporter_id, band, freq_hz, gs_id"),
+    # Inner: one row per report (the dedupe key), at its earliest decode; its hour decides.
+    # The inner window opens an hour early so a report decoded on both sides of `since`
+    # still dedupes; the outer one keeps only reports first decoded inside [since, until).
+    "hfdl_gs_air": (
+        ("hour", "gs_id", "freq_hz", "lat", "lon", "n"),
+        "/* hfdl:hfdl_gs_air */ SELECT toUInt32(toUnixTimestamp(toStartOfHour(t))) AS hour, "
+        "gs_id, freq_hz, round(lat0, 1) AS rlat, round(lon0, 1) AS rlon, count() AS n FROM ("
+        "SELECT ac_icao, coalesce(pos_time, time) AS pt, gs_id, freq_hz, "
+        "if(ac_icao = '', reporter_id, '') AS anon, min(time) AS t, "
+        "argMin(assumeNotNull(lat), time) AS lat0, argMin(assumeNotNull(lon), time) AS lon0 "
+        "FROM sigmondb.hfdl_heard FINAL WHERE heard = 1 AND lat IS NOT NULL AND "
+        "lon IS NOT NULL AND time >= toDateTime({since:UInt32}) - INTERVAL 1 HOUR AND "
+        "time < toDateTime({until:UInt32}) AND " + not_set_aside("hfdl") +
+        " GROUP BY ac_icao, pt, gs_id, freq_hz, anon) "
+        "WHERE t >= toDateTime({since:UInt32}) AND t < toDateTime({until:UInt32}) "
+        "GROUP BY hour, gs_id, freq_hz, rlat, rlon"),
+    "hfdl_listen": (
+        ("hour", "reporter_id", "band", "spans", "span_s", "covered_s", "frames",
+         "squitters", "aircraft_frames"),
+        "/* hfdl:hfdl_listen */ SELECT " + _HOUR + " AS hour, reporter_id, "
+        "toString(band) AS band, count() AS spans, sum(span_s) AS span_s, "
+        "sum(covered_s) AS covered_s, sum(frames) AS frames, sum(squitters) AS squitters, "
+        "sum(aircraft_frames) AS aircraft_frames FROM sigmondb.hfdl_listen FINAL WHERE "
+        + _HFDL_WIN + " GROUP BY hour, reporter_id, band"),
+}
+
+
+def history_window(now, lookback_h=HISTORY_LOOKBACK_H, since=None):
+    """The completed hours one run rebuilds: {"since", "until", "days"}, unix seconds.
+    until is the start of the current UTC hour; since the start of the UTC day holding
+    until - lookback_h (or `since`, unix, when it is earlier: a backfill); days the start of
+    every UTC day in [since, until), each of which replace_days() puts in place whole."""
+    until = int(now // 3600) * 3600
+    start = until - int(lookback_h * 3600)
+    if since is not None:
+        start = min(start, int(since))
+    start = start // 86400 * 86400
+    return {"since": start, "until": until, "days": list(range(start, until, 86400))}
+
 
 # The channel menu's aggregates, read in the same loop with chirp_evidence.agg_params(rules)
 # as their {hours:UInt32}: the sweep and capture aggregates the chirp-state job reads, and the
@@ -624,6 +746,103 @@ def build_chirp_menu(source, built_at, out=print):
     return rows
 
 
+def _deg01(x):
+    """A position as an aircraft's leaves wd30: rounded to 0.1 degree (no -0.0)."""
+    return round(float(x), 1) + 0.0
+
+
+def _grid6_of(pos):
+    return latlon_to_grid6(pos[0], pos[1])
+
+
+def _path_row(hour, kind, tx_id, tx, rx_id, rx_grid6, rx, band, freq_hz, n, snr, built_at):
+    mid = gc_midpoint(tx[0], tx[1], rx[0], rx[1])
+    return {"hour_utc": float(hour), "source": "hfdl", "kind": kind, "tx_id": tx_id,
+            "tx_lat": float(tx[0]), "tx_lon": float(tx[1]), "rx_id": rx_id,
+            "rx_grid6": rx_grid6, "rx_lat": float(rx[0]), "rx_lon": float(rx[1]),
+            "band": band or "", "freq_hz": float(freq_hz), "n": int(n),
+            "snr_med": None if snr is None or math.isnan(float(snr)) else float(snr),
+            "distance_km": great_circle_m(tx[0], tx[1], rx[0], rx[1]) / 1000.0,
+            "mid_lat": mid[0], "mid_lon": mid[1], "built_at_utc": built_at}
+
+
+def build_heard_paths(source, built_at, out=print):
+    """heard_path_hourly rows from agg:hfdl_air, agg:hfdl_gs_station and agg:hfdl_gs_air.
+    Each output row is built from named fields only, so nothing else a source row carries
+    (an ICAO address) can reach it.  Rows that land on one key merge: n adds, snr_med is the
+    larger group's."""
+    index = build_index(source)
+    stations, txs = index["stations"], index["txs"]
+    rows, skipped = {}, 0
+
+    def gs(gs_id):
+        t = txs.get("hfdl:%d" % int(gs_id))
+        if t is None or t.get("lat") is None or t.get("lon") is None:
+            return None, None
+        return "hfdl:%d" % int(gs_id), (float(t["lat"]), float(t["lon"]))
+
+    def add(r):
+        key = (r["hour_utc"], r["kind"], r["tx_id"], r["tx_lat"], r["tx_lon"], r["rx_id"],
+               r["rx_lat"], r["rx_lon"], r["freq_hz"])
+        cur = rows.get(key)
+        if cur is None:
+            rows[key] = r
+            return
+        if r["n"] > cur["n"]:
+            cur["snr_med"] = r["snr_med"]
+        cur["n"] += r["n"]
+
+    for r in source.get("agg:hfdl_air") or ():
+        st = stations.get(r.get("reporter_id"))
+        if st is None or r.get("lat") is None or r.get("lon") is None:
+            skipped += 1
+            continue
+        add(_path_row(r["hour"], "air_to_station", "", (_deg01(r["lat"]), _deg01(r["lon"])),
+                      r["reporter_id"], _grid6_of(st), st, r.get("band"), r["freq_hz"],
+                      r["n"], r.get("snr_med"), built_at))
+    for r in source.get("agg:hfdl_gs_station") or ():
+        st = stations.get(r.get("reporter_id"))
+        tx_id, tx = gs(r["gs_id"])
+        if st is None or tx is None:
+            skipped += 1
+            continue
+        add(_path_row(r["hour"], "gs_to_station", tx_id, tx, r["reporter_id"], _grid6_of(st),
+                      st, r.get("band"), r["freq_hz"], r["n"], r.get("snr_med"), built_at))
+    for r in source.get("agg:hfdl_gs_air") or ():
+        tx_id, tx = gs(r["gs_id"])
+        if tx is None or r.get("lat") is None or r.get("lon") is None:
+            skipped += 1
+            continue
+        add(_path_row(r["hour"], "gs_to_air", tx_id, tx, "", "",
+                      (_deg01(r["lat"]), _deg01(r["lon"])), "", r["freq_hz"], r["n"], None,
+                      built_at))
+    if skipped:
+        out("heard_path_hourly: skipped %d row(s) with no station position, no ground-station "
+            "position or no aircraft position" % skipped)
+    return [rows[k] for k in sorted(rows)]
+
+
+def build_heard_listen(source, built_at, out=print):
+    """heard_listen_hourly rows from agg:hfdl_listen, each reporter at its grid6 centre."""
+    stations = build_index(source)["stations"]
+    rows, skipped = [], 0
+    for r in source.get("agg:hfdl_listen") or ():
+        st = stations.get(r.get("reporter_id"))
+        if st is None:
+            skipped += 1
+            continue
+        rows.append({"hour_utc": float(r["hour"]), "source": "hfdl",
+                     "rx_id": r["reporter_id"], "rx_grid6": _grid6_of(st),
+                     "rx_lat": float(st[0]), "rx_lon": float(st[1]), "band": r["band"] or "",
+                     "spans": int(r["spans"]), "span_s": int(r["span_s"]),
+                     "covered_s": float(r["covered_s"]), "frames": int(r["frames"]),
+                     "squitters": int(r["squitters"]),
+                     "aircraft_frames": int(r["aircraft_frames"]), "built_at_utc": built_at})
+    if skipped:
+        out("heard_listen_hourly: skipped %d row(s) with no station position" % skipped)
+    return sorted(rows, key=lambda r: (r["hour_utc"], r["rx_id"], r["band"]))
+
+
 def _optional(tables, names, build, out):
     """Run a map builder on its own.  A failure logs one line and leaves its tables OUT of
     `tables`, so publish() skips them and the public hosts keep their last copy."""
@@ -638,9 +857,10 @@ def _optional(tables, names, build, out):
 
 
 def build_all(source, built_at, out=print):
-    """{table: rows} in TABLES order.  groups, heard, ionosphere_hourly and the three chirp
+    """{table: rows} in ALL_TABLES order.  groups, heard, ionosphere_hourly and the three chirp
     tables are left out when their source or aggregate was not read or their builder fails;
-    the core tables always build."""
+    so are the two history tables (heard_path_hourly needs all three path aggregates); the
+    core tables always build."""
     core = {
         "transmitter_offsets": build_transmitter_offsets(
             source["solution"], source["transmitter"], built_at),
@@ -666,14 +886,22 @@ def build_all(source, built_at, out=print):
     if "chirp" in source and all("agg:" + n in source for n in CHIRP_AGG_NAMES):
         _optional(extra, ("chirp_menu",),
                   lambda: (build_chirp_menu(source, built_at, out),), out)
+    hfdl = ("agg:hfdl_air", "agg:hfdl_gs_station", "agg:hfdl_gs_air")
+    if all(n in source for n in hfdl):
+        _optional(extra, ("heard_path_hourly",),
+                  lambda: (build_heard_paths(source, built_at, out),), out)
+    if "agg:hfdl_listen" in source:
+        _optional(extra, ("heard_listen_hourly",),
+                  lambda: (build_heard_listen(source, built_at, out),), out)
     core.update(extra)
-    return {t: core[t] for t in TABLES if t in core}
+    return {t: core[t] for t in ALL_TABLES if t in core}
 
 
-def read_source(client, out=print):
+def read_source(client, out=print, window=None):
     """The SOURCE_COLUMNS tables from wd30's sigmondb, every table FINAL, and the aggregates
     as "agg:<name>".  A failed aggregate, or a failed read of an OPTIONAL_SOURCES table, is
-    logged and left out; the chirp aggregates take chirp_evidence.agg_params(rules)."""
+    logged and left out; the chirp aggregates take chirp_evidence.agg_params(rules).
+    With a window (history_window()), the HFDL_AGG_QUERIES run over [since, until) too."""
     log, out = out, {}
     rules = []
 
@@ -721,6 +949,14 @@ def read_source(client, out=print):
                 name, type(e).__name__, e))
             continue
         out["agg:" + name] = out_rows
+    if window is not None:
+        params = {"since": int(window["since"]), "until": int(window["until"])}
+        for name, (cols, sql) in HFDL_AGG_QUERIES.items():
+            try:
+                out["agg:" + name] = [dict(zip(cols, r)) for r in run(sql, params).result_rows]
+            except Exception as e:   # the history tables must not stop the others
+                log("agg:%s: read FAILED, history table(s) not published this run: %s: %s" % (
+                    name, type(e).__name__, e))
     return out
 
 
@@ -776,6 +1012,53 @@ def _create_sql(name, schema, database=DATABASE):
     return "CREATE TABLE %s.%s (%s) ENGINE = MergeTree ORDER BY tuple()" % (database, name, cols)
 
 
+def _history_create_sql(name, table, schema, database=DATABASE, if_not_exists=False):
+    cols = ", ".join("`%s` %s" % (c, t) for c, t in schema)
+    return "CREATE TABLE %s%s.%s (%s) ENGINE = MergeTree PARTITION BY %s ORDER BY (%s)" % (
+        "IF NOT EXISTS " if if_not_exists else "", database, name, cols, HISTORY_PARTITION,
+        HISTORY_ORDER[table])
+
+
+def partition_id(t):
+    """The UTC day of unix time t as the history tables' partition id, YYYYMMDD."""
+    return datetime.fromtimestamp(int(t), timezone.utc).strftime("%Y%m%d")
+
+
+def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, now=None,
+                 schema=None, database=DATABASE):
+    """Put each UTC day in `days` (day-start unix seconds) of a history table in place whole,
+    from `rows`, then drop the days older than retention_days.  See the module docstring.
+    Every row must fall inside one of `days`; else nothing is sent."""
+    schema = SCHEMAS[table] if schema is None else schema
+    ids = [partition_id(d) for d in days]
+    stray = [r for r in rows if partition_id(r["hour_utc"]) not in ids]
+    if stray:
+        raise ValueError("%s: %d row(s) outside the days being replaced" % (table, len(stray)))
+    data = _jsonl(rows)
+    live, stage = "%s.%s" % (database, table), "%s.%s__stage" % (database, table)
+    have = {partition_id(r["hour_utc"]) for r in rows}
+    ch.run(_history_create_sql(table, table, schema, database, if_not_exists=True))
+    ch.run("DROP TABLE IF EXISTS %s" % stage)
+    ch.run(_history_create_sql(table + "__stage", table, schema, database))
+    if rows:
+        ch.run("INSERT INTO %s FORMAT JSONEachRow" % stage, data)
+    for pid in ids:
+        if pid in have:
+            ch.run("ALTER TABLE %s REPLACE PARTITION ID '%s' FROM %s" % (live, pid, stage))
+        else:
+            ch.run("ALTER TABLE %s DROP PARTITION ID '%s'" % (live, pid))
+    ch.run("DROP TABLE %s" % stage)
+    now = now_utc() if now is None else now
+    cutoff = int(now) // 86400 * 86400 - int(retention_days) * 86400
+    old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE hour_utc < %d FORMAT TSV"
+                 % (live, cutoff))
+    for pid in sorted(p.strip() for p in old.splitlines() if p.strip()):
+        if not pid.isdigit():
+            raise PublishError("%s: unexpected partition id %r" % (table, pid[:40]))
+        ch.run("ALTER TABLE %s DROP PARTITION ID '%s'" % (live, pid))
+    return len(rows)
+
+
 def _jsonl(rows):
     return "".join(json.dumps(r, allow_nan=False, ensure_ascii=False) + "\n" for r in rows)
 
@@ -801,21 +1084,33 @@ def replace_table(ch, table, rows, schema=None, database=DATABASE):
 
 
 def publish(tables, hosts, user, password, urlopen=None, out=print, timeout=30.0,
-            names=None, schemas=None, database=DATABASE):
+            names=None, schemas=None, database=DATABASE, history_days=None,
+            retention_days=HISTORY_RETENTION_DAYS, now=None):
     """Replace every table on every host.  One line per host+table.  Returns the failures
     as (host, table, message); a failure never stops the next table or host.
-    names, schemas and database default to this module's own; fleetboard passes its."""
-    names = TABLES if names is None else names
+    names, schemas and database default to this module's own; fleetboard passes its.
+    A HISTORY_TABLES table goes through replace_days() over history_days (the window's
+    "days"); without them it is not published."""
+    names = ALL_TABLES if names is None else names
     fails = []
     for host in hosts:
         ch = ChHttp(host, user, password, timeout=timeout, urlopen=urlopen)
         for table in names:
             if table not in tables:   # not built this run: the host keeps its last copy
                 continue
+            if table in HISTORY_TABLES and history_days is None:
+                out("%s %s: no history window, not published" % (host, table))
+                continue
             try:
-                n = replace_table(ch, table, tables[table],
-                                  schema=None if schemas is None else schemas[table],
-                                  database=database)
+                if table in HISTORY_TABLES:
+                    n = replace_days(ch, table, tables[table], history_days,
+                                     retention_days=retention_days, now=now,
+                                     schema=None if schemas is None else schemas[table],
+                                     database=database)
+                else:
+                    n = replace_table(ch, table, tables[table],
+                                      schema=None if schemas is None else schemas[table],
+                                      database=database)
                 out("%s %s: %d rows" % (host, table, n))
             except Exception as e:
                 msg = ch.scrub(str(e) if isinstance(e, PublishError)
