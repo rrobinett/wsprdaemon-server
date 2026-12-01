@@ -45,14 +45,14 @@ def test_hfdl_heard_query_reads_24_h_of_hfdl_arrivals_and_honours_set_asides():
 
 def test_station_names_publish_grid6_only_and_only_the_page_sources():
     src = {"agg:station_names": [
-        dict(source="hfdl", reporter="AC0G/S", name="AC0G-B4, Iowa", grid6="en31KX"),
+        dict(source="hfdl", reporter="AC0G/S", name="AC0G-B4", grid6="en31KX"),
         dict(source="hfdl", reporter="AC0G/S", name="ZZ later", grid6="EN31kx"),
         dict(source="hfdl", reporter="K3LR/D", name="K3LR", grid6="EN91fh35"),   # grid8
         dict(source="hfdl", reporter="W1AW", name="W1AW", grid6="FN31"),         # grid4
         dict(source="wspr_spots", reporter="KFS", name="KFS", grid6="CM87ab"),
         dict(source="hfdl", reporter="", name="x", grid6="CM87ab")]}
-    rows = publish.build_station_names(src, BUILT)
-    assert rows == [{"source": "hfdl", "reporter_id": "AC0G/S", "name": "AC0G-B4, Iowa",
+    rows = publish.build_station_names(src, BUILT, out=lambda s: None)
+    assert rows == [{"source": "hfdl", "reporter_id": "AC0G/S", "name": "AC0G-B4",
                      "grid6": "EN31kx", "built_at_utc": BUILT}]
     assert {c for c, _t in publish.SCHEMAS["station_names"]} == set(rows[0])
 
@@ -93,3 +93,17 @@ def test_the_page_tables_are_snapshot_tables():
     for t in ("hfdl_heard", "station_names"):
         assert t in publish.TABLES and t not in publish.HISTORY_TABLES
         assert ("built_at_utc", "Float64") in publish.SCHEMAS[t]
+
+
+def test_station_names_drop_and_log_a_name_that_is_not_a_plain_label():
+    logs = []
+    src = {"agg:station_names": [
+        dict(source="hfdl", reporter="A", name="KFS-MAIN", grid6="CM87ab"),
+        dict(source="hfdl", reporter="B", name="<img src=x>", grid6="CM87ab"),
+        dict(source="hfdl", reporter="C", name="Home of J. Smith, 12 Elm St", grid6="CM87ab"),
+        dict(source="hfdl", reporter="D", name="X" * 33, grid6="CM87ab"),
+        dict(source="hfdl", reporter="E", name="", grid6="CM87ab"),
+        dict(source="hfdl", reporter="F", name="AC0G/S_2", grid6="CM87ab")]}
+    rows = publish.build_station_names(src, BUILT, out=logs.append)
+    assert [r["reporter_id"] for r in rows] == ["A", "F"]
+    assert logs == ["station_names: dropped 4 row(s) whose name is not a plain label"]

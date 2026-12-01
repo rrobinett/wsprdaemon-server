@@ -57,8 +57,10 @@ hfdl_heard: the live HFDL map's arrivals, one row per (reporter, HFDL ground sta
 
 station_names: each reporter's station name and grid6 square from fleet.station_map, for
   the sources a public page reads (STATION_NAME_SOURCES).  PRIVACY: grid6 only, as in
-  receivers; a value that is not a 6-character Maidenhead square stays out.  The map's
-  alias and expectation columns stay on wd30.
+  receivers; a value that is not a 6-character Maidenhead square stays out.  A name must
+  match STATION_NAME_RE (a callsign-like label, as every name on wd30 did on 2026-12-01); a
+  row whose name does not is dropped and logged, so free text never reaches the page.  The
+  map's alias and expectation columns stay on wd30.
 
 chirps: the established and dormant chirps, never HFDL.  A named chirp (tx_id present and not
   starting "cand:") publishes its position at full precision, pos_precision "full".  An
@@ -922,6 +924,7 @@ def build_heard_listen(source, built_at, out=print):
 
 
 GRID6_RE = re.compile(r"^[A-R]{2}[0-9]{2}[a-x]{2}$")
+STATION_NAME_RE = re.compile(r"^[A-Za-z0-9/_-]{1,32}$")
 
 
 def build_hfdl_heard(source, built_at):
@@ -949,10 +952,11 @@ def normal_grid6(g):
     return g if GRID6_RE.match(g) else None
 
 
-def build_station_names(source, built_at):
+def build_station_names(source, built_at, out=print):
     """station_names rows from agg:station_names: one per (source, reporter), the first by
-    (name, grid6) when the map holds several, STATION_NAME_SOURCES only, grid6 checked."""
-    best = {}
+    (name, grid6) when the map holds several, STATION_NAME_SOURCES only, grid6 and name
+    checked (STATION_NAME_RE; a failing name is dropped and counted in one log line)."""
+    best, bad = {}, 0
     rows = sorted(source.get("agg:station_names") or (),
                   key=lambda r: (str(r.get("source")), str(r.get("reporter")),
                                  str(r.get("name")), str(r.get("grid6"))))
@@ -961,8 +965,13 @@ def build_station_names(source, built_at):
         key = (str(r.get("source") or ""), str(r.get("reporter") or ""))
         if g is None or not key[1] or key[0] not in STATION_NAME_SOURCES or key in best:
             continue
+        if not STATION_NAME_RE.match(str(r.get("name") or "")):
+            bad += 1
+            continue
         best[key] = {"source": key[0], "reporter_id": key[1], "name": str(r.get("name") or ""),
                      "grid6": g, "built_at_utc": built_at}
+    if bad:
+        out("station_names: dropped %d row(s) whose name is not a plain label" % bad)
     return [best[k] for k in sorted(best)]
 
 
@@ -1014,7 +1023,7 @@ def build_all(source, built_at, out=print):
         _optional(extra, ("hfdl_heard",), lambda: (build_hfdl_heard(source, built_at),), out)
     if "agg:station_names" in source:
         _optional(extra, ("station_names",),
-                  lambda: (build_station_names(source, built_at),), out)
+                  lambda: (build_station_names(source, built_at, out),), out)
     hfdl = ("agg:hfdl_air", "agg:hfdl_gs_station", "agg:hfdl_gs_air")
     if all(n in source for n in hfdl):
         _optional(extra, ("heard_path_hourly",),
