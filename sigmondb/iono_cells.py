@@ -8,8 +8,10 @@ WHAT A FLOOR IS.  A path from transmitter to receiver that was heard proves that
   gcDistKm, gcPoint, curvedFloor, cellOf, controlPoints, modelHeightFor, cellsForHour),
   ported here line for line; tests/test_sigmondb_iono_cells.py checks the port against
   logic.js under node to 1e-9.
-  - A path shorter than MIN_PATH_KM (500) could be ground wave or line of sight, and one
-    longer than TWO_HOP_MAX_KM (8,000) gives no firm hop geometry: both are dropped.
+  - A path shorter than MIN_PATH_KM (1,000 here; 500 on the page's HFDL map) and one longer
+    than TWO_HOP_MAX_KM (8,000) are dropped: the short one may have come by scatter,
+    short-skip, tropo or ground wave (see MIN_PATH_KM), the long one gives no firm hop
+    geometry.
   - Up to SINGLE_HOP_MAX_KM (3,500): one hop, one control point at the great-circle
     midpoint, hop = the path's length.
   - 3,500 to 8,000 km: two control points TWO_HOP_INSET_KM (2,000) in from each end, each
@@ -61,10 +63,14 @@ INDEPENDENT PATHS.  One path proves little: a mislabelled frequency, a wrong loc
   does).  Walking the cell's paths down by floor, the first one with an independent partner
   at or above its own floor sets it, and f_mhz and hop_km are that path's (two_path_floor).
   A cell without such a pair has floor_mhz NULL (the page draws it hollow: one path only),
-  and f_mhz, hop_km are those of its highest path.  floor_max_mhz keeps the plain maximum
-  and floor_p90_mhz the 90th percentile of the cell's path floors (linear between closest
-  ranks), so the page can show how much the choice matters.  A path's floor in a cell is
-  its higher control point's there.
+  and f_mhz, hop_km are those of its highest path.  floor_max_mhz keeps the plain maximum.
+  A path's floor in a cell is its higher control point's there.
+
+THE PAGE'S LEAD VALUE, floor_p90_mhz: the 90th percentile of the cell's kept path floors
+  (linear between closest ranks, numpy's default), only where the cell holds P90_MIN_PATHS
+  (5) or more kept paths; else NULL.  It is a robust estimate of where most paths reach,
+  not a strict lower bound: a tenth of the cell's paths prove more.  floor_mhz remains the
+  strict bound two independent paths prove.
 
 DROPPED, and counted per hour and source in iono_source_hourly.  spots and spots_bad count
   spots; every paths_* column counts deduplicated paths:
@@ -74,7 +80,7 @@ DROPPED, and counted per hour and source in iono_source_hourly.  spots and spots
                -1: its band is unknown).
   paths        the distinct paths among the good spots, = paths_kept + paths_short +
                paths_long + paths_es.
-  paths_short  under MIN_PATH_KM.        paths_long  over TWO_HOP_MAX_KM.
+  paths_short  under MIN_PATH_KM (1,000).  paths_long  over TWO_HOP_MAX_KM.
   paths_es     held back as possible sporadic E.
   paths_kept   the paths behind the floors.
 
@@ -130,7 +136,13 @@ SINGLE_HOP_MAX_KM = 3500.0
 TWO_HOP_MAX_KM = 8000.0
 TWO_HOP_INSET_KM = 2000.0
 TWO_HOP_HOP_KM = 4000.0
-MIN_PATH_KM = 500.0
+# Shorter paths are dropped.  The page's HFDL method uses 500 km; this job uses 1,000.  Below
+# about 1,000 km, scatter and short-skip carry paths the secant formula cannot describe: on
+# 2026-12-01 at 05 local, stations in Oklahoma and New Mexico were heard on 20 m from 251 to
+# 1,000 km at night, with IRI's foF2 near 3 MHz.  Such paths read as floors of 9-10 MHz.
+MIN_PATH_KM = 1000.0
+# floor_p90_mhz needs at least this many kept paths in the cell, else NULL.
+P90_MIN_PATHS = 5
 # Possible sporadic E, held back from every floor (module docstring, SPORADIC E).
 ES_MIN_MHZ = 21.0
 ES_MAX_KM = 2300.0
@@ -209,9 +221,10 @@ def cell_centre(cell):
     return (-87.5 + CELL_DEG * j, -177.5 + CELL_DEG * i)
 
 
-def control_points(a, b, d):
-    """controlPoints: [((lat, lon), hop_km)] of a path of ground range d."""
-    if not (d >= MIN_PATH_KM) or d > TWO_HOP_MAX_KM:
+def control_points(a, b, d, min_path_km=MIN_PATH_KM):
+    """controlPoints: [((lat, lon), hop_km)] of a path of ground range d (the page's own cut
+    is min_path_km=500)."""
+    if not (d >= min_path_km) or d > TWO_HOP_MAX_KM:
         return []
     if d <= SINGLE_HOP_MAX_KM:
         return [(gc_point(a, b, 0.5), d)]
@@ -299,7 +312,7 @@ def is_es(f_mhz, d_km, es_min_mhz=ES_MIN_MHZ):
     return f_mhz >= es_min_mhz and d_km < ES_MAX_KM
 
 
-def path_points(paths, heights, es_min_mhz=ES_MIN_MHZ):
+def path_points(paths, heights, es_min_mhz=ES_MIN_MHZ, min_path_km=MIN_PATH_KM):
     """One chunk of paths (a numpy record array of PATH_DTYPE) -> (points, counts).
     points: a dict of arrays, one entry per control point: cell, lat, lon, hop, f, floor,
     clamped, n, txh, rxh, es (the path may be sporadic E), first (False for a two-hop
@@ -312,7 +325,7 @@ def path_points(paths, heights, es_min_mhz=ES_MIN_MHZ):
     f = paths["khz"].astype(np.float64) / 1000.0
     n = paths["n"].astype(np.int64)
     d = gc_dist_km_v(tla, tlo, rla, rlo)
-    short = ~(d >= MIN_PATH_KM)
+    short = ~(d >= min_path_km)
     long_ = d > TWO_HOP_MAX_KM
     keep = ~short & ~long_
     es = keep & (f >= es_min_mhz) & (d < ES_MAX_KM)
@@ -427,12 +440,15 @@ class HourCells:
         for s, e in zip(starts.tolist(), ends.tolist()):
             seg = floor[s:e]
             n = e - s
-            # the 90th percentile, linear between closest ranks (numpy's default)
-            q = 0.9 * (n - 1)
-            lo = int(math.floor(q))
-            a_lo = seg[n - 1 - lo]
-            a_hi = seg[n - 1 - min(lo + 1, n - 1)]
-            p90 = float(a_lo + (a_hi - a_lo) * (q - lo))
+            # the 90th percentile, linear between closest ranks (numpy's default), from
+            # P90_MIN_PATHS kept paths on (module docstring, THE PAGE'S LEAD VALUE)
+            p90 = None
+            if n >= P90_MIN_PATHS:
+                q = 0.9 * (n - 1)
+                lo = int(math.floor(q))
+                a_lo = seg[n - 1 - lo]
+                a_hi = seg[n - 1 - min(lo + 1, n - 1)]
+                p90 = float(a_lo + (a_hi - a_lo) * (q - lo))
             v, j = two_path_floor(seg.tolist(), txh[s:e].tolist(), rxh[s:e].tolist())
             out[int(cell[s])] = (v, float(f[s + j]) if j is not None else None,
                                  float(hop[s + j]) if j is not None else None,
@@ -469,12 +485,13 @@ class HourCells:
         return out
 
 
-def cells_for_hour(chunks, heights, es_min_mhz=ES_MIN_MHZ):
-    """Paths (an iterable of PATH_DTYPE record arrays) -> HourCells.  es_min_mhz=inf turns
-    the sporadic-E hold-back off (the parity test: the page's HFDL method has none)."""
+def cells_for_hour(chunks, heights, es_min_mhz=ES_MIN_MHZ, min_path_km=MIN_PATH_KM):
+    """Paths (an iterable of PATH_DTYPE record arrays) -> HourCells.  es_min_mhz=inf and
+    min_path_km=500 give the page's HFDL method (the parity test): no sporadic-E hold-back,
+    the 500 km cut."""
     acc = HourCells()
     for paths in chunks:
-        pts, counts = path_points(paths, heights, es_min_mhz)
+        pts, counts = path_points(paths, heights, es_min_mhz, min_path_km)
         acc.add(pts, counts)
     return acc
 

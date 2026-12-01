@@ -169,7 +169,7 @@ def test_cell_parity_at_edges_poles_and_the_wrap(parity):
 
 def test_control_point_parity_one_hop_and_two(parity):
     for (a, b), want in zip(parity["cases"]["cps"], parity["answers"]["cps"]):
-        got = ic.control_points(a, b, ic.gc_dist_km(a, b))
+        got = ic.control_points(a, b, ic.gc_dist_km(a, b), min_path_km=500.0)   # the page's cut
         assert len(got) == len(want)
         for ((la, lo), hop), (wla, wlo, whop) in zip(got, want):
             assert _close(la, wla) and _close(lo, wlo) and _close(hop, whop)
@@ -212,7 +212,7 @@ def test_an_hour_s_cells_match_cells_for_hour(parity, chunk):
     arr = _paths_array(hc["rows"])
     # the page's HFDL method holds nothing back as sporadic E: compare with that off
     acc = ic.cells_for_hour((arr[k:k + chunk] for k in range(0, len(arr), chunk)),
-                            _heights(hc["heights"]), es_min_mhz=math.inf)
+                            _heights(hc["heights"]), es_min_mhz=math.inf, min_path_km=500.0)
     fl = acc.floors()
     want = parity["answers"]["hour"]
     assert acc.counts["short"] == want["dropped"]["short"]
@@ -251,15 +251,31 @@ def _arr(*paths):
     return np.array(list(paths), dtype=ic.PATH_DTYPE)
 
 
-def test_the_500_and_8000_km_cuts_and_the_hop_switch_at_3500():
-    pts, counts = ic.path_points(_arr(_one(499.0), _one(501.0), _one(3499.0), _one(3501.0),
-                                      _one(7999.0), _one(8001.0)), np.full(ic.N_CELLS, 300.0))
-    assert counts == {"paths": 6, "short": 1, "long": 1, "es": 0}
-    # 501 and 3499 km: one point each, hop = length; 3501 and 7999: two each, hop 4000
+def test_the_1000_and_8000_km_cuts_and_the_hop_switch_at_3500():
+    assert ic.MIN_PATH_KM == 1000.0
+    pts, counts = ic.path_points(_arr(_one(501.0), _one(999.0), _one(1001.0), _one(3499.0),
+                                      _one(3501.0), _one(7999.0), _one(8001.0)),
+                                 np.full(ic.N_CELLS, 300.0))
+    assert counts == {"paths": 7, "short": 2, "long": 1, "es": 0}
+    # 1001 and 3499 km: one point each, hop = length; 3501 and 7999: two each, hop 4000
     hops = sorted(pts["hop"].tolist())
     assert len(hops) == 6
-    assert hops[0] == pytest.approx(501.0, abs=0.05) and hops[1] == pytest.approx(3499.0, abs=0.05)
+    assert hops[0] == pytest.approx(1001.0, abs=0.05)
+    assert hops[1] == pytest.approx(3499.0, abs=0.05)
     assert hops[2:] == [4000.0] * 4
+    # the page's own cut, 500 km, keeps 501 and 999
+    _, counts = ic.path_points(_arr(_one(499.0), _one(501.0), _one(999.0)),
+                               np.full(ic.N_CELLS, 300.0), min_path_km=500.0)
+    assert counts["short"] == 1
+
+
+def test_20m_at_night_under_1000_km_no_longer_makes_a_floor():
+    # the 2026-12-01 Kansas case: two independent 20 m paths of 615 and 656 km
+    paths = _arr(_one(656.0, f_khz=14076, tx=1, rx=2, at=(37.0, -99.0)),
+                 _one(615.0, f_khz=14075, tx=3, rx=4, at=(37.0, -99.0)))
+    acc = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0))
+    assert acc.counts == {"paths": 2, "short": 2, "long": 0, "es": 0}
+    assert acc.rows(DAY, "psk", NOW) == []
 
 
 def test_a_two_hop_path_with_both_points_in_one_cell_counts_once_there():
@@ -280,33 +296,33 @@ def test_a_two_hop_path_with_both_points_in_one_cell_counts_once_there():
     assert [(r["paths"], r["spots"], r["hop_km"]) for r in rows] == [(1, 3, 4000.0)] * 2
 
 
-def _floor(f_khz, d=1000.0, h=300.0):
+def _floor(f_khz, d=1200.0, h=300.0):
     return round(ic.curved_floor(f_khz / 1000, d, h)[0], 4)
 
 
 def test_one_transmitter_heard_by_many_does_not_make_a_floor():
     # three paths, one transmitter and one receiver locator: no independent pair
-    paths = _arr(_one(1000.0, f_khz=7040), _one(1000.0, f_khz=14097), _one(1000.0, f_khz=3570))
+    paths = _arr(_one(1200.0, f_khz=7040), _one(1200.0, f_khz=14097), _one(1200.0, f_khz=3570))
     acc = ic.cells_for_hour([paths[:1], paths[1:]], np.full(ic.N_CELLS, 300.0))
     (row,) = acc.rows(DAY, "wspr", NOW)
     assert row["floor_mhz"] is None and row["paths"] == 3
     assert row["floor_max_mhz"] == _floor(14097)
-    assert row["f_mhz"] == 14.097 and row["hop_km"] == pytest.approx(1000.0, abs=0.05)
+    assert row["f_mhz"] == 14.097 and row["hop_km"] == pytest.approx(1200.0, abs=0.05)
     # the same transmitter to other receivers: every pair shares the transmitter
-    paths = _arr(*[_one(1000.0, f_khz=k, tx=1, rx=10 + k) for k in (7040, 14097, 3570)])
+    paths = _arr(*[_one(1200.0, f_khz=k, tx=1, rx=10 + k) for k in (7040, 14097, 3570)])
     (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0)).rows(DAY, "wspr", NOW)
     assert row["floor_mhz"] is None
     # ... and one receiver hearing many transmitters
-    paths = _arr(*[_one(1000.0, f_khz=k, tx=10 + k, rx=2) for k in (7040, 14097, 3570)])
+    paths = _arr(*[_one(1200.0, f_khz=k, tx=10 + k, rx=2) for k in (7040, 14097, 3570)])
     (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0)).rows(DAY, "wspr", NOW)
     assert row["floor_mhz"] is None
 
 
 def test_a_lone_outlier_no_longer_sets_the_floor():
-    paths = _arr(_one(1000.0, f_khz=18100, tx=1, rx=2),       # the outlier
-                 _one(1000.0, f_khz=14097, tx=1, rx=3),       # shares its transmitter
-                 _one(1000.0, f_khz=10140, tx=4, rx=5),       # independent of both
-                 _one(1000.0, f_khz=7040, tx=6, rx=7))
+    paths = _arr(_one(1200.0, f_khz=18100, tx=1, rx=2),       # the outlier
+                 _one(1200.0, f_khz=14097, tx=1, rx=3),       # shares its transmitter
+                 _one(1200.0, f_khz=10140, tx=4, rx=5),       # independent of both
+                 _one(1200.0, f_khz=7040, tx=6, rx=7))
     (row,) = ic.cells_for_hour([paths[2:], paths[:2]], np.full(ic.N_CELLS, 300.0)).rows(
         DAY, "psk", NOW)
     # 18.1 pairs with nothing at or above it but 14.097 (same tx); 14.097 pairs with
@@ -316,8 +332,8 @@ def test_a_lone_outlier_no_longer_sets_the_floor():
 
 
 def test_a_partner_may_tie_and_the_lower_path_sets_the_floor():
-    paths = _arr(_one(1000.0, f_khz=14097, tx=1, rx=2), _one(1000.0, f_khz=14097, tx=3, rx=4),
-                 _one(1000.0, f_khz=21000, tx=1, rx=4))
+    paths = _arr(_one(1200.0, f_khz=14097, tx=1, rx=2), _one(1200.0, f_khz=14097, tx=3, rx=4),
+                 _one(1200.0, f_khz=21000, tx=1, rx=4))
     (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0), es_min_mhz=math.inf).rows(
         DAY, "psk", NOW)
     # 21.0 shares an end with each; the two 14.097 paths are independent and tie
@@ -337,19 +353,40 @@ def test_two_path_floor_walk():
     assert tp([9.0, 8.0, 5.0], ["a", "a", "c"], ["x", "x", "z"]) == (5.0, 2)
 
 
-def test_p90_is_numpy_s_linear_percentile():
-    for n in (1, 2, 3, 7, 10, 31):
+def test_p90_is_numpy_s_linear_percentile_from_five_kept_paths():
+    assert ic.P90_MIN_PATHS == 5
+    for n in (1, 2, 3, 4, 5, 6, 7, 10, 31):
         fk = [3000 + 977 * k for k in range(n)]
-        paths = _arr(*[_one(1000.0, f_khz=f, tx=k, rx=100 + k) for k, f in enumerate(fk)])
+        paths = _arr(*[_one(1200.0, f_khz=f, tx=k, rx=100 + k) for k, f in enumerate(fk)])
         (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0),
                                    es_min_mhz=math.inf).rows(DAY, "psk", NOW)
-        want = np.percentile([ic.curved_floor(f / 1000, 1000.0, 300.0)[0] for f in fk], 90)
+        assert row["paths"] == n
+        if n < 5:
+            assert row["floor_p90_mhz"] is None
+            assert row["floor_max_mhz"] is not None
+            assert (row["floor_mhz"] is None) == (n < 2)
+            continue
+        want = np.percentile([ic.curved_floor(f / 1000, 1200.0, 300.0)[0] for f in fk], 90)
         assert row["floor_p90_mhz"] == round(float(want), 4)
+        assert row["floor_mhz"] <= row["floor_max_mhz"]
+
+
+def test_p90_counts_kept_paths_not_held_back_ones():
+    # four kept paths and three sporadic-E ones: no p90
+    kept = [_one(1200.0, f_khz=f, tx=k, rx=50 + k) for k, f in enumerate((3570, 7040, 10136,
+                                                                          14097))]
+    es = [_one(1200.0, f_khz=28074, tx=20 + k, rx=70 + k) for k in range(3)]
+    (row,) = ic.cells_for_hour([_arr(*(kept + es))], np.full(ic.N_CELLS, 300.0)).rows(
+        DAY, "psk", NOW)
+    assert (row["paths"], row["es_paths"], row["floor_p90_mhz"]) == (4, 3, None)
+    (row,) = ic.cells_for_hour([_arr(*(kept + es + [_one(1200.0, f_khz=5357, tx=9, rx=99)]))],
+                               np.full(ic.N_CELLS, 300.0)).rows(DAY, "psk", NOW)
+    assert row["paths"] == 5 and row["floor_p90_mhz"] is not None
 
 
 @pytest.mark.parametrize("f_khz,d,es", [(21000, 2299.0, True), (20999, 2299.0, False),
-                                        (21000, 2301.0, False), (28074, 600.0, True),
-                                        (28074, 499.0, False), (14097, 1000.0, False)])
+                                        (21000, 2301.0, False), (28074, 1500.0, True),
+                                        (28074, 999.0, False), (14097, 1200.0, False)])
 def test_the_sporadic_e_hold_back_edges(f_khz, d, es):
     pts, counts = ic.path_points(_arr(_one(d, f_khz=f_khz)), np.full(ic.N_CELLS, 300.0))
     assert counts["es"] == int(es)
@@ -361,8 +398,8 @@ def test_the_sporadic_e_hold_back_edges(f_khz, d, es):
 
 
 def test_held_back_paths_set_no_floor_and_are_counted():
-    paths = _arr(_one(600.0, f_khz=28074, tx=1, rx=2), _one(600.0, f_khz=24915, tx=3, rx=4),
-                 _one(1000.0, f_khz=7040, tx=5, rx=6), _one(1000.0, f_khz=10136, tx=7, rx=8))
+    paths = _arr(_one(1500.0, f_khz=28074, tx=1, rx=2), _one(1500.0, f_khz=24915, tx=3, rx=4),
+                 _one(1200.0, f_khz=7040, tx=5, rx=6), _one(1200.0, f_khz=10136, tx=7, rx=8))
     (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0)).rows(DAY, "psk", NOW)
     assert row["es_paths"] == 2 and row["paths"] == 2
     assert row["floor_max_mhz"] == _floor(10136) and row["floor_mhz"] == _floor(7040)
@@ -372,7 +409,7 @@ def test_held_back_paths_set_no_floor_and_are_counted():
     assert (row["paths"], row["es_paths"], row["spots"], row["clamped"]) == (0, 2, 0, 0)
     assert row["floor_mhz"] is row["floor_max_mhz"] is row["floor_p90_mhz"] is None
     assert (row["f_mhz"], row["hop_km"]) == (0.0, 0.0)
-    assert row["lat"] == 0.0 and row["lon"] == pytest.approx(300 / ic.R_E * 180 / math.pi, abs=0.06)
+    assert row["lat"] == 0.0 and row["lon"] == pytest.approx(750 / ic.R_E * 180 / math.pi, abs=0.06)
 
 
 def test_the_cell_height_comes_from_the_model_else_300():
@@ -418,7 +455,7 @@ def test_read_heights_takes_the_first_host_that_answers_and_rounds_like_the_page
 
 
 def test_chunks_of_cut_whole_rows_and_refuse_a_torn_one():
-    a = _arr(*[_one(1000.0 + k) for k in range(10)])
+    a = _arr(*[_one(1200.0 + k) for k in range(10)])
     b = a.tobytes()
     out = list(ic.chunks_of([b[:7], b[7:100], b[100:]], chunk_paths=4))
     assert [len(x) for x in out] == [4, 4, 2]
@@ -448,7 +485,7 @@ def test_the_tables_carry_the_contract_and_nothing_that_identifies():
         assert t not in publish.ALL_TABLES
         ddl = publish._history_create_sql(t, t, publish.SCHEMAS[t])
         assert "PARTITION BY toDate(hour_utc) ORDER BY (source, hour_utc" in ddl
-    acc = ic.cells_for_hour([_arr(_one(1000.0))], np.full(ic.N_CELLS, 300.0))
+    acc = ic.cells_for_hour([_arr(_one(1200.0))], np.full(ic.N_CELLS, 300.0))
     (row,) = acc.rows(DAY, "wspr", NOW)
     assert list(row) == [c for c, _ in publish.SCHEMAS["iono_cell_hourly"]]
     srow = ic.source_row(DAY, "wspr", (5, 1), acc.counts, NOW)
@@ -574,9 +611,8 @@ WSPR_DDL = (
     "`rx_azimuth` UInt16, `frequency` UInt64, `power` Int8, `snr` Int8, `drift` Int8, "
     "`version` LowCardinality(String), `code` Int8) ENGINE = ReplacingMergeTree "
     "PARTITION BY toYYYYMM(time) ORDER BY (rx_sign, band, time, id)")
-EU = (52.0, 0.0)       # IO92-ish
 NA = (40.0, -95.0)     # EM10-ish
-FAR = (42.0, -85.0)    # ~860 km from NA
+FAR = (45.0, -80.0)    # ~1,370 km from NA
 
 
 def _ts(sec):
@@ -593,7 +629,7 @@ def _psk(t, mode="FT8", freq=14075500, tx="K0TX", rx="W9RX", tx_ll=NA, rx_ll=FAR
 _ID = [0]
 
 
-def _wspr(t, freq=14097050, tx="DL1ABC", rx="G4XYZ", tx_ll=(50.0, 10.0), rx_ll=EU,
+def _wspr(t, freq=14097050, tx="DL1ABC", rx="G4XYZ", tx_ll=(50.0, 10.0), rx_ll=(40.0, -4.0),
           tx_loc="JO50", rx_loc="IO92", band=14):
     _ID[0] += 1
     return ("(%d, '%s', %d, '%s', %s, %s, '%s', '%s', %s, %s, '%s', 0, 0, 0, %d, 23, -10, 0, "
@@ -705,7 +741,7 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
         _psk(h4 + 100),                                     # NA -> FAR, 14,076 kHz
         _psk(h4 + 150, tx="W0AB", rx="K9CD", tx_loc="EM11", rx_loc="EN53", freq=10136000,
              band=10),                                      # the same cell, independent
-        _psk(h4 + 160, tx_loc="EM12", freq=28074000, band=28),   # ~860 km on 10 m: Es
+        _psk(h4 + 160, tx_loc="EM12", freq=28074000, band=28),   # ~1,370 km on 10 m: Es
         _psk(h4 + 200, tx="DL1ABC", rx="W9RX", tx_ll=(50.0, 10.0), tx_loc="JO50",
              freq=21074000, band=21),                       # ~7,100 km: two lone points
         _psk(h4 + 300, rx_ll=(40.5, -95.0), rx_loc="EM10")]))   # 56 km: short
@@ -787,7 +823,7 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
     na = [r for r in data["data"] if r[9] == 2]
     assert len(na) == 1 and na[0][4] == round(float(fl(10.136, 420.0)), 2) and na[0][12] == 1
     assert na[0][5] == round(float(fl(14.076, 420.0)), 2)
-    assert na[0][4] <= na[0][6] <= na[0][5]
+    assert na[0][4] <= na[0][5] and na[0][6] is None      # p90: fewer than 5 kept paths
     data = json.loads(str(s.query(
         "SELECT toUInt32(hour_utc) AS hour, source, spots, spots_bad, paths, paths_kept, "
         "paths_short, paths_long, paths_es FROM sigmondb_public.iono_source_hourly WHERE "

@@ -286,8 +286,9 @@ SCHEMAS = {
     # Built by sigmondb/iono_cells.py (cli iono-cells, its own venv and timer), never by
     # publish(); they share replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.
     # source: 'wspr' | 'psk' (later 'codar', 'hfdl').  No callsign, locator or end position.
-    # floor_mhz: the two-independent-path floor, NULL without such a pair; floor_max_mhz and
-    # floor_p90_mhz NULL only where every path is held back as sporadic E (paths = 0).
+    # floor_mhz: the two-independent-path floor, NULL without such a pair; floor_max_mhz
+    # NULL only where every path is held back as sporadic E (paths = 0); floor_p90_mhz, the
+    # page's lead value, NULL under 5 kept paths.
     "iono_cell_hourly": [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
         ("cell_lat", "Float32"), ("cell_lon", "Float32"), ("floor_mhz", "Nullable(Float32)"),
