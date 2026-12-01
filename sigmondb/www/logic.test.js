@@ -250,3 +250,14 @@ test("maxBuiltAt loops over 200k rows without a RangeError", () => {
   assert.equal(L.maxBuiltAt({a: rows, b: [{}], c: [{built_at_utc: 5}]}, ["a", "b", "c", "absent"]), 199999);
   assert.equal(L.maxBuiltAt({}, ["a"]), 0);
 });
+
+test("ionosphere_hourly is read for its last 25 h only; every other table whole", async () => {
+  const urls = [];
+  const f = (url) => { urls.push(decodeURIComponent(url)); return okResp([]); };
+  await L.loadAll(f, null, 1000);
+  const ion = urls.filter((u) => u.includes("sigmondb_public.ionosphere_hourly"));
+  assert.equal(ion.length, 1);
+  assert.ok(ion[0].endsWith("?query=SELECT * FROM sigmondb_public.ionosphere_hourly " +
+    "WHERE hour_utc >= toUnixTimestamp(now()) - 90000 FORMAT JSON"), ion[0]);
+  for (const u of urls.filter((x) => !x.includes("ionosphere_hourly"))) assert.ok(!u.includes(" WHERE "), u);
+});

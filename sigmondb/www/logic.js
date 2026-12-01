@@ -138,6 +138,10 @@ function coerceRows(rows, meta) {
 // answers "no such table" (ClickHouse code 60); such a table loads empty and is named in
 // `missing`.  A core table answering the same is an error.
 const OPTIONAL_TABLES = ["heard", "groups", "ionosphere_hourly"];
+// ionosphere_hourly keeps a year of hours (a history table since 2026-12-01); the page shows
+// the last 24 h before the newest build, so it reads 25 h and filters the rest itself.  The
+// same clause reads a host that still holds the older 24 h table.
+const TABLE_WHERE = {ionosphere_hourly: " WHERE hour_utc >= toUnixTimestamp(now()) - 90000"};
 const MISSING = {};
 
 function exceptionCode(resp) {
@@ -166,7 +170,7 @@ function fetchOnce(fetchFn, url, timeoutMs) {
 // other non-data answer counts as a failed endpoint (the next one is tried), and one failed
 // endpoint without data makes the whole read fail.
 async function fetchTable(fetchFn, table, timeoutMs = FETCH_TIMEOUT_MS) {
-  const q = "SELECT * FROM sigmondb_public." + table + " FORMAT JSON";
+  const q = "SELECT * FROM sigmondb_public." + table + (TABLE_WHERE[table] || "") + " FORMAT JSON";
   let last = "no endpoint", said60 = 0;
   for (const base of ENDPOINTS) {
     try {
@@ -212,6 +216,6 @@ async function loadAll(fetchFn, cache, nowMs, timeoutMs = FETCH_TIMEOUT_MS) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = {FETCH_TIMEOUT_MS, ENDPOINTS, TABLES_READ, OPTIONAL_TABLES, fetchTable, maxBuiltAt, parseHash, formatHash, resolve, stageOf, canPin,
+  module.exports = {FETCH_TIMEOUT_MS, ENDPOINTS, TABLES_READ, OPTIONAL_TABLES, TABLE_WHERE, fetchTable, maxBuiltAt, parseHash, formatHash, resolve, stageOf, canPin,
     t6Share, visible, hull, loadAll};
 }
