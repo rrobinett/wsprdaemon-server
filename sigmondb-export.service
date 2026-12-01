@@ -1,0 +1,21 @@
+[Unit]
+Description=Write the daily Parquet files of sigmondb_public (one per table per UTC day)
+# publish runs at :00-:05 and takes under a minute; this runs at :30.  Ordering only: the
+# export reads what publish left and must never start a publish run of its own.
+After=sigmondb-publish.service clickhouse-server.service
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# Reads as public_web (read-only, no password); writes /srv/wd_data/sigmondb-export, which
+# nginx serves at https://wd30.wsprdaemon.org/sigmondb/daily/.
+ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb export
+TimeoutStartSec=30min
+NoNewPrivileges=true
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-export

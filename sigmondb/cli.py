@@ -1,5 +1,5 @@
 """python -m sigmondb: ddl, seed, backfill-codar, backfill-hfdl, load, attribute, receiver-positions, solve,
-chirp-seed, chirp-state, chirp, menu, publish, set-aside.
+chirp-seed, chirp-state, chirp, menu, publish, export, set-aside.
 
 Credentials come from /etc/wsprdaemon/clickhouse.conf (--conf overrides the path in tests).
 No verb takes a password.  publish reads the public servers' credentials from the
@@ -633,6 +633,33 @@ def cmd_publish(a):
     return 0
 
 
+def cmd_export(a):
+    """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
+    read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
+    from sigmondb import export, publish
+    now = publish.now_utc()
+    days = None
+    if a.day_from or a.day_to:
+        if not (a.day_from and a.day_to):
+            print("export: --from and --to go together", file=sys.stderr)
+            return 2
+        days = list(range(int(a.day_from), int(a.day_to) + export.DAY_S, export.DAY_S))
+        if not days:
+            print("export: --from is after --to", file=sys.stderr)
+            return 2
+    ch = publish.ChHttp(a.url, a.user, "", timeout=a.timeout)
+    try:
+        fails = export.run(ch, a.dir, now, days=days, lag_h=a.lag_h,
+                           out=lambda s: print(s, flush=True))
+    except ValueError as e:
+        print("export: %s" % e, file=sys.stderr)
+        return 2
+    if fails:
+        print("export: %d file(s) FAILED" % len(fails), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _now_s():
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
@@ -1012,6 +1039,23 @@ def build_parser():
     s.add_argument("--history-retention-days", type=int, default=365,
                    help="drop history days older than this (default 365)")
     s.set_defaults(fn=cmd_publish)
+    s = sub.add_parser("export",
+                       help="write one Parquet file per sigmondb_public table per UTC day, "
+                            "and index.json (sigmondb/export.py)")
+    s.add_argument("--dir", default="/srv/wd_data/sigmondb-export",
+                   help="the served directory (default /srv/wd_data/sigmondb-export)")
+    s.add_argument("--url", default="http://127.0.0.1:8123", help="ClickHouse HTTP")
+    s.add_argument("--user", default="public_web",
+                   help="a read-only account with no password (default public_web)")
+    s.add_argument("--timeout", type=float, default=300.0, help="seconds per HTTP request")
+    s.add_argument("--lag-h", type=float, default=7.0,
+                   help="a history day is final this many hours after it ends (default 7: "
+                        "publish's 6 h lookback plus 1 h)")
+    s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="re-export the history tables' final days from this one ...")
+    s.add_argument("--to", dest="day_to", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="... through this one (both, inclusive)")
+    s.set_defaults(fn=cmd_export)
     s = sub.add_parser("set-aside",
                        help="keep a reporter's rows in a UTC window out of every product; "
                             "list or withdraw such windows (nothing is deleted)")

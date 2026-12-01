@@ -1,0 +1,21 @@
+# The daily Parquet export of sigmondb_public (sigmondb/export.py, sigmondb-export.timer).
+# Paste inside the wd30.wsprdaemon.org server {} block of /etc/nginx/sites-enabled/wsprdaemon.conf,
+# beside `location /live/`.  A prefix location longer than `/` wins, so these requests never
+# reach ClickHouse.  Then: sudo nginx -t && sudo systemctl reload nginx.
+location /sigmondb/daily/ {
+    alias /srv/wd_data/sigmondb-export/;
+    autoindex on;
+    autoindex_format html;
+    limit_except GET HEAD {
+        deny all;
+    }
+    location ~ /\.|\.tmp\. {        # the lock file and unfinished files stay private
+        deny all;
+    }
+    types {
+        application/vnd.apache.parquet parquet;
+        application/json json;
+    }
+    add_header Access-Control-Allow-Origin *;
+    add_header Cache-Control "public, max-age=300";
+}

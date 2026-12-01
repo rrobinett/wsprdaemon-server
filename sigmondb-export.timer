@@ -1,0 +1,10 @@
+[Unit]
+Description=Write the daily Parquet files of sigmondb_public, hourly at :30
+
+[Timer]
+OnCalendar=*-*-* *:30:00 UTC
+Persistent=true
+Unit=sigmondb-export.service
+
+[Install]
+WantedBy=timers.target

@@ -986,6 +986,22 @@ class ChHttp:
         return text.replace(self.password, "***") if self.password else text
 
     def run(self, sql, data=None):
+        return self._post(sql, data, lambda resp: resp.read().decode())
+
+    def run_to(self, sql, fileobj, chunk=1 << 20):
+        """POST sql and copy the response body, as bytes, to fileobj (export.py's Parquet).
+        Returns the number of bytes copied."""
+        def copy(resp):
+            n = 0
+            while True:
+                b = resp.read(chunk)
+                if not b:
+                    return n
+                fileobj.write(b)
+                n += len(b)
+        return self._post(sql, None, copy)
+
+    def _post(self, sql, data, consume):
         if data is None:
             url, body = self.base + "/", sql.encode()
         else:
@@ -995,7 +1011,7 @@ class ChHttp:
                                      headers={"Authorization": self._auth})
         try:
             with self.urlopen(req, timeout=self.timeout) as resp:
-                return resp.read().decode()
+                return consume(resp)
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode(errors="replace").strip() if e.fp else ""
