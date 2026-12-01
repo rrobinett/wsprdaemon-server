@@ -48,8 +48,9 @@ def _f32(x):
     return struct.unpack("f", struct.pack("f", x))[0]
 
 
-def make_cases(seed=20261201):
-    """The cases fixtures/iono_cells_parity.json was made from (rebuild: see _regenerate)."""
+def make_cases(seed=20261201, min_path_km=500.0):
+    """The cases fixtures/iono_cells_parity.json was made from (rebuild: see _regenerate).
+    `iono` sets logic.js's IONO constants for the run, whatever the page currently uses."""
     r = random.Random(seed)
 
     def pt():
@@ -69,6 +70,7 @@ def make_cases(seed=20261201):
     cell += [[r.uniform(-90, 90), r.uniform(-720, 720)] for _ in range(300)]
     cps = [[[0, 0], [0, 499 / ic.R_E * 180 / math.pi]], [[0, 0], [0, 3000 / ic.R_E * 180 / math.pi]],
            [[0, 0], [0, 5000 / ic.R_E * 180 / math.pi]], [[0, 0], [0, 9000 / ic.R_E * 180 / math.pi]]]
+    cps += [[[0, 0], [0, k / ic.R_E * 180 / math.pi]] for k in (501, 999, 1001)]
     cps += [[pt(), pt()] for _ in range(200)]
     model_rows = []
     for k in range(400):
@@ -91,7 +93,8 @@ def make_cases(seed=20261201):
     for c in range(ic.N_CELLS):
         if r.random() < 0.7:
             heights[str(c)] = r.uniform(150, 600)
-    return {"floor": floor, "dist": dist, "point": point, "cell": cell, "cps": cps,
+    return {"iono": {"MIN_PATH_KM": min_path_km, "MIN_AIR_PATH_KM": max(min_path_km, 800.0)},
+            "floor": floor, "dist": dist, "point": point, "cell": cell, "cps": cps,
             "model": {"hour": DAY + 5 * H, "rows": model_rows},
             "hour": {"rows": rows, "heights": heights, "hour": DAY + 5 * H}}
 
@@ -102,18 +105,37 @@ def _ask_node(cases):
     return json.loads(p.stdout)
 
 
+CUTS = (500.0, 1000.0)
+CUT_KEYS = ("iono", "cps", "hour")      # only these depend on the cut
+
+
+def cut_cases(min_path_km):
+    """The cut-dependent cases at one MIN_PATH_KM (the 500 km set also carries the rest)."""
+    c = make_cases(min_path_km=min_path_km)
+    return c if min_path_km == CUTS[0] else {k: c[k] for k in CUT_KEYS}
+
+
 def _regenerate():   # python -c "from tests.test_sigmondb_iono_cells import _regenerate as r; r()"
-    cases = make_cases()
+    runs = {}
+    for m in CUTS:
+        cases = cut_cases(m)
+        runs["%g" % m] = {"cases": cases, "answers": _ask_node(cases)}
     with open(PARITY_JSON, "w") as f:
-        json.dump({"logic_js": "tasks/iono-map/live/logic.js", "cases": cases,
-                   "answers": _ask_node(cases)}, f, separators=(",", ":"))
+        json.dump({"logic_js": "tasks/iono-map/live/logic.js", "runs": runs}, f,
+                  separators=(",", ":"))
         f.write("\n")
 
 
 @pytest.fixture(scope="module")
-def parity():
+def runs():
     with open(PARITY_JSON) as f:
-        return json.load(f)
+        return json.load(f)["runs"]
+
+
+@pytest.fixture(scope="module")
+def parity(runs):
+    """The 500 km run: every case kind."""
+    return runs["500"]
 
 
 def _close(a, b):
@@ -128,8 +150,11 @@ def test_the_three_worked_floors():
         assert round(got, 2) == want and c is clamped
 
 
-def test_fixture_cases_are_the_generator_s(parity):
-    assert parity["cases"] == json.loads(json.dumps(make_cases()))
+def test_fixture_cases_are_the_generator_s(runs):
+    assert sorted(runs) == ["1000", "500"]
+    for m in CUTS:
+        assert runs["%g" % m]["cases"] == json.loads(json.dumps(cut_cases(m)))
+        assert runs["%g" % m]["cases"]["iono"]["MIN_PATH_KM"] == m
 
 
 def test_floor_parity_scalar_and_vector(parity):
@@ -167,13 +192,20 @@ def test_cell_parity_at_edges_poles_and_the_wrap(parity):
         assert ic.cell_of(*ic.cell_centre(c)) == c
 
 
-def test_control_point_parity_one_hop_and_two(parity):
-    for (a, b), want in zip(parity["cases"]["cps"], parity["answers"]["cps"]):
-        got = ic.control_points(a, b, ic.gc_dist_km(a, b), min_path_km=500.0)   # the page's cut
+@pytest.mark.parametrize("cut", CUTS)
+def test_control_point_parity_one_hop_and_two(runs, cut):
+    run = runs["%g" % cut]
+    for (a, b), want in zip(run["cases"]["cps"], run["answers"]["cps"]):
+        got = ic.control_points(a, b, ic.gc_dist_km(a, b), min_path_km=cut)
         assert len(got) == len(want)
         for ((la, lo), hop), (wla, wlo, whop) in zip(got, want):
             assert _close(la, wla) and _close(lo, wlo) and _close(hop, whop)
-    assert [len(w) for w in parity["answers"]["cps"][:4]] == [0, 1, 2, 0]
+    # 499, 3000, 5000, 9000 km, then 501, 999, 1001
+    assert [len(w) for w in run["answers"]["cps"][:7]] == (
+        [0, 1, 2, 0, 1, 1, 1] if cut == 500.0 else [0, 1, 2, 0, 0, 0, 1])
+    if cut == ic.MIN_PATH_KM:      # the job's own default cut
+        for (a, b), want in zip(run["cases"]["cps"], run["answers"]["cps"]):
+            assert len(ic.control_points(a, b, ic.gc_dist_km(a, b))) == len(want)
 
 
 def test_model_height_parity_with_fallback(parity):
@@ -206,15 +238,17 @@ def _heights(hmap):
     return h
 
 
+@pytest.mark.parametrize("cut", CUTS)
 @pytest.mark.parametrize("chunk", [1000, 37, 1])
-def test_an_hour_s_cells_match_cells_for_hour(parity, chunk):
-    hc = parity["cases"]["hour"]
+def test_an_hour_s_cells_match_cells_for_hour(runs, chunk, cut):
+    run = runs["%g" % cut]
+    hc = run["cases"]["hour"]
     arr = _paths_array(hc["rows"])
     # the page's HFDL method holds nothing back as sporadic E: compare with that off
     acc = ic.cells_for_hour((arr[k:k + chunk] for k in range(0, len(arr), chunk)),
-                            _heights(hc["heights"]), es_min_mhz=math.inf, min_path_km=500.0)
+                            _heights(hc["heights"]), es_min_mhz=math.inf, min_path_km=cut)
     fl = acc.floors()
-    want = parity["answers"]["hour"]
+    want = run["answers"]["hour"]
     assert acc.counts["short"] == want["dropped"]["short"]
     assert acc.counts["long"] == want["dropped"]["long"]
     assert acc.counts["paths"] == len(hc["rows"])
@@ -230,10 +264,13 @@ def test_an_hour_s_cells_match_cells_for_hour(parity, chunk):
     assert any(r["paths"] > 3 for r in rows) and any(r["clamped"] for r in rows)
 
 
-def test_parity_live_against_logic_js(parity):
+@pytest.mark.parametrize("cut", CUTS)
+def test_parity_live_against_logic_js(runs, cut):
+    """logic.js as it stands now, with the case's own IONO constants set over the page's."""
     if not shutil.which("node") or not os.path.exists(LOGIC_JS):
         pytest.skip("node or logic.js not at hand")
-    assert _ask_node(parity["cases"]) == parity["answers"]
+    run = runs["%g" % cut]
+    assert _ask_node(run["cases"]) == run["answers"]
 
 
 # --- cuts, hops and cells -------------------------------------------------------------------

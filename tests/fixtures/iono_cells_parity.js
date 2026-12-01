@@ -1,11 +1,14 @@
 // The Ionosphere page's floor method (tasks/iono-map/live/logic.js) on the cases in stdin, for
 // tests/test_sigmondb_iono_cells.py, which checks sigmondb/iono_cells.py against it.
 //   node iono_cells_parity.js <path to logic.js> < cases.json > answers.json
-// cases: {floor: [[f, d, h]], dist: [[a, b]], point: [[a, b, frac]], cell: [[lat, lon]],
+// cases: {iono: {NAME: value}, floor: [[f, d, h]], dist: [[a, b]], point: [[a, b, frac]], cell: [[lat, lon]],
 //         cps: [[a, b]], model: {hour, rows: [{cell_lat, cell_lon, hmf2}]},
 //         hour: {rows: [...], heights: {cell: h}, hour}}
 const L = require(process.argv[2]);
 const c = JSON.parse(require("fs").readFileSync(0, "utf8"));
+// The cut and any other IONO constant come from the cases, not from the page's current values:
+// the page and the job may cut differently (500 or 1,000 km), and the fixture fixes its own.
+Object.assign(L.IONO, c.iono || {});
 const out = {};
 out.floor = (c.floor || []).map(([f, d, h]) => { const r = L.curvedFloor(f, d, h); return [r.floor, r.clamped]; });
 out.dist = (c.dist || []).map(([a, b]) => L.gcDistKm(a, b));
