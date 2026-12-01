@@ -1,10 +1,10 @@
 """python -m sigmondb: ddl, seed, backfill-codar, backfill-hfdl, load, attribute, receiver-positions, solve,
-chirp-seed, chirp-state, chirp, menu, publish, iono-model, export, set-aside.
+chirp-seed, chirp-state, chirp, menu, publish, iono-model, iono-driver, export, set-aside.
 
 Credentials come from /etc/wsprdaemon/clickhouse.conf (--conf overrides the path in tests).
 No verb takes a password.  publish reads the public servers' credentials from the
 environment (CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS), which its unit's
-EnvironmentFile= sets; iono-model reads the same three.  clickhouse_connect is imported only where a verb needs it.
+EnvironmentFile= sets; iono-model and iono-driver read the same three.  clickhouse_connect is imported only where a verb needs it.
 """
 import argparse
 import re
@@ -729,6 +729,63 @@ def cmd_iono_model(a):
     return 0
 
 
+# One iono-driver run at a time: two would share iono_driver__stage.  Its own lock; a run that
+# finds it held skips with one line, and the next run (10 minutes on) covers it.
+IONO_DRIVER_LOCK_NAME = "iono-driver.lock"
+
+
+def cmd_iono_driver(a):
+    """Space-weather drivers (GFZ Kp/ap/F10.7, SWPC GOES X-rays and flares, Kyoto Dst) into
+    sigmondb_public.iono_driver on every host in CH_PUB_HOSTS (sigmondb/iono_driver.py).
+    Exit 1 only when nothing could be written: every source failed, or every host failed;
+    a failed source or host short of that is logged and the run exits 0.  Exit 2 when the
+    environment lacks credentials (a --dry-run without them fetches and parses only), 0 with
+    one line when another run holds the lock."""
+    import os
+    from sigmondb import iono_driver
+    user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
+    hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
+    if not (user and password and hosts):
+        if not a.dry_run:
+            print("iono-driver: CH_PUB_USER, CH_PUB_PASSWORD and CH_PUB_HOSTS must all be set",
+                  file=sys.stderr)
+            return 2
+        print("iono-driver: dry run without CH_PUB_*: fetch and parse only, no host read",
+              flush=True)
+        hosts = []
+    try:
+        lock = _try_lock(chirp_state_lock_dir(), IONO_DRIVER_LOCK_NAME)
+    except LockRefused as e:
+        if "another run holds" in str(e):
+            print("iono-driver: %s; this run skipped, the next one covers it" % e, flush=True)
+            return 0
+        print("iono-driver: %s; nothing written" % e, file=sys.stderr)
+        return 1
+    urls = {"gfz": a.gfz_url, "xrays": a.xrays_url, "flares": a.flares_url, "dst": a.dst_url}
+    fetchers = {s: (lambda s=s: iono_driver.fetch(s, urls[s], timeout=a.timeout))
+                for s in iono_driver.SOURCES}
+    try:
+        src_fails, host_fails = iono_driver.run(
+            hosts, user, password, fetchers=fetchers, retention_days=a.retention_days,
+            force=a.force, dry_run=a.dry_run, timeout=a.timeout,
+            out=lambda s: print(s, flush=True))
+    except iono_driver.DriverError as e:
+        print("iono-driver: %s; nothing written, existing rows kept" % e, file=sys.stderr)
+        return 1
+    finally:
+        os.close(lock)
+    if src_fails:
+        print("iono-driver: %d of %d source(s) FAILED: %s; their stored rows kept"
+              % (len(src_fails), len(iono_driver.SOURCES), " ".join(f[0] for f in src_fails)),
+              file=sys.stderr)
+    if host_fails:
+        print("iono-driver: %d of %d host(s) FAILED" % (len(host_fails), len(hosts)),
+              file=sys.stderr)
+        if len(host_fails) == len(hosts):
+            return 1
+    return 0
+
+
 def cmd_export(a):
     """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
     read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
@@ -1159,6 +1216,24 @@ def build_parser():
     s.add_argument("--dry-run", action="store_true",
                    help="fetch, read state, compute and check; write nothing")
     s.set_defaults(fn=cmd_iono_model)
+    s = sub.add_parser("iono-driver",
+                       help="space-weather drivers (F10.7, Kp, ap, GOES X-rays and flares, Dst) "
+                            "into sigmondb_public.iono_driver on every host in CH_PUB_HOSTS")
+    s.add_argument("--timeout", type=float, default=60.0,
+                   help="seconds per HTTP request, to a source or a host")
+    s.add_argument("--retention-days", type=int, default=365,
+                   help="drop days older than this (default 365)")
+    s.add_argument("--gfz-url", help="GFZ's Kp/ap/F10.7 nowcast file (default "
+                   "iono_driver.GFZ_URL)")
+    s.add_argument("--xrays-url", help="SWPC GOES X-rays (default iono_driver.XRAYS_URL)")
+    s.add_argument("--flares-url", help="SWPC GOES flares (default iono_driver.FLARES_URL)")
+    s.add_argument("--dst-url", help="SWPC Kyoto Dst (default iono_driver.DST_URL)")
+    s.add_argument("--force", action="store_true",
+                   help="rewrite every day the sources cover, even those already current")
+    s.add_argument("--dry-run", action="store_true",
+                   help="fetch, parse and read state; write nothing (without CH_PUB_*: fetch "
+                        "and parse only)")
+    s.set_defaults(fn=cmd_iono_driver)
     s = sub.add_parser("export",
                        help="write one Parquet file per sigmondb_public table per UTC day, "
                             "and index.json (sigmondb/export.py)")

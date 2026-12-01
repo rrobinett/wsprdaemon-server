@@ -1,0 +1,11 @@
+[Unit]
+Description=Write the space-weather drivers into sigmondb_public.iono_driver, every 10 minutes
+
+[Timer]
+# :05, :15, ... :55: off the hour, off iono-model's :20 and the publisher's run.
+OnCalendar=*-*-* *:05/10:00 UTC
+Persistent=true
+Unit=sigmondb-iono-driver.service
+
+[Install]
+WantedBy=timers.target

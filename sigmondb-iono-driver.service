@@ -1,0 +1,27 @@
+[Unit]
+Description=Space-weather drivers (F10.7, Kp, ap, GOES X-rays and flares, Dst) into sigmondb_public.iono_driver
+# Independent of sigmondb-publish and sigmondb-iono-model: its own table, lock and stage table.
+After=clickhouse-server.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# The publisher's credentials: CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS (mode 600).
+EnvironmentFile=/home/wsprdaemon/.config/sigmondb-public.env
+# The publisher's venv: the job needs only the stdlib.  sigmondb runs from the checkout
+# (WorkingDirectory).
+ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb iono-driver
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# The run lock lives in ~/.local/state/sigmondb (cli.chirp_state_lock_dir).
+ReadWritePaths=/home/wsprdaemon/.local/state/sigmondb
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-iono-driver
