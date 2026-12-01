@@ -2,11 +2,11 @@
 page's meteor layer.
 
 SOURCE.  wd30's pskreporter.rx, worldwide PSK Reporter spots (about 1.4 M rows an hour).  The
-  query keeps two modes, MSK144 and FSK441 (MODES), the meteor-scatter modes that WSJT-X and
-  its kin report.  Q65 stays out: it also carries EME and tropo.  On 2026-12-01 the last 30
-  days held 41,036 MSK144 and 119 FSK441 spots; JT6M (83), JTMS (48), FSK315 (1) and ISCAT-B
-  (1) also appeared and stay out for now.  The query filters on time first and reads only
-  the two modes.  The table orders by locator, not time, so ClickHouse prunes by each part's
+  query keeps the meteor-scatter modes (MODES): MSK144, FSK441, JT6M, JTMS and FSK315.  Q65
+  stays out: it also carries EME and tropo.  So does ISCAT: operators use it for other
+  scatter too.  On 2026-12-01 the last 30 days held 41,036 MSK144, 119 FSK441, 83 JT6M,
+  48 JTMS and 1 FSK315 spot (and 1 ISCAT-B).  The query filters on time first and reads only
+  those modes.  The table orders by locator, not time, so ClickHouse prunes by each part's
   time range: 24 h took about 0.1 s on wd30.
 
 ONE ROW PER SPOT.  The same spot reported twice (same time, transmitter, receiver and
@@ -18,6 +18,8 @@ ONE ROW PER SPOT.  The same spot reported twice (same time, transmitter, receive
 DROPPED, and counted in the run's log line:
   no_locator  an end without a locator: PSK Reporter then gives (0, 0) and distance 0.
   no_freq     frequency 0 (band -1).
+  too_near    distance under MIN_DISTANCE_KM (300).  So short a contact more likely went by
+              line of sight or tropo than by a meteor trail.
   too_far     distance over MAX_DISTANCE_KM (2,400).  Meteor scatter reaches about 2,300 km;
               a longer MSK144 path came by other propagation or from a bad locator.
 
@@ -40,7 +42,8 @@ from sigmondb.paths import gc_midpoint
 TABLE = "meteor_spot"
 DATABASE = publish.DATABASE
 SCHEMA = publish.SCHEMAS[TABLE]
-MODES = ("MSK144", "FSK441")
+MODES = ("MSK144", "FSK441", "JT6M", "JTMS", "FSK315")
+MIN_DISTANCE_KM = 300
 MAX_DISTANCE_KM = 2400
 LOOKBACK_H = 24
 SOURCE = "pskreporter"
@@ -82,12 +85,15 @@ def midpoint(tx_lat, tx_lon, rx_lat, rx_lon):
 
 def build_rows(spots, built_at):
     """(rows, dropped) from read_spots() rows; dropped counts by reason (module docstring)."""
-    rows, dropped = [], {"no_locator": 0, "no_freq": 0, "too_far": 0}
+    rows, dropped = [], {"no_locator": 0, "no_freq": 0, "too_near": 0,
+                                "too_far": 0}
     for s in spots:
         if not s["located"]:
             dropped["no_locator"] += 1
         elif not s["freq_hz"]:
             dropped["no_freq"] += 1
+        elif s["distance_km"] < MIN_DISTANCE_KM:
+            dropped["too_near"] += 1
         elif s["distance_km"] > MAX_DISTANCE_KM:
             dropped["too_far"] += 1
         else:

@@ -279,6 +279,7 @@ SCHEMAS = {
         ("source", "LowCardinality(String)"), ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
+    # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).
     "meteor_spot": [
         ("time", "DateTime('UTC')"), ("mode", "LowCardinality(String)"),
         ("band", "LowCardinality(String)"), ("freq_hz", "UInt32"), ("mid_lat", "Float32"),

@@ -70,10 +70,11 @@ def test_midpoint_across_180_lies_on_the_short_side():
 def test_distance_cut_keeps_2400_km_and_counts_what_it_drops():
     rows, dropped = meteor.build_rows(
         [_spot(distance_km=2400), _spot(distance_km=2401), _spot(distance_km=7501),
+         _spot(distance_km=300), _spot(distance_km=299), _spot(distance_km=23),
          _spot(distance_km=0, located=0, tx_lat=0.0, tx_lon=0.0),
          _spot(band="-1", freq_hz=0)], NOW)
-    assert [r["distance_km"] for r in rows] == [2400]
-    assert dropped == {"no_locator": 1, "no_freq": 1, "too_far": 2}
+    assert [r["distance_km"] for r in rows] == [2400, 300]
+    assert dropped == {"no_locator": 1, "no_freq": 1, "too_near": 2, "too_far": 2}
 
 
 def test_rows_carry_the_contract_columns_and_no_callsign_or_end():
@@ -103,9 +104,9 @@ def test_the_query_filters_on_time_first_and_reads_only_the_meteor_modes():
     where = q.split(" WHERE ")[1]
     assert where.startswith("time >= toDateTime({since:UInt32}) AND "
                             "time < toDateTime({until:UInt32}) AND mode IN ")
-    assert "mode IN ('MSK144', 'FSK441')" in q
-    assert meteor.MODES == ("MSK144", "FSK441")
-    assert "Q65" not in q and "FT8" not in q and "FINAL" not in q
+    assert "mode IN ('MSK144', 'FSK441', 'JT6M', 'JTMS', 'FSK315')" in q
+    assert meteor.MODES == ("MSK144", "FSK441", "JT6M", "JTMS", "FSK315")
+    assert "Q65" not in q and "FT8" not in q and "ISCAT" not in q and "FINAL" not in q
 
 
 def test_window_rebuilds_the_previous_and_current_utc_day():
@@ -176,7 +177,7 @@ def test_run_reads_once_and_replaces_the_window_days_on_every_host(monkeypatch):
     assert client.calls[0][1] == {"since": DAY - D, "until": DAY + 5 * H}
     assert fails == [("b", "meteor_spot", "HTTP 500 boom")]
     assert lines[0] == ("meteor_spot: 2 spot(s) kept of 3; dropped no_locator 0, no_freq 0, "
-                        "too_far 1")
+                        "too_near 0, too_far 1")
     replaced = [s for s, _ in hosts["a"].log if "REPLACE PARTITION" in s]
     assert replaced == [
         "ALTER TABLE sigmondb_public.meteor_spot REPLACE PARTITION ID '20261130' FROM "
@@ -302,7 +303,9 @@ def test_chdb_source_query_filters_modes_window_and_dupes():
         _src(DAY + 600, freq=50260100),                  # another frequency: a second spot
         _src(DAY + 601, mode="FSK441", band=144, freq=144370000),
         _src(DAY + 602, mode="Q65"), _src(DAY + 603, mode="FT8"),
-        _src(DAY + 604, mode="JT6M"),
+        _src(DAY + 604, mode="JT6M"), _src(DAY + 605, mode="JTMS"),
+        _src(DAY + 606, mode="FSK315"), _src(DAY + 607, mode="ISCAT-B"),
+        _src(DAY + 608, mode="Q65A"), _src(DAY + 609, dist=120),
         _src(DAY - D - 1), _src(DAY + 5 * H),            # outside [since, until)
         _src(DAY + 700, tx_loc="", tx_ll=(0.0, 0.0), dist=0),
         _src(DAY + 800, dist=3100, tx="DL1ABC", rx="G4XYZ"),
@@ -311,11 +314,14 @@ def test_chdb_source_query_filters_modes_window_and_dupes():
     spots = meteor.read_spots(_ChdbClient(s), meteor.window(NOW))
     assert sorted((x["t"], x["mode"], x["freq_hz"], x["snr"]) for x in spots) == [
         (DAY + 600, "MSK144", 50260000, 7), (DAY + 600, "MSK144", 50260100, 3),
-        (DAY + 601, "FSK441", 144370000, 3), (DAY + 700, "MSK144", 50260000, 3),
+        (DAY + 601, "FSK441", 144370000, 3), (DAY + 604, "JT6M", 50260000, 3),
+        (DAY + 605, "JTMS", 50260000, 3), (DAY + 606, "FSK315", 50260000, 3),
+        (DAY + 609, "MSK144", 50260000, 3), (DAY + 700, "MSK144", 50260000, 3),
         (DAY + 800, "MSK144", 50260000, 3)]
     out, dropped = meteor.build_rows(spots, NOW)
-    assert dropped == {"no_locator": 1, "no_freq": 0, "too_far": 1}
-    assert sorted(r["band"] for r in out) == ["144", "50", "50"]
+    assert dropped == {"no_locator": 1, "no_freq": 0, "too_near": 1, "too_far": 1}
+    assert sorted(r["mode"] for r in out) == ["FSK315", "FSK441", "JT6M", "JTMS", "MSK144",
+                                              "MSK144"]
     text = json.dumps(out)
     assert not any(c in text for c in CALLS)
 
