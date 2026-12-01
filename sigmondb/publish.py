@@ -286,17 +286,21 @@ SCHEMAS = {
     # Built by sigmondb/iono_cells.py (cli iono-cells, its own venv and timer), never by
     # publish(); they share replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.
     # source: 'wspr' | 'psk' (later 'codar', 'hfdl').  No callsign, locator or end position.
+    # floor_mhz: the two-independent-path floor, NULL without such a pair; floor_max_mhz and
+    # floor_p90_mhz NULL only where every path is held back as sporadic E (paths = 0).
     "iono_cell_hourly": [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
-        ("cell_lat", "Float32"), ("cell_lon", "Float32"), ("floor_mhz", "Float32"),
+        ("cell_lat", "Float32"), ("cell_lon", "Float32"), ("floor_mhz", "Nullable(Float32)"),
+        ("floor_max_mhz", "Nullable(Float32)"), ("floor_p90_mhz", "Nullable(Float32)"),
         ("f_mhz", "Float32"), ("hop_km", "Float32"), ("paths", "UInt32"), ("spots", "UInt32"),
-        ("clamped", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
+        ("clamped", "UInt32"), ("es_paths", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
         ("built_at_utc", "DateTime('UTC')")],
+    # spots, spots_bad count spots; paths_* count deduplicated paths.
     "iono_source_hourly": [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
-        ("spots", "UInt32"), ("paths", "UInt32"), ("kept", "UInt32"),
-        ("dropped_short", "UInt32"), ("dropped_long", "UInt32"), ("dropped_bad", "UInt32"),
-        ("built_at_utc", "DateTime('UTC')")],
+        ("spots", "UInt32"), ("spots_bad", "UInt32"), ("paths", "UInt32"),
+        ("paths_kept", "UInt32"), ("paths_short", "UInt32"), ("paths_long", "UInt32"),
+        ("paths_es", "UInt32"), ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).

@@ -41,41 +41,71 @@ ONE PATH, ONE COUNT.  Within an hour, a path (transmitter locator, receiver loca
   count (`spots`).  Locators compare in upper case.  The path's frequency is the rounded
   one.  ClickHouse does this grouping (path_sql); Python receives one row per path: the two
   ends' positions (as the table gives them; they derive from the locators), the frequency in
-  kHz and the spot count, as RowBinary, and computes the floors in chunks of CHUNK_PATHS
-  paths with numpy (a busy PSK Reporter hour holds about 1.5 million paths).
-  Callsigns and locators never leave the query, and no end position reaches the tables.
+  kHz, the spot count and a hash of each end's locator (for INDEPENDENT PATHS only), as
+  RowBinary, and computes the floors with numpy in chunks of CHUNK_PATHS paths (a busy PSK
+  Reporter hour holds about 1.5 million paths).  Callsigns and locators never leave the
+  query, and no end position or locator hash reaches the tables.
 
-DROPPED, and counted per hour and source in iono_source_hourly:
-  dropped_bad    spots (not paths) with an empty or invalid locator at either end (LOC_RE),
-                 a position out of range or exactly (0, 0), or frequency 0 (PSK Reporter's
-                 band -1: its band is unknown).
-  dropped_short  paths under MIN_PATH_KM.
-  dropped_long   paths over TWO_HOP_MAX_KM.
-  spots counts every spot of the source's modes in the hour on HF or at frequency 0; paths
-  the distinct paths among the good ones; kept = paths - dropped_short - dropped_long.
+SPORADIC E.  A path on 21 MHz or above (ES_MIN_MHZ) shorter than 2,300 km (ES_MAX_KM) is held
+  back from every floor statistic and counted in es_paths.  Sporadic E, at about 105 km,
+  carries 21-28 MHz up to about 2,300 km in one hop; at the solar flux of late 2026 the F2
+  layer mostly cannot carry those frequencies that short, and such a path, read as F2, would
+  set a floor far above the real foF2.  The dry run of 2026-12-01 11Z showed it: 28 MHz over
+  500-600 km set floors of 17.7 and 19.5 MHz over Switzerland, where IRI gave 8.3.  The
+  counts stay, for a later sporadic-E layer.
 
-A CELL'S ROW (cells_from_points, as cellsForHour): the highest floor any control point set
-  in the cell, the frequency and hop of that point; paths with a control point in the cell
-  (a path with both its points there counts once), the spots behind those paths, the
-  control points that took a grazing ray (each one), and the unit-vector mean position of
-  the control points, to 0.1 degree.  When two control points set the same floor, the lower
-  frequency, then the shorter hop, wins (the page breaks ties by row order, which carries
-  no meaning).
+INDEPENDENT PATHS.  One path proves little: a mislabelled frequency, a wrong locator or an
+  odd mode sets a floor no other path supports.  So a cell's floor_mhz is the highest value
+  v such that at least two of its kept paths with floor >= v share neither transmitter
+  locator nor receiver locator (the full locators, compared in upper case, as the dedupe
+  does).  Walking the cell's paths down by floor, the first one with an independent partner
+  at or above its own floor sets it, and f_mhz and hop_km are that path's (two_path_floor).
+  A cell without such a pair has floor_mhz NULL (the page draws it hollow: one path only),
+  and f_mhz, hop_km are those of its highest path.  floor_max_mhz keeps the plain maximum
+  and floor_p90_mhz the 90th percentile of the cell's path floors (linear between closest
+  ranks), so the page can show how much the choice matters.  A path's floor in a cell is
+  its higher control point's there.
+
+DROPPED, and counted per hour and source in iono_source_hourly.  spots and spots_bad count
+  spots; every paths_* column counts deduplicated paths:
+  spots        every spot of the source's modes in the hour on HF or at frequency 0.
+  spots_bad    of those, spots with an empty or invalid locator at either end (LOC_RE), a
+               position out of range or exactly (0, 0), or frequency 0 (PSK Reporter's band
+               -1: its band is unknown).
+  paths        the distinct paths among the good spots, = paths_kept + paths_short +
+               paths_long + paths_es.
+  paths_short  under MIN_PATH_KM.        paths_long  over TWO_HOP_MAX_KM.
+  paths_es     held back as possible sporadic E.
+  paths_kept   the paths behind the floors.
+
+A CELL'S ROW (HourCells, after cellsForHour): the floors above; paths with a kept control
+  point in the cell (a path with both its points there counts once), the spots behind those
+  paths, the kept control points that took a grazing ray (each one), es_paths, and the
+  unit-vector mean position of the kept control points, to 0.1 degree.  A cell that holds
+  only held-back paths still gets a row: paths 0, the floors NULL, f_mhz and hop_km 0, and
+  the position of its held-back points.  Where two paths set the same floor, the lower
+  frequency, then the shorter hop, comes first (the page breaks ties by row order, which
+  carries no meaning).
 
 THE RUN (cli iono-cells, sigmondb-iono-cells.timer, hourly at :25, after iono-model at :20).
-  It rebuilds every completed UTC hour of the previous and current UTC day (LOOKBACK_H, as
-  meteor_spot: late spots land on the next run), and nothing else; --from backfills from an
-  earlier day.  It goes day by day: both sources' rows for a day are computed, then the day
-  is swapped in whole on every host with publish.replace_days (stage table, ALTER TABLE ...
-  REPLACE PARTITION), in both tables.  A day whose source read fails is not written: the
-  hosts keep its last rows.  Days older than the retention (365) go.  Neither table is in
-  publish.ALL_TABLES, and the daily Parquet export (export.py) does not cover them.
+  Hourly it recomputes the last LOOKBACK_H (6) completed hours, where late spots still
+  land; the run whose current hour is NIGHTLY_HOUR (03 UTC, so the 03:25 run) also
+  rebuilds yesterday whole.  --from backfills whole days from an earlier day on.  An hour of
+  a touched day that a host lacks (a first run, a failed one) is recomputed too.  The run
+  goes day by day: it computes both sources' rows for the day's recomputed hours, reads the
+  host's stored rows for the day's other completed hours back, and swaps the merged day in
+  whole with publish.replace_days (stage table, ALTER TABLE ... REPLACE PARTITION), in both
+  tables, as iono_driver does.  A day whose source read fails is not written, nor is a host's
+  day whose stored rows cannot be read: the hosts keep their last rows.  Days older than the
+  retention (365) go.  Neither table is in publish.ALL_TABLES, and the daily Parquet export
+  (export.py) does not cover them.
 
 Credentials for the public hosts as the publisher's (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS; the unit's EnvironmentFile); passwords go only into Basic auth headers and are
 scrubbed from every message (publish.ChHttp).  public_web reads both tables through its grant
 on sigmondb_public.* (sigmondb/sql/public_web_grants.sql).
 """
+import json
 import math
 from datetime import date, datetime, timezone
 
@@ -87,7 +117,8 @@ DATABASE = publish.DATABASE
 CELL_SCHEMA = publish.SCHEMAS[CELL_TABLE]
 SOURCE_SCHEMA = publish.SCHEMAS[SOURCE_TABLE]
 SOURCES = ("wspr", "psk")
-LOOKBACK_H = 24
+LOOKBACK_H = 6
+NIGHTLY_HOUR = 3
 IRI_FIRST_DAY = date(2026, 11, 29)
 CHUNK_PATHS = 200_000
 
@@ -100,6 +131,9 @@ TWO_HOP_MAX_KM = 8000.0
 TWO_HOP_INSET_KM = 2000.0
 TWO_HOP_HOP_KM = 4000.0
 MIN_PATH_KM = 500.0
+# Possible sporadic E, held back from every floor (module docstring, SPORADIC E).
+ES_MIN_MHZ = 21.0
+ES_MAX_KM = 2300.0
 CELL_DEG = 5
 NLAT, NLON = 36, 72
 N_CELLS = NLAT * NLON
@@ -254,15 +288,24 @@ def heights_v(hm):
 
 # --- one hour: paths -> control points -> cells ----------------------------------------------
 
+# txh, rxh: cityHash64 of the upper-cased locators, for the independence test only (they
+# never reach a table).
 PATH_DTYPE = [("tx_lat", "<f4"), ("tx_lon", "<f4"), ("rx_lat", "<f4"), ("rx_lon", "<f4"),
-              ("khz", "<u4"), ("n", "<u4")]
+              ("khz", "<u4"), ("n", "<u4"), ("txh", "<u8"), ("rxh", "<u8")]
 
 
-def path_points(paths, heights):
-    """One chunk of paths (a numpy record array of PATH_DTYPE) -> (points, counts).  points:
-    a dict of arrays, one entry per control point: cell, lat, lon, hop, f, floor, clamped, n
-    and first (False for a two-hop path's second point when its first lies in the same
-    cell: the path then counts once there).  counts: paths, short, long."""
+def is_es(f_mhz, d_km, es_min_mhz=ES_MIN_MHZ):
+    """Possible sporadic E (module docstring, SPORADIC E): held back from every floor."""
+    return f_mhz >= es_min_mhz and d_km < ES_MAX_KM
+
+
+def path_points(paths, heights, es_min_mhz=ES_MIN_MHZ):
+    """One chunk of paths (a numpy record array of PATH_DTYPE) -> (points, counts).
+    points: a dict of arrays, one entry per control point: cell, lat, lon, hop, f, floor,
+    clamped, n, txh, rxh, es (the path may be sporadic E), first (False for a two-hop
+    path's second point when its first lies in the same cell: the path then counts once
+    there) and item (the path's floor in that cell: its higher point's, on the first).
+    counts: paths, short, long, es."""
     np = _np()
     tla, tlo = paths["tx_lat"].astype(np.float64), paths["tx_lon"].astype(np.float64)
     rla, rlo = paths["rx_lat"].astype(np.float64), paths["rx_lon"].astype(np.float64)
@@ -272,9 +315,11 @@ def path_points(paths, heights):
     short = ~(d >= MIN_PATH_KM)
     long_ = d > TWO_HOP_MAX_KM
     keep = ~short & ~long_
+    es = keep & (f >= es_min_mhz) & (d < ES_MAX_KM)
     one = keep & (d <= SINGLE_HOP_MAX_KM)
     two = keep & (d > SINGLE_HOP_MAX_KM)
-    counts = {"paths": int(len(d)), "short": int(short.sum()), "long": int(long_.sum())}
+    counts = {"paths": int(len(d)), "short": int(short.sum()), "long": int(long_.sum()),
+              "es": int(es.sum())}
     i1, i2 = np.nonzero(one)[0], np.nonzero(two)[0]
     fr = TWO_HOP_INSET_KM / d[i2]
     lat1, lon1 = gc_point_v(tla[i1], tlo[i1], rla[i1], rlo[i1], 0.5)
@@ -287,25 +332,57 @@ def path_points(paths, heights):
     cell = cell_of_v(lat, lon)
     floor, clamped = curved_floor_v(f[idx], hop, heights[cell])
     first = np.ones(len(idx), dtype=bool)
-    m = len(i1) + len(i2)
-    first[m:] = cell[m:] != cell[len(i1):m]
+    a, m = len(i1), len(i1) + len(i2)
+    same = cell[m:] == cell[a:m]
+    first[m:] = ~same
+    item = floor.copy()
+    item[a:m] = np.where(same, np.maximum(floor[a:m], floor[m:]), floor[a:m])
     return ({"cell": cell, "lat": lat, "lon": lon, "hop": hop, "f": f[idx], "floor": floor,
-             "clamped": clamped, "n": n[idx], "first": first}, counts)
+             "clamped": clamped, "n": n[idx], "txh": paths["txh"][idx],
+             "rxh": paths["rxh"][idx], "es": es[idx], "first": first, "item": item},
+            counts)
+
+
+def two_path_floor(floors, txs, rxs):
+    """The highest v such that two paths with floor >= v share neither transmitter nor
+    receiver locator, and the index of the path that sets it (the lower of the pair); or
+    (None, None).  floors in descending order.  Walks down the floors; a tie group joins
+    the set before any of its members is tested, so a partner may tie.  Among the set S,
+    the paths that share an end with path k number cnt_tx[k] + cnt_rx[k] - cnt_pair[k]
+    (k itself included), so k has an independent partner when |S| exceeds that."""
+    cnt_tx, cnt_rx, cnt_pair = {}, {}, {}
+    size, k, n = 0, 0, len(floors)
+    while k < n:
+        g = k
+        while g < n and floors[g] == floors[k]:
+            t, r = txs[g], rxs[g]
+            cnt_tx[t] = cnt_tx.get(t, 0) + 1
+            cnt_rx[r] = cnt_rx.get(r, 0) + 1
+            cnt_pair[(t, r)] = cnt_pair.get((t, r), 0) + 1
+            size += 1
+            g += 1
+        for j in range(k, g):
+            t, r = txs[j], rxs[j]
+            if size - (cnt_tx[t] + cnt_rx[r] - cnt_pair[(t, r)]) > 0:
+                return floors[j], j
+        k = g
+    return None, None
 
 
 class HourCells:
-    """The cells of one source and hour, built up from chunks of control points."""
+    """The cells of one source and hour, built up from chunks of control points; the floor
+    statistics wait for the whole hour (rows())."""
 
     def __init__(self):
         np = _np()
-        self.floor = np.full(N_CELLS, -1.0)
-        self.f = np.zeros(N_CELLS)
-        self.hop = np.zeros(N_CELLS)
         self.paths = np.zeros(N_CELLS, dtype=np.int64)
         self.spots = np.zeros(N_CELLS, dtype=np.int64)
         self.clamped = np.zeros(N_CELLS, dtype=np.int64)
-        self.v = np.zeros((3, N_CELLS))
-        self.counts = {"paths": 0, "short": 0, "long": 0}
+        self.es_paths = np.zeros(N_CELLS, dtype=np.int64)
+        self.v = np.zeros((3, N_CELLS))       # F2 control points
+        self.v_es = np.zeros((3, N_CELLS))    # held-back points: an Es-only cell's position
+        self.items = []
+        self.counts = {"paths": 0, "short": 0, "long": 0, "es": 0}
 
     def add(self, pts, counts=None):
         np = _np()
@@ -314,52 +391,90 @@ class HourCells:
         cell = pts["cell"]
         if len(cell) == 0:
             return
-        first = pts["first"]
-        self.paths += np.bincount(cell[first], minlength=N_CELLS)
-        self.spots += np.bincount(cell[first], weights=pts["n"][first],
+        es, first = pts["es"], pts["first"]
+        f2, item = ~es, first & ~es
+        self.paths += np.bincount(cell[item], minlength=N_CELLS)
+        self.spots += np.bincount(cell[item], weights=pts["n"][item],
                                   minlength=N_CELLS).astype(np.int64)
-        self.clamped += np.bincount(cell, weights=pts["clamped"],
+        self.clamped += np.bincount(cell[f2], weights=pts["clamped"][f2],
                                     minlength=N_CELLS).astype(np.int64)
+        self.es_paths += np.bincount(cell[first & es], minlength=N_CELLS)
         la, lo = pts["lat"] * np.pi / 180, pts["lon"] * np.pi / 180
         for k, comp in enumerate((np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo),
                                   np.sin(la))):
-            self.v[k] += np.bincount(cell, weights=comp, minlength=N_CELLS)
-        # the highest floor per cell; ties: lower frequency, then shorter hop
-        order = np.lexsort((pts["hop"], pts["f"], -pts["floor"], cell))
-        c_sorted = cell[order]
-        head = order[np.r_[True, c_sorted[1:] != c_sorted[:-1]]]
-        c = cell[head]
-        better = pts["floor"][head] > self.floor[c]
-        c, head = c[better], head[better]
-        self.floor[c] = pts["floor"][head]
-        self.f[c] = pts["f"][head]
-        self.hop[c] = pts["hop"][head]
+            self.v[k] += np.bincount(cell[f2], weights=comp[f2], minlength=N_CELLS)
+            self.v_es[k] += np.bincount(cell[es], weights=comp[es], minlength=N_CELLS)
+        self.items.append({k: pts[src][item] for k, src in (
+            ("cell", "cell"), ("floor", "item"), ("f", "f"), ("hop", "hop"), ("txh", "txh"),
+            ("rxh", "rxh"))})
+
+    def floors(self):
+        """{cell: (floor, f, hop, floor_max, floor_p90)}, floor None without a pair."""
+        np = _np()
+        if not self.items:
+            return {}
+        it = {k: np.concatenate([x[k] for x in self.items]) for k in self.items[0]}
+        if len(it["cell"]) == 0:
+            return {}
+        # descending floor per cell; ties: lower frequency, then shorter hop
+        order = np.lexsort((it["hop"], it["f"], -it["floor"], it["cell"]))
+        cell, floor = it["cell"][order], it["floor"][order]
+        f, hop = it["f"][order], it["hop"][order]
+        txh, rxh = it["txh"][order], it["rxh"][order]
+        starts = np.nonzero(np.r_[True, cell[1:] != cell[:-1]])[0]
+        ends = np.r_[starts[1:], len(cell)]
+        out = {}
+        for s, e in zip(starts.tolist(), ends.tolist()):
+            seg = floor[s:e]
+            n = e - s
+            # the 90th percentile, linear between closest ranks (numpy's default)
+            q = 0.9 * (n - 1)
+            lo = int(math.floor(q))
+            a_lo = seg[n - 1 - lo]
+            a_hi = seg[n - 1 - min(lo + 1, n - 1)]
+            p90 = float(a_lo + (a_hi - a_lo) * (q - lo))
+            v, j = two_path_floor(seg.tolist(), txh[s:e].tolist(), rxh[s:e].tolist())
+            out[int(cell[s])] = (v, float(f[s + j]) if j is not None else None,
+                                 float(hop[s + j]) if j is not None else None,
+                                 float(seg[0]), p90, float(f[s]), float(hop[s]))
+        return out
 
     def rows(self, hour, source, built_at):
-        """The table rows, one per cell with a control point, in cell order."""
+        """The table rows, one per cell with a control point, in cell order.  Without a
+        two-path floor, floor_mhz is None and f_mhz, hop_km come from the highest path;
+        in a cell that holds only held-back (Es) paths, the floors are None and f_mhz,
+        hop_km 0."""
         np = _np()
+        fl = self.floors()
         out = []
-        for c in np.nonzero(self.paths)[0]:
-            x, y, z = self.v[:, c]
+
+        def r4(x):
+            return None if x is None else round(x, 4)
+        for c in np.nonzero(self.paths + self.es_paths)[0]:
+            x, y, z = self.v[:, c] if self.paths[c] else self.v_es[:, c]
             lat = round(math.degrees(math.atan2(z, math.hypot(x, y))), 1)
             lon = round(math.degrees(math.atan2(y, x)), 1)
             lon = -180.0 if lon >= 180.0 else lon
             cla, clo = cell_centre(c)
+            v, f, hop, fmax, p90, fm, hm = fl.get(int(c), (None,) * 7)
+            if v is None:
+                f, hop = fm or 0.0, hm or 0.0
             out.append({"hour_utc": int(hour), "source": source, "cell_lat": cla,
-                        "cell_lon": clo, "floor_mhz": round(float(self.floor[c]), 4),
-                        "f_mhz": round(float(self.f[c]), 6),
-                        "hop_km": round(float(self.hop[c]), 1),
-                        "paths": int(self.paths[c]), "spots": int(self.spots[c]),
-                        "clamped": int(self.clamped[c]), "lat": lat, "lon": lon,
+                        "cell_lon": clo, "floor_mhz": r4(v), "floor_max_mhz": r4(fmax),
+                        "floor_p90_mhz": r4(p90), "f_mhz": round(float(f), 6),
+                        "hop_km": round(float(hop), 1), "paths": int(self.paths[c]),
+                        "spots": int(self.spots[c]), "clamped": int(self.clamped[c]),
+                        "es_paths": int(self.es_paths[c]), "lat": lat, "lon": lon,
                         "built_at_utc": int(built_at)})
         return out
 
 
-def cells_for_hour(chunks, heights):
-    """Paths (an iterable of PATH_DTYPE record arrays) -> HourCells."""
+def cells_for_hour(chunks, heights, es_min_mhz=ES_MIN_MHZ):
+    """Paths (an iterable of PATH_DTYPE record arrays) -> HourCells.  es_min_mhz=inf turns
+    the sporadic-E hold-back off (the parity test: the page's HFDL method has none)."""
     acc = HourCells()
     for paths in chunks:
-        pts, counts = path_points(paths, heights)
+        pts, counts = path_points(paths, heights, es_min_mhz)
         acc.add(pts, counts)
     return acc
 
@@ -390,7 +505,8 @@ def path_sql(source, a, b):
     return ("/* iono_cells:paths */ SELECT toFloat32(any(tx_lat)) AS tla, "
             "toFloat32(any(tx_lon)) AS tlo, toFloat32(any(rx_lat)) AS rla, "
             "toFloat32(any(rx_lon)) AS rlo, toUInt32(intDiv(frequency + 500, 1000)) AS khz, "
-            "toUInt32(count()) AS n FROM %s WHERE %s AND frequency >= %d AND frequency <= %d "
+            "toUInt32(count()) AS n, cityHash64(upper(tx_loc)) AS txh, "
+            "cityHash64(upper(rx_loc)) AS rxh FROM %s WHERE %s AND frequency >= %d AND frequency <= %d "
             "AND %s GROUP BY upper(tx_loc), upper(rx_loc), khz FORMAT RowBinary"
             % (table, w, HF_MIN_HZ, HF_MAX_HZ, GOOD))
 
@@ -501,10 +617,51 @@ def _day_of(t):
     return datetime.fromtimestamp(int(t), timezone.utc).date()
 
 
-def window(now, since=None):
-    """The completed hours a run rebuilds (publish.history_window over LOOKBACK_H): the
-    previous and current UTC day, or from `since` (unix) on."""
-    return publish.history_window(now, LOOKBACK_H, since)
+def plan_hours(now, since=None):
+    """(hours to recompute, until): until is the start of the current UTC hour.  Hourly, the
+    last LOOKBACK_H completed hours; in the NIGHTLY_HOUR run, also the whole of yesterday;
+    with `since` (unix, a backfill), every hour from the start of its UTC day on."""
+    until = int(now) // 3600 * 3600
+    if since is not None:
+        return list(range(int(since) // 86400 * 86400, until, 3600)), until
+    hours = set(range(until - LOOKBACK_H * 3600, until, 3600))
+    if (until // 3600) % 24 == NIGHTLY_HOUR:
+        y = until // 86400 * 86400 - 86400
+        hours |= set(range(y, y + 86400, 3600))
+    return sorted(hours), until
+
+
+def _exists(ch, table):
+    return ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() == "1"
+
+
+def stored_hours(ch, a, b):
+    """{(hour, source)} that iono_source_hourly holds over [a, b) on one host."""
+    if not _exists(ch, SOURCE_TABLE):
+        return set()
+    out = set()
+    for line in ch.run("/* iono_cells:stored_hours */ SELECT DISTINCT toUInt32(hour_utc) AS h, "
+                       "source FROM %s.%s WHERE hour_utc >= %d AND hour_utc < %d FORMAT TSV"
+                       % (DATABASE, SOURCE_TABLE, int(a), int(b))).splitlines():
+        f = line.split("\t")
+        if len(f) == 2:
+            out.add((int(f[0]), f[1]))
+    return out
+
+
+def read_stored(ch, table, day, hours):
+    """The stored rows of `table` for the given hours of one UTC day, as JSON-ready dicts in
+    the schema's column order (DateTime columns as unix seconds); [] when absent."""
+    hours = set(hours)
+    if not hours or not _exists(ch, table):
+        return []
+    cols = ", ".join("toUInt32(%s) AS %s" % (c, c) if t.startswith("DateTime") else c
+                     for c, t in publish.SCHEMAS[table])
+    text = ch.run("/* iono_cells:stored */ SELECT %s FROM %s.%s WHERE hour_utc >= %d AND "
+                  "hour_utc < %d FORMAT JSONEachRow" % (cols, DATABASE, table, int(day),
+                                                         int(day) + 86400))
+    rows = [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+    return [r for r in rows if int(r["hour_utc"]) in hours]
 
 
 def build_hour(src, source, hour, heights, chunk_paths=CHUNK_PATHS):
@@ -516,19 +673,19 @@ def build_hour(src, source, hour, heights, chunk_paths=CHUNK_PATHS):
 def source_row(hour, source, summary, counts, built_at):
     spots, bad = summary
     return {"hour_utc": int(hour), "source": source, "spots": int(spots),
-            "paths": int(counts["paths"]),
-            "kept": int(counts["paths"] - counts["short"] - counts["long"]),
-            "dropped_short": int(counts["short"]), "dropped_long": int(counts["long"]),
-            "dropped_bad": int(bad), "built_at_utc": int(built_at)}
+            "spots_bad": int(bad), "paths": int(counts["paths"]),
+            "paths_kept": int(counts["paths"] - counts["short"] - counts["long"]
+                              - counts["es"]),
+            "paths_short": int(counts["short"]), "paths_long": int(counts["long"]),
+            "paths_es": int(counts["es"]), "built_at_utc": int(built_at)}
 
 
-def build_day(src, day_start, until, heights, built_at, sources=SOURCES, out=print,
-              clock=None, chunk_paths=CHUNK_PATHS):
-    """(cell rows, source rows) of one UTC day's completed hours before `until`."""
+def build_hours(src, hours, heights, built_at, sources=SOURCES, out=print, clock=None,
+                chunk_paths=CHUNK_PATHS):
+    """(cell rows, source rows) of the given hours (all in one UTC day)."""
     import time
     clock = clock or time.monotonic
     np = _np()
-    hours = list(range(day_start, min(day_start + 86400, until), 3600))
     cells, srows = [], []
     for source in sources:
         t0 = clock()
@@ -543,35 +700,61 @@ def build_day(src, day_start, until, heights, built_at, sources=SOURCES, out=pri
             n_cells += len(rows)
             n_paths += acc.counts["paths"]
         out("%s %s: %d h, %d paths, %d cell-hours, %.1f s" % (
-            _day_of(day_start), source, len(hours), n_paths, n_cells, clock() - t0))
+            _day_of(hours[0]), source, len(hours), n_paths, n_cells, clock() - t0))
     return cells, srows
 
 
 def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
         retention_days=publish.HISTORY_RETENTION_DAYS, dry_run=False, timeout=120.0,
         urlopen=None, out=print, chunk_paths=CHUNK_PATHS):
-    """One run.  Returns the failures as (host or 'source', table or day, message)."""
+    """One run (module docstring, THE RUN).  Returns the failures as (host or 'source',
+    table or day, message)."""
     now = publish.now_utc() if now is None else now
     built_at = int(now)
-    win = window(now, since)
-    if not win["days"]:
+    hours, until = plan_hours(now, since)
+    if not hours:
         out("iono-cells: no completed hour to build")
         return []
     chs = [(h, publish.ChHttp(h, user, password, timeout=timeout, urlopen=urlopen))
            for h in hosts]
-    heights = read_heights(chs, win["since"], win["until"], out)
-    n_hours = (win["until"] - win["since"]) // 3600
-    missing = n_hours - len([h for h in heights if win["since"] <= h < win["until"]])
+    fails = []
+
+    def host_failed(host, ch, what, e):
+        msg = ch.scrub(str(e) if isinstance(e, publish.PublishError)
+                       else "%s: %s" % (type(e).__name__, e))
+        fails.append((host, what, msg))
+        out("%s %s: FAILED: %s" % (host, what, msg))
+
+    days = sorted({h // 86400 * 86400 for h in hours})
+    rebuild = set(hours)
+    live = []
+    for host, ch in chs:      # an hour a host lacks is rebuilt, not left empty
+        try:
+            have = stored_hours(ch, days[0], days[-1] + 86400)
+        except Exception as e:
+            host_failed(host, ch, "stored hours", e)
+            continue
+        live.append((host, ch))
+        lack = {h for d in days for h in range(d, min(d + 86400, until), 3600)
+                if any((h, s) not in have for s in sources)}
+        if lack - rebuild:
+            out("%s: lacks %d earlier hour(s); rebuilding them" % (host, len(lack - rebuild)))
+        rebuild |= lack
+    first = min(rebuild)
+    heights = read_heights(live or chs, first, until, out)
+    n_hours = len(rebuild)
+    missing = len([h for h in rebuild if h not in heights])
     if missing:
-        early = _day_of(win["since"]) < IRI_FIRST_DAY
+        early = _day_of(first) < IRI_FIRST_DAY
         out("iono_model_hourly lacks %d of %d hour(s): those reflect at %g km%s" % (
             missing, n_hours, H_ASSUMED_KM,
             " (the IRI grid starts %s)" % IRI_FIRST_DAY if early else ""))
-    fails = []
-    for day in win["days"]:
+    for day in days:
+        todo = sorted(h for h in rebuild if day <= h < day + 86400)
+        keep = [h for h in range(day, min(day + 86400, until), 3600) if h not in rebuild]
         try:
-            cells, srows = build_day(src, day, win["until"], heights, built_at, sources,
-                                     out=out, chunk_paths=chunk_paths)
+            cells, srows = build_hours(src, todo, heights, built_at, sources, out=out,
+                                       chunk_paths=chunk_paths)
         except Exception as e:
             msg = src.scrub(str(e) if isinstance(e, publish.PublishError)
                             else "%s: %s" % (type(e).__name__, e))
@@ -579,20 +762,24 @@ def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
             out("%s: source read FAILED, day not written: %s" % (_day_of(day), msg))
             continue
         if dry_run:
-            out("%s: dry run, would write %d cell rows and %d source rows" % (
-                _day_of(day), len(cells), len(srows)))
+            out("%s: dry run, would write %d cell rows and %d source rows for %d hour(s), "
+                "keeping %d stored hour(s)" % (_day_of(day), len(cells), len(srows),
+                                               len(todo), len(keep)))
             continue
-        for host, ch in chs:
+        for host, ch in live:
+            try:
+                kept = {t: read_stored(ch, t, day, keep) for t in (CELL_TABLE, SOURCE_TABLE)}
+            except Exception as e:
+                host_failed(host, ch, "stored rows %s" % _day_of(day), e)
+                continue
             for table, rows, schema in ((CELL_TABLE, cells, CELL_SCHEMA),
                                         (SOURCE_TABLE, srows, SOURCE_SCHEMA)):
                 try:
-                    n = publish.replace_days(ch, table, rows, [day],
+                    n = publish.replace_days(ch, table, kept[table] + rows, [day],
                                              retention_days=retention_days, now=now,
                                              schema=schema, database=DATABASE)
-                    out("%s %s %s: %d rows" % (host, table, _day_of(day), n))
+                    out("%s %s %s: %d rows (%d h rebuilt, %d h kept)" % (
+                        host, table, _day_of(day), n, len(todo), len(keep)))
                 except Exception as e:
-                    msg = ch.scrub(str(e) if isinstance(e, publish.PublishError)
-                                   else "%s: %s" % (type(e).__name__, e))
-                    fails.append((host, table, msg))
-                    out("%s %s %s: FAILED: %s" % (host, table, _day_of(day), msg))
+                    host_failed(host, ch, table, e)
     return fails

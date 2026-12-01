@@ -194,7 +194,8 @@ def test_model_height_parity_with_fallback(parity):
 def _paths_array(rows):
     a = np.zeros(len(rows), dtype=ic.PATH_DTYPE)
     for k, r in enumerate(rows):
-        a[k] = (r["tx_lat"], r["tx_lon"], r["rx_lat"], r["rx_lon"], r["freq_hz"] // 1000, r["n"])
+        a[k] = (r["tx_lat"], r["tx_lon"], r["rx_lat"], r["rx_lon"], r["freq_hz"] // 1000, r["n"],
+                k + 1, 10 ** 6 + k)
     return a
 
 
@@ -209,8 +210,10 @@ def _heights(hmap):
 def test_an_hour_s_cells_match_cells_for_hour(parity, chunk):
     hc = parity["cases"]["hour"]
     arr = _paths_array(hc["rows"])
+    # the page's HFDL method holds nothing back as sporadic E: compare with that off
     acc = ic.cells_for_hour((arr[k:k + chunk] for k in range(0, len(arr), chunk)),
-                            _heights(hc["heights"]))
+                            _heights(hc["heights"]), es_min_mhz=math.inf)
+    fl = acc.floors()
     want = parity["answers"]["hour"]
     assert acc.counts["short"] == want["dropped"]["short"]
     assert acc.counts["long"] == want["dropped"]["long"]
@@ -219,7 +222,8 @@ def test_an_hour_s_cells_match_cells_for_hour(parity, chunk):
     assert len(rows) == len(want["cells"]) > 50
     for row, (cell, floor, f, paths, heard, clamped, lat, lon) in zip(rows, want["cells"]):
         assert ic.cell_of(row["cell_lat"], row["cell_lon"]) == cell
-        assert _close(acc.floor[cell], floor) and _close(acc.f[cell], f)
+        assert _close(fl[cell][3], floor) and _close(fl[cell][5], f)    # floor_max: its f
+        assert row["floor_max_mhz"] == round(floor, 4)
         assert (row["paths"], row["spots"], row["clamped"]) == (paths, heard, clamped)
         assert row["lat"] == round(lat, 1)
         assert row["lon"] == (-180.0 if round(lon, 1) >= 180 else round(lon, 1))
@@ -238,9 +242,9 @@ def _along_equator(d_km):
     return (0.0, 0.0), (0.0, d_km / ic.R_E * 180 / math.pi)
 
 
-def _one(d_km, f_khz=14097, n=1, at=(0.0, 0.0)):
+def _one(d_km, f_khz=14097, n=1, at=(0.0, 0.0), tx=1, rx=2):
     a, b = _along_equator(d_km)
-    return (at[0] + a[0], at[1] + a[1], at[0] + b[0], at[1] + b[1], f_khz, n)
+    return (at[0] + a[0], at[1] + a[1], at[0] + b[0], at[1] + b[1], f_khz, n, tx, rx)
 
 
 def _arr(*paths):
@@ -250,7 +254,7 @@ def _arr(*paths):
 def test_the_500_and_8000_km_cuts_and_the_hop_switch_at_3500():
     pts, counts = ic.path_points(_arr(_one(499.0), _one(501.0), _one(3499.0), _one(3501.0),
                                       _one(7999.0), _one(8001.0)), np.full(ic.N_CELLS, 300.0))
-    assert counts == {"paths": 6, "short": 1, "long": 1}
+    assert counts == {"paths": 6, "short": 1, "long": 1, "es": 0}
     # 501 and 3499 km: one point each, hop = length; 3501 and 7999: two each, hop 4000
     hops = sorted(pts["hop"].tolist())
     assert len(hops) == 6
@@ -276,13 +280,99 @@ def test_a_two_hop_path_with_both_points_in_one_cell_counts_once_there():
     assert [(r["paths"], r["spots"], r["hop_km"]) for r in rows] == [(1, 3, 4000.0)] * 2
 
 
-def test_the_highest_floor_wins_with_its_frequency_and_hop():
+def _floor(f_khz, d=1000.0, h=300.0):
+    return round(ic.curved_floor(f_khz / 1000, d, h)[0], 4)
+
+
+def test_one_transmitter_heard_by_many_does_not_make_a_floor():
+    # three paths, one transmitter and one receiver locator: no independent pair
     paths = _arr(_one(1000.0, f_khz=7040), _one(1000.0, f_khz=14097), _one(1000.0, f_khz=3570))
     acc = ic.cells_for_hour([paths[:1], paths[1:]], np.full(ic.N_CELLS, 300.0))
     (row,) = acc.rows(DAY, "wspr", NOW)
-    assert row["f_mhz"] == 14.097 and row["paths"] == 3
-    assert row["floor_mhz"] == round(ic.curved_floor(14.097, 1000.0, 300.0)[0], 4)
-    assert row["hop_km"] == pytest.approx(1000.0, abs=0.05)
+    assert row["floor_mhz"] is None and row["paths"] == 3
+    assert row["floor_max_mhz"] == _floor(14097)
+    assert row["f_mhz"] == 14.097 and row["hop_km"] == pytest.approx(1000.0, abs=0.05)
+    # the same transmitter to other receivers: every pair shares the transmitter
+    paths = _arr(*[_one(1000.0, f_khz=k, tx=1, rx=10 + k) for k in (7040, 14097, 3570)])
+    (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0)).rows(DAY, "wspr", NOW)
+    assert row["floor_mhz"] is None
+    # ... and one receiver hearing many transmitters
+    paths = _arr(*[_one(1000.0, f_khz=k, tx=10 + k, rx=2) for k in (7040, 14097, 3570)])
+    (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0)).rows(DAY, "wspr", NOW)
+    assert row["floor_mhz"] is None
+
+
+def test_a_lone_outlier_no_longer_sets_the_floor():
+    paths = _arr(_one(1000.0, f_khz=18100, tx=1, rx=2),       # the outlier
+                 _one(1000.0, f_khz=14097, tx=1, rx=3),       # shares its transmitter
+                 _one(1000.0, f_khz=10140, tx=4, rx=5),       # independent of both
+                 _one(1000.0, f_khz=7040, tx=6, rx=7))
+    (row,) = ic.cells_for_hour([paths[2:], paths[:2]], np.full(ic.N_CELLS, 300.0)).rows(
+        DAY, "psk", NOW)
+    # 18.1 pairs with nothing at or above it but 14.097 (same tx); 14.097 pairs with
+    # 18.1 (same tx) or nothing else above; 10.14 pairs with 18.1 (independent): 10.14 sets it
+    assert row["floor_mhz"] == _floor(10140) and row["f_mhz"] == 10.14
+    assert row["floor_max_mhz"] == _floor(18100) and row["paths"] == 4
+
+
+def test_a_partner_may_tie_and_the_lower_path_sets_the_floor():
+    paths = _arr(_one(1000.0, f_khz=14097, tx=1, rx=2), _one(1000.0, f_khz=14097, tx=3, rx=4),
+                 _one(1000.0, f_khz=21000, tx=1, rx=4))
+    (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0), es_min_mhz=math.inf).rows(
+        DAY, "psk", NOW)
+    # 21.0 shares an end with each; the two 14.097 paths are independent and tie
+    assert row["floor_mhz"] == _floor(14097) and row["floor_max_mhz"] == _floor(21000)
+
+
+def test_two_path_floor_walk():
+    tp = ic.two_path_floor
+    assert tp([], [], []) == (None, None)
+    assert tp([9.0], ["a"], ["x"]) == (None, None)
+    assert tp([9.0, 8.0], ["a", "b"], ["x", "y"]) == (8.0, 1)
+    assert tp([9.0, 8.0, 7.0], ["a", "a", "b"], ["x", "y", "y"]) == (7.0, 2)
+    assert tp([9.0, 8.0, 7.0], ["a", "a", "b"], ["x", "y", "z"]) == (7.0, 2)
+    assert tp([9.0, 8.0, 7.0], ["a", "b", "c"], ["x", "x", "x"]) == (None, None)
+    assert tp([9.0, 9.0], ["a", "b"], ["x", "y"]) == (9.0, 0)
+    # a duplicate of the same (tx, rx) at another frequency is not independent of itself
+    assert tp([9.0, 8.0, 5.0], ["a", "a", "c"], ["x", "x", "z"]) == (5.0, 2)
+
+
+def test_p90_is_numpy_s_linear_percentile():
+    for n in (1, 2, 3, 7, 10, 31):
+        fk = [3000 + 977 * k for k in range(n)]
+        paths = _arr(*[_one(1000.0, f_khz=f, tx=k, rx=100 + k) for k, f in enumerate(fk)])
+        (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0),
+                                   es_min_mhz=math.inf).rows(DAY, "psk", NOW)
+        want = np.percentile([ic.curved_floor(f / 1000, 1000.0, 300.0)[0] for f in fk], 90)
+        assert row["floor_p90_mhz"] == round(float(want), 4)
+
+
+@pytest.mark.parametrize("f_khz,d,es", [(21000, 2299.0, True), (20999, 2299.0, False),
+                                        (21000, 2301.0, False), (28074, 600.0, True),
+                                        (28074, 499.0, False), (14097, 1000.0, False)])
+def test_the_sporadic_e_hold_back_edges(f_khz, d, es):
+    pts, counts = ic.path_points(_arr(_one(d, f_khz=f_khz)), np.full(ic.N_CELLS, 300.0))
+    assert counts["es"] == int(es)
+    if d < ic.MIN_PATH_KM:
+        assert counts["short"] == 1 and len(pts["cell"]) == 0
+        return
+    assert bool(pts["es"][0]) is es
+    assert ic.is_es(f_khz / 1000, d) is es
+
+
+def test_held_back_paths_set_no_floor_and_are_counted():
+    paths = _arr(_one(600.0, f_khz=28074, tx=1, rx=2), _one(600.0, f_khz=24915, tx=3, rx=4),
+                 _one(1000.0, f_khz=7040, tx=5, rx=6), _one(1000.0, f_khz=10136, tx=7, rx=8))
+    (row,) = ic.cells_for_hour([paths], np.full(ic.N_CELLS, 300.0)).rows(DAY, "psk", NOW)
+    assert row["es_paths"] == 2 and row["paths"] == 2
+    assert row["floor_max_mhz"] == _floor(10136) and row["floor_mhz"] == _floor(7040)
+    assert row["spots"] == 2
+    # a cell with held-back paths only: a row with NULL floors and the Es count
+    (row,) = ic.cells_for_hour([paths[:2]], np.full(ic.N_CELLS, 300.0)).rows(DAY, "psk", NOW)
+    assert (row["paths"], row["es_paths"], row["spots"], row["clamped"]) == (0, 2, 0, 0)
+    assert row["floor_mhz"] is row["floor_max_mhz"] is row["floor_p90_mhz"] is None
+    assert (row["f_mhz"], row["hop_km"]) == (0.0, 0.0)
+    assert row["lat"] == 0.0 and row["lon"] == pytest.approx(300 / ic.R_E * 180 / math.pi, abs=0.06)
 
 
 def test_the_cell_height_comes_from_the_model_else_300():
@@ -342,15 +432,16 @@ def test_chunks_of_cut_whole_rows_and_refuse_a_torn_one():
 def test_the_tables_carry_the_contract_and_nothing_that_identifies():
     assert publish.SCHEMAS["iono_cell_hourly"] == [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
-        ("cell_lat", "Float32"), ("cell_lon", "Float32"), ("floor_mhz", "Float32"),
+        ("cell_lat", "Float32"), ("cell_lon", "Float32"), ("floor_mhz", "Nullable(Float32)"),
+        ("floor_max_mhz", "Nullable(Float32)"), ("floor_p90_mhz", "Nullable(Float32)"),
         ("f_mhz", "Float32"), ("hop_km", "Float32"), ("paths", "UInt32"), ("spots", "UInt32"),
-        ("clamped", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
+        ("clamped", "UInt32"), ("es_paths", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
         ("built_at_utc", "DateTime('UTC')")]
     assert publish.SCHEMAS["iono_source_hourly"] == [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
-        ("spots", "UInt32"), ("paths", "UInt32"), ("kept", "UInt32"),
-        ("dropped_short", "UInt32"), ("dropped_long", "UInt32"), ("dropped_bad", "UInt32"),
-        ("built_at_utc", "DateTime('UTC')")]
+        ("spots", "UInt32"), ("spots_bad", "UInt32"), ("paths", "UInt32"),
+        ("paths_kept", "UInt32"), ("paths_short", "UInt32"), ("paths_long", "UInt32"),
+        ("paths_es", "UInt32"), ("built_at_utc", "DateTime('UTC')")]
     for t in ("iono_cell_hourly", "iono_source_hourly"):
         names = " ".join(c for c, _ in publish.SCHEMAS[t])
         assert not re.search(r"sign|call|loc|tx_|rx_|grid", names)
@@ -362,9 +453,10 @@ def test_the_tables_carry_the_contract_and_nothing_that_identifies():
     assert list(row) == [c for c, _ in publish.SCHEMAS["iono_cell_hourly"]]
     srow = ic.source_row(DAY, "wspr", (5, 1), acc.counts, NOW)
     assert list(srow) == [c for c, _ in publish.SCHEMAS["iono_source_hourly"]]
-    # the path query returns positions, kHz and counts only: no sign, no locator
+    # the path query returns positions, kHz, counts and locator hashes: no sign, no locator
     sel = ic.path_sql("psk", DAY, DAY + H).split(" FROM ")[0]
-    assert "sign" not in sel and "_loc" not in sel
+    bare = sel.replace("cityHash64(upper(tx_loc))", "").replace("cityHash64(upper(rx_loc))", "")
+    assert "sign" not in sel and "_loc" not in bare and "AS txh" in sel
 
 
 def test_queries_filter_on_time_first_modes_and_hf():
@@ -391,11 +483,18 @@ def test_public_web_may_read_the_tables():
     assert ic.DATABASE == "sigmondb_public" and "sigmondb_public.*" in granted
 
 
-def test_window_is_the_previous_and_current_utc_day():
-    w = ic.window(NOW)
-    assert w["days"] == [DAY - D, DAY] and w["until"] == DAY + 5 * H
-    assert ic.window(DAY + 25 * 60)["days"] == [DAY - D]
-    assert ic.window(NOW, since=DAY - 10 * D)["days"][0] == DAY - 10 * D
+def test_plan_hours_last_six_nightly_yesterday_and_backfill():
+    hours, until = ic.plan_hours(NOW)                           # 05:25Z
+    assert until == DAY + 5 * H and hours == list(range(DAY - H, DAY + 5 * H, H))
+    hours, until = ic.plan_hours(DAY + 15 * H + 25 * 60)        # 15:25Z: 09-14Z
+    assert hours == list(range(DAY + 9 * H, DAY + 15 * H, H))
+    hours, until = ic.plan_hours(DAY + 3 * H + 25 * 60)         # 03:25Z: yesterday whole too
+    assert hours == list(range(DAY - D, DAY + 3 * H, H))
+    hours, until = ic.plan_hours(DAY + 2 * H + 25 * 60)         # 02:25Z: 20Z-01Z only
+    assert hours == list(range(DAY - 4 * H, DAY + 2 * H, H))
+    hours, until = ic.plan_hours(NOW, since=DAY - 10 * D + 7 * H)
+    assert hours == list(range(DAY - 10 * D, DAY + 5 * H, H))
+    assert ic.LOOKBACK_H == 6 and ic.NIGHTLY_HOUR == 3
 
 
 # --- the CLI and the units ------------------------------------------------------------------
@@ -589,7 +688,7 @@ def test_chdb_wspr_reads_every_row_on_hf():
     assert ic.read_summary(_ChdbSrc(s), "wspr", DAY, DAY + 3 * H) == {DAY + 2 * H: (5, 1)}
 
 
-def test_chdb_run_replaces_days_keeps_others_and_the_pages_queries_run(monkeypatch):
+def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch):
     s = _chdb()
     ch = _ChdbCh(s)
     monkeypatch.setattr(publish, "ChHttp", lambda *a, **k: ch)
@@ -600,73 +699,112 @@ def test_chdb_run_replaces_days_keeps_others_and_the_pages_queries_run(monkeypat
             "72), -177.5 + 5 * (number %% 72), 8, 420.4, 100, '2026-12-01', 'm', 0 FROM "
             "numbers(2592)" % (DAY + 4 * H))
     old = DAY - 5 * D
+    h4 = DAY + 4 * H
     s.query("INSERT INTO pskreporter.rx VALUES " + ", ".join([
-        _psk(old + 100), _psk(DAY - D + 100), _psk(DAY + 4 * H + 100),
-        _psk(DAY + 4 * H + 200, tx="DL1ABC", rx="W9RX", tx_ll=(50.0, 10.0), tx_loc="JO50",
-             freq=21074000, band=21),                       # ~7,100 km: two control points
-        _psk(DAY + 4 * H + 300, rx_ll=(40.5, -95.0), rx_loc="EM10")]))   # 56 km: short
-    s.query("INSERT INTO wspr.rx VALUES " + _wspr(DAY + 4 * H + 100))
+        _psk(old + 100), _psk(DAY - D + 100),
+        _psk(h4 + 100),                                     # NA -> FAR, 14,076 kHz
+        _psk(h4 + 150, tx="W0AB", rx="K9CD", tx_loc="EM11", rx_loc="EN53", freq=10136000,
+             band=10),                                      # the same cell, independent
+        _psk(h4 + 160, tx_loc="EM12", freq=28074000, band=28),   # ~860 km on 10 m: Es
+        _psk(h4 + 200, tx="DL1ABC", rx="W9RX", tx_ll=(50.0, 10.0), tx_loc="JO50",
+             freq=21074000, band=21),                       # ~7,100 km: two lone points
+        _psk(h4 + 300, rx_ll=(40.5, -95.0), rx_loc="EM10")]))   # 56 km: short
+    s.query("INSERT INTO wspr.rx VALUES " + _wspr(h4 + 100))
     lines = []
     src = _ChdbSrc(s)
     assert ic.run(src, ["h"], "u", "p", now=NOW, since=old, out=lines.append) == []
     q = lambda sql: str(s.query(sql, "TSV")).strip()   # noqa: E731
-    assert q("SELECT toDate(hour_utc) AS d, source, count(), sum(paths) FROM "
+    assert q("SELECT toDate(hour_utc) AS d, source, count(), sum(paths), sum(es_paths) FROM "
              "sigmondb_public.iono_cell_hourly GROUP BY d, source ORDER BY d, source") == (
-        "2026-11-26\tpsk\t1\t1\n2026-11-30\tpsk\t1\t1\n"
-        "2026-12-01\tpsk\t3\t3\n2026-12-01\twspr\t1\t1")
+        "2026-11-26\tpsk\t1\t1\t0\n2026-11-30\tpsk\t1\t1\t0\n"
+        "2026-12-01\tpsk\t3\t4\t1\n2026-12-01\twspr\t1\t1\t0")
     # one source row per hour per source: 5 days x 24 + 5 hours, x 2 sources
     assert q("SELECT count() FROM sigmondb_public.iono_source_hourly") == str(2 * (5 * 24 + 5))
-    assert q("SELECT spots, paths, kept, dropped_short, dropped_long, dropped_bad FROM "
-             "sigmondb_public.iono_source_hourly WHERE source = 'psk' AND hour_utc = %d"
-             % (DAY + 4 * H)) == "3\t3\t2\t1\t0\t0"
-    # the 04Z floors reflect at round(420.4) = 420 km; the 26 Nov one at 300
+    assert q("SELECT spots, spots_bad, paths, paths_kept, paths_short, paths_long, paths_es "
+             "FROM sigmondb_public.iono_source_hourly WHERE source = 'psk' AND hour_utc = %d"
+             % h4) == "5\t0\t5\t3\t1\t0\t1"
+    # 04Z reflects at round(420.4) = 420 km, 26 Nov at 300.  The NA cell: two independent
+    # paths, so 10.136 MHz sets the floor; 14.076 the maximum; the 10 m path held back
     hop = ic.gc_dist_km(NA, FAR)
-    f420 = round(ic.curved_floor(14.076, hop, 420.0)[0], 4)
-    f300 = round(ic.curved_floor(14.076, hop, 300.0)[0], 4)
-    assert q("SELECT round(floor_mhz, 4) FROM sigmondb_public.iono_cell_hourly WHERE "
-             "hour_utc = %d AND source = 'psk' AND f_mhz < 15" % (DAY + 4 * H)) == str(f420)
-    assert q("SELECT round(floor_mhz, 4) FROM sigmondb_public.iono_cell_hourly WHERE "
-             "hour_utc = %d" % (old + 0)) == str(f300)
+    fl = lambda f, h: str(round(ic.curved_floor(f, hop, h)[0], 4))   # noqa: E731
+    assert q("SELECT round(floor_mhz, 4), round(floor_max_mhz, 4), f_mhz, paths, es_paths "
+             "FROM sigmondb_public.iono_cell_hourly WHERE hour_utc = %d AND source = 'psk' AND "
+             "paths = 2" % h4) == "\t".join((fl(10.136, 420.0), fl(14.076, 420.0), "10.136",
+                                              "2", "1"))
+    # the lone path's cells: no two-path floor
+    assert q("SELECT count(), countIf(floor_mhz IS NULL), min(f_mhz) FROM "
+             "sigmondb_public.iono_cell_hourly WHERE hour_utc = %d AND source = 'psk' AND "
+             "paths = 1" % h4) == "2\t2\t21.074"
+    assert q("SELECT floor_mhz IS NULL, round(floor_max_mhz, 4) FROM "
+             "sigmondb_public.iono_cell_hourly WHERE hour_utc = %d" % old) == \
+        "1\t" + fl(14.076, 300.0)
     assert any("lacks" in ln for ln in lines)
-    # a later run without the backfill: the old day stays, today does not double
-    s.query("INSERT INTO pskreporter.rx VALUES " + _psk(DAY + 4 * H + 400, freq=7074000, band=7))
-    s.query("ALTER TABLE pskreporter.rx DELETE WHERE time < '%s' SETTINGS mutations_sync = 2"
-            % _ts(DAY - D))
+    # 15:25: the hourly run recomputes 09-14Z and keeps today's earlier hours as stored
+    now2 = DAY + 15 * H + 25 * 60
+    s.query("INSERT INTO pskreporter.rx VALUES " + ", ".join([
+        _psk(h4 + 400, freq=7074000, band=7),                 # late at 04Z: not recomputed
+        _psk(DAY + 12 * H + 100, freq=7074000, band=7)]))     # 12Z: recomputed
     for _ in range(2):
-        assert ic.run(src, ["h"], "u", "p", now=NOW, out=lambda x: None) == []
+        assert ic.run(src, ["h"], "u", "p", now=now2, out=lambda x: None) == []
     assert q("SELECT toDate(hour_utc) AS d, count(), sum(paths) FROM "
              "sigmondb_public.iono_cell_hourly WHERE source = 'psk' GROUP BY d ORDER BY d") == (
-        "2026-11-26\t1\t1\n2026-11-30\t1\t1\n2026-12-01\t3\t4")
+        "2026-11-26\t1\t1\n2026-11-30\t1\t1\n2026-12-01\t4\t5")
+    assert q("SELECT toUInt32(hour_utc), toUInt32(built_at_utc), paths FROM "
+             "sigmondb_public.iono_cell_hourly WHERE source = 'psk' AND toDate(hour_utc) = "
+             "'2026-12-01' AND paths = 2 OR hour_utc = %d ORDER BY 1" % (DAY + 12 * H)) == (
+        "%d\t%d\t2\n%d\t%d\t1" % (h4, NOW, DAY + 12 * H, now2))
+    assert q("SELECT count(), countIf(built_at_utc = %d) FROM "
+             "sigmondb_public.iono_source_hourly WHERE toDate(hour_utc) = '2026-12-01'"
+             % now2) == "30\t20"     # 05-08Z never stored (run 1 ended at 05Z): rebuilt
+    assert q("SELECT count() FROM sigmondb_public.iono_source_hourly WHERE hour_utc < %d"
+             % DAY) == str(2 * 5 * 24)
+    # a host that lost an earlier hour gets it rebuilt; the other earlier hours stay kept
+    s.query("ALTER TABLE sigmondb_public.iono_source_hourly DELETE WHERE hour_utc = %d "
+            "SETTINGS mutations_sync = 2" % (DAY + 2 * H))
+    lines = []
+    assert ic.run(src, ["h"], "u", "p", now=now2 + 60, out=lines.append) == []
+    assert any("lacks 1 earlier hour" in ln for ln in lines)
+    assert q("SELECT countIf(built_at_utc = %d) FROM sigmondb_public.iono_source_hourly WHERE "
+             "toDate(hour_utc) = '2026-12-01'" % (now2 + 60)) == str(2 * 7)
+    assert q("SELECT paths FROM sigmondb_public.iono_cell_hourly WHERE hour_utc = %d AND "
+             "paths = 2" % h4) == "2"
     assert q("EXISTS TABLE sigmondb_public.iono_cell_hourly__stage") == "0"
     # the page's queries
     a, b = DAY, DAY + D
     data = json.loads(str(s.query(
         "SELECT toUInt32(hour_utc) AS hour, source, cell_lat, cell_lon, round(floor_mhz, 2) "
-        "AS floor, round(f_mhz, 3) AS f, round(hop_km) AS hop, paths, spots, clamped, lat, lon "
+        "AS floor, round(floor_max_mhz, 2) AS fmax, round(floor_p90_mhz, 2) AS fp90, "
+        "round(f_mhz, 3) AS f, round(hop_km) AS hop, paths, spots, clamped, es_paths, lat, lon "
         "FROM sigmondb_public.iono_cell_hourly WHERE hour_utc >= %d AND hour_utc < %d AND "
         "source IN ('wspr', 'psk') FORMAT JSONCompact" % (a, b), "JSONCompact")))
-    assert [m["name"] for m in data["meta"]] == ["hour", "source", "cell_lat", "cell_lon",
-                                                 "floor", "f", "hop", "paths", "spots",
-                                                 "clamped", "lat", "lon"]
-    assert len(data["data"]) == 4
-    two = [r for r in data["data"] if r[5] == 21.074]
+    assert [m["name"] for m in data["meta"]] == [
+        "hour", "source", "cell_lat", "cell_lon", "floor", "fmax", "fp90", "f", "hop", "paths",
+        "spots", "clamped", "es_paths", "lat", "lon"]
+    assert len(data["data"]) == 5
+    two = [r for r in data["data"] if r[7] == 21.074]
     # at 420 km a 4,000 km hop still has a ray above the horizon (at 300 km it would graze)
-    assert len(two) == 2 and all(r[6] == 4000 and r[9] == 0 for r in two)
+    assert len(two) == 2 and all(r[4] is None and r[8] == 4000 and r[11] == 0 for r in two)
+    na = [r for r in data["data"] if r[9] == 2]
+    assert len(na) == 1 and na[0][4] == round(float(fl(10.136, 420.0)), 2) and na[0][12] == 1
+    assert na[0][5] == round(float(fl(14.076, 420.0)), 2)
+    assert na[0][4] <= na[0][6] <= na[0][5]
     data = json.loads(str(s.query(
-        "SELECT toUInt32(hour_utc) AS hour, source, spots, paths, kept, dropped_short, "
-        "dropped_long, dropped_bad FROM sigmondb_public.iono_source_hourly WHERE hour_utc >= "
-        "%d AND hour_utc < %d FORMAT JSONCompact" % (a, b), "JSONCompact")))
-    assert [m["name"] for m in data["meta"]] == ["hour", "source", "spots", "paths", "kept",
-                                                 "dropped_short", "dropped_long", "dropped_bad"]
-    assert len(data["data"]) == 2 * 5
-    assert [DAY + 4 * H, "psk", 4, 4, 3, 1, 0, 0] in data["data"]
+        "SELECT toUInt32(hour_utc) AS hour, source, spots, spots_bad, paths, paths_kept, "
+        "paths_short, paths_long, paths_es FROM sigmondb_public.iono_source_hourly WHERE "
+        "hour_utc >= %d AND hour_utc < %d FORMAT JSONCompact" % (a, b), "JSONCompact")))
+    assert [m["name"] for m in data["meta"]] == ["hour", "source", "spots", "spots_bad",
+                                                 "paths", "paths_kept", "paths_short",
+                                                 "paths_long", "paths_es"]
+    assert len(data["data"]) == 2 * 15
+    assert [h4, "psk", 5, 0, 5, 3, 1, 0, 1] in data["data"]
+    assert [DAY + 12 * H, "psk", 1, 0, 1, 1, 0, 0, 0] in data["data"]
     # no callsign or locator anywhere in what was written
     dump = q("SELECT * FROM sigmondb_public.iono_cell_hourly FORMAT TSV") + \
         q("SELECT * FROM sigmondb_public.iono_source_hourly FORMAT TSV")
-    assert not any(c in dump for c in CALLS + LOCS + ("JO50",))
+    assert not any(c in dump for c in CALLS + LOCS + ("JO50", "EM11", "EN53", "W0AB"))
     # retention: a day past 365 goes
-    s.query("INSERT INTO sigmondb_public.iono_cell_hourly VALUES (%d, 'psk', 0, 0, 1, 1, 1, 1, "
-            "1, 0, 0, 0, 0)" % (DAY - 400 * D))
+    s.query("INSERT INTO sigmondb_public.iono_cell_hourly VALUES (%d, 'psk', 0, 0, NULL, 1, 1, "
+            "1, 1, 1, 1, 0, 0, 0, 0, 0)" % (DAY - 400 * D))
     publish.replace_days(ch, "iono_cell_hourly", [], [], now=NOW,
                          schema=publish.SCHEMAS["iono_cell_hourly"])
     assert q("SELECT count() FROM sigmondb_public.iono_cell_hourly WHERE hour_utc < %d"
