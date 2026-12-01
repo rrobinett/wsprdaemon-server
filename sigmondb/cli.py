@@ -673,11 +673,17 @@ def _publish_locked(a, user, password, hosts):
     iono = publish.history_window(built_at, a.ionosphere_lookback_h, a.history_from)
     days = {t: window["days"] for t in publish.HFDL_HISTORY_TABLES}
     days["ionosphere_hourly"] = iono["days"]
-    tables = publish.build_all(publish.read_source(connect(a.conf), window=window,
+    client = connect(a.conf)
+    tables = publish.build_all(publish.read_source(client, window=window,
                                                    iono_window=iono), built_at)
     fails = publish.publish(tables, hosts, user, password, timeout=a.timeout,
                             out=lambda s: print(s, flush=True), history_days=days,
                             retention_days=a.history_retention_days, now=built_at)
+    from sigmondb import meteor   # meteor_spot: its own source, same lock (sigmondb/meteor.py)
+    since = min((d for d in (a.history_from, a.meteor_from) if d is not None), default=None)
+    fails += meteor.run(client, hosts, user, password, meteor.window(built_at, since),
+                        built_at, retention_days=a.history_retention_days, timeout=a.timeout,
+                        out=lambda s: print(s, flush=True))
     if fails:
         print("publish: %d of %d host+table replacements FAILED"
               % (len(fails), len(hosts) * len(publish.ALL_TABLES)), file=sys.stderr)
@@ -1196,6 +1202,8 @@ def build_parser():
                    help="the same for ionosphere_hourly (default 24: arrivals land late)")
     s.add_argument("--history-from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="backfill: rebuild every history table from this UTC day on")
+    s.add_argument("--meteor-from", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="backfill meteor_spot alone from this UTC day on")
     s.add_argument("--history-retention-days", type=int, default=365,
                    help="drop history days older than this (default 365)")
     s.set_defaults(fn=cmd_publish)

@@ -144,6 +144,11 @@ iono_driver: the ionosphere's drivers (space weather) as one row per (measure, t
   its own layout: column `time`, PARTITION BY toDate(time), ORDER BY (measure, time)
   (HISTORY_TIME_COLUMN, HISTORY_PARTITION_BY, HISTORY_ORDER).
 
+meteor_spot: PSK Reporter's meteor-scatter spots, one row per spot.  Built by
+  sigmondb/meteor.py inside cli publish, after publish(), not by publish() itself.  It reuses
+  replace_days with its own layout: column `time`, PARTITION BY toDate(time), ORDER BY (time)
+  (HISTORY_TIME_COLUMN, HISTORY_PARTITION_BY, HISTORY_ORDER).
+
 The publisher's credentials come from the environment (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed from
 every message this module prints or returns.
@@ -272,19 +277,27 @@ SCHEMAS = {
         ("time", "DateTime('UTC')"), ("measure", "LowCardinality(String)"),
         ("value", "Float64"), ("label", "String"), ("provisional", "UInt8"),
         ("source", "LowCardinality(String)"), ("built_at_utc", "DateTime('UTC')")],
+    # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
+    # replace_days with its own time column and partition key.  Not in ALL_TABLES.
+    "meteor_spot": [
+        ("time", "DateTime('UTC')"), ("mode", "LowCardinality(String)"),
+        ("band", "LowCardinality(String)"), ("freq_hz", "UInt32"), ("mid_lat", "Float32"),
+        ("mid_lon", "Float32"), ("distance_km", "UInt16"), ("snr", "Int16"),
+        ("source", "LowCardinality(String)"), ("built_at_utc", "DateTime('UTC')")],
 }
 # The history tables' layout on the public hosts (replace_days).  A table's partition key
 # must give the partition id partition_id() computes from its time column: YYYYMMDD of the
 # UTC day (toDate(time) on a DateTime('UTC') column does).
 HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
-HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)"}
-HISTORY_TIME_COLUMN = {"iono_driver": "time"}
+HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)", "meteor_spot": "toDate(time)"}
+HISTORY_TIME_COLUMN = {"iono_driver": "time", "meteor_spot": "time"}
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
     "heard_listen_hourly": "hour_utc, rx_id, band",
     "ionosphere_hourly": "hour_utc, reporter_id, target_id",
     "iono_model_hourly": "hour_utc, cell_lat, cell_lon",
     "iono_driver": "measure, time",
+    "meteor_spot": "time",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
