@@ -157,6 +157,13 @@ THE RUN (cli iono-cells, sigmondb-iono-cells.timer, hourly at :25, after iono-mo
   retention (365) go.  Neither table is in publish.ALL_TABLES, and the daily Parquet export
   (export.py) does not cover them.
 
+BAND CLOCKS.  The same run fills sigmondb_public.iono_bandclock_hourly (sigmondb/iono_bandclock.py)
+  for every hour it rebuilds, plus any hour of a touched day that table lacks.  Its listening
+  counts come from the ceilings' pairs (build_hour keeps them as acc.listen), so they cost no
+  extra scan; its paths and SNR come from one query per source per 6 hours.  migrate creates the
+  table where it is missing.  A failed band-clock read leaves that table as it stood and the cells
+  written.
+
 Credentials for the public hosts as the publisher's (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS; the unit's EnvironmentFile); passwords go only into Basic auth headers and are
 scrubbed from every message (publish.ChHttp).  public_web reads both tables through its grant
@@ -170,6 +177,7 @@ from sigmondb import publish
 
 CELL_TABLE = "iono_cell_hourly"
 SOURCE_TABLE = "iono_source_hourly"
+CLOCK_TABLE = "iono_bandclock_hourly"     # sigmondb/iono_bandclock.py
 DATABASE = publish.DATABASE
 CELL_SCHEMA = publish.SCHEMAS[CELL_TABLE]
 SOURCE_SCHEMA = publish.SCHEMAS[SOURCE_TABLE]
@@ -1047,25 +1055,28 @@ def migrate_sql(table):
 
 
 def migrate(ch):
-    """Run migrate_sql for both tables on one host, where they exist."""
+    """Run migrate_sql for both tables on one host, where they exist, and create the band
+    clocks' table where it is missing (empty; the run then rebuilds its touched days)."""
     for table in (CELL_TABLE, SOURCE_TABLE):
         if _exists(ch, table):
             for sql in migrate_sql(table):
                 ch.run(sql)
+    ch.run(publish._history_create_sql(CLOCK_TABLE, CLOCK_TABLE, publish.SCHEMAS[CLOCK_TABLE],
+                                       DATABASE, if_not_exists=True))
 
 
 def _exists(ch, table):
     return ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() == "1"
 
 
-def stored_hours(ch, a, b):
-    """{(hour, source)} that iono_source_hourly holds over [a, b) on one host."""
-    if not _exists(ch, SOURCE_TABLE):
+def stored_hours(ch, a, b, table=SOURCE_TABLE):
+    """{(hour, source)} that `table` (iono_source_hourly) holds over [a, b) on one host."""
+    if not _exists(ch, table):
         return set()
     out = set()
     for line in ch.run("/* iono_cells:stored_hours */ SELECT DISTINCT toUInt32(hour_utc) AS h, "
                        "source FROM %s.%s WHERE hour_utc >= %d AND hour_utc < %d FORMAT TSV"
-                       % (DATABASE, SOURCE_TABLE, int(a), int(b))).splitlines():
+                       % (DATABASE, table, int(a), int(b))).splitlines():
         f = line.split("\t")
         if len(f) == 2:
             out.add((int(f[0]), f[1]))
@@ -1101,11 +1112,16 @@ def read_misses(src, hour):
 
 
 def build_hour(src, source, hour, heights, chunk_paths=CHUNK_PATHS):
-    """HourCells of one source and hour; for CEIL_SOURCE, with its ceilings."""
+    """HourCells of one source and hour; for CEIL_SOURCE, with its ceilings, and the band
+    clocks' listening counts from the same pairs (acc.listen, iono_bandclock.listening)."""
+    from sigmondb import iono_bandclock
     blocks = src.stream(path_sql(source, hour, hour + 3600))
     acc = cells_for_hour(chunks_of(blocks, chunk_paths), heights)
+    acc.listen = None
     if source == CEIL_SOURCE:
-        acc.add_misses(*miss_points(read_misses(src, hour), heights, hour))
+        pairs = read_misses(src, hour)
+        acc.add_misses(*miss_points(pairs, heights, hour))
+        acc.listen = iono_bandclock.listening(pairs)
     return acc
 
 
@@ -1122,8 +1138,9 @@ def source_row(hour, source, summary, counts, built_at):
 
 
 def build_hours(src, hours, heights, built_at, sources=SOURCES, out=print, clock=None,
-                chunk_paths=CHUNK_PATHS):
-    """(cell rows, source rows) of the given hours (all in one UTC day)."""
+                chunk_paths=CHUNK_PATHS, listen=None):
+    """(cell rows, source rows) of the given hours (all in one UTC day).  listen, a dict, gains
+    {hour: the band clocks' listening counts} for CEIL_SOURCE."""
     import time
     clock = clock or time.monotonic
     np = _np()
@@ -1136,6 +1153,8 @@ def build_hours(src, hours, heights, built_at, sources=SOURCES, out=print, clock
             acc = build_hour(src, source, h, heights.get(h, np.full(N_CELLS, H_ASSUMED_KM)),
                              chunk_paths)
             rows = acc.rows(h, source, built_at)
+            if listen is not None and acc.listen is not None:
+                listen[h] = acc.listen
             cells += rows
             srows.append(source_row(h, source, summary.get(h, (0, 0)),
                                     dict(acc.counts, **acc.miss_counts), built_at))
@@ -1169,6 +1188,7 @@ def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
 
     days = sorted({h // 86400 * 86400 for h in hours})
     rebuild = set(hours)
+    clock_lack = set()
     live = []
     for host, ch in chs:      # an hour a host lacks is rebuilt, not left empty
         try:
@@ -1188,6 +1208,14 @@ def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
         if lack - rebuild:
             out("%s: lacks %d earlier hour(s); rebuilding them" % (host, len(lack - rebuild)))
         rebuild |= lack
+        try:
+            have_c = stored_hours(ch, days[0], days[-1] + 86400, CLOCK_TABLE)
+        except Exception as e:
+            host_failed(host, ch, "stored hours %s" % CLOCK_TABLE, e)
+            have_c = None
+        if have_c is not None:
+            clock_lack |= {h for d in days for h in range(d, min(d + 86400, until), 3600)
+                           if any((h, s) not in have_c for s in sources)}
     first = min(rebuild)
     heights = read_heights(live or chs, first, until, out)
     n_hours = len(rebuild)
@@ -1197,12 +1225,13 @@ def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
         out("iono_model_hourly lacks %d of %d hour(s): those reflect at %g km%s" % (
             missing, n_hours, H_ASSUMED_KM,
             " (the IRI grid starts %s)" % IRI_FIRST_DAY if early else ""))
+    listen = {}
     for day in days:
         todo = sorted(h for h in rebuild if day <= h < day + 86400)
         keep = [h for h in range(day, min(day + 86400, until), 3600) if h not in rebuild]
         try:
             cells, srows = build_hours(src, todo, heights, built_at, sources, out=out,
-                                       chunk_paths=chunk_paths)
+                                       chunk_paths=chunk_paths, listen=listen)
         except Exception as e:
             msg = src.scrub(str(e) if isinstance(e, publish.PublishError)
                             else "%s: %s" % (type(e).__name__, e))
@@ -1230,4 +1259,44 @@ def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
                         host, table, _day_of(day), n, len(todo), len(keep)))
                 except Exception as e:
                     host_failed(host, ch, table, e)
+    clock_hours = rebuild | (clock_lack - rebuild)
+    if clock_lack - rebuild:
+        out("%s lacks %d hour(s) the cells keep; rebuilding them" % (
+            CLOCK_TABLE, len(clock_lack - rebuild)))
+    run_clock(src, live, days, sorted(clock_hours), until, listen, built_at, sources,
+              retention_days, now, dry_run, fails, out, host_failed)
     return fails
+
+
+def run_clock(src, live, days, hours, until, listen, built_at, sources, retention_days, now,
+              dry_run, fails, out, host_failed):
+    """The band clocks of one run (sigmondb/iono_bandclock.py): rows for `hours`, then each
+    touched day swapped in whole on every live host, its other hours read back as stored.  A
+    failed read writes no clock day; the cells stay written."""
+    from sigmondb import iono_bandclock
+    try:
+        rows = iono_bandclock.build(src, hours, listen, built_at, sources, out=out)
+    except Exception as e:
+        msg = src.scrub(str(e) if isinstance(e, publish.PublishError)
+                        else "%s: %s" % (type(e).__name__, e))
+        fails.append(("source", CLOCK_TABLE, msg))
+        out("%s: source read FAILED, nothing written: %s" % (CLOCK_TABLE, msg))
+        return
+    hours = set(hours)
+    for day in days:
+        todo = [r for r in rows if day <= r["hour_utc"] < day + 86400]
+        keep = [h for h in range(day, min(day + 86400, until), 3600) if h not in hours]
+        if dry_run:
+            out("%s: dry run, would write %d band-clock rows for %d hour(s), keeping %d" % (
+                _day_of(day), len(todo), len([h for h in hours if day <= h < day + 86400]),
+                len(keep)))
+            continue
+        for host, ch in live:
+            try:
+                kept = read_stored(ch, CLOCK_TABLE, day, keep)
+                n = publish.replace_days(ch, CLOCK_TABLE, kept + todo, [day],
+                                         retention_days=retention_days, now=now,
+                                         schema=publish.SCHEMAS[CLOCK_TABLE], database=DATABASE)
+                out("%s %s %s: %d rows" % (host, CLOCK_TABLE, _day_of(day), n))
+            except Exception as e:
+                host_failed(host, ch, CLOCK_TABLE, e)

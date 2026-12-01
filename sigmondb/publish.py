@@ -156,6 +156,10 @@ iono_cell_hourly, iono_source_hourly: hourly foF2 floors per 5-degree cell from 
   replace_days with PARTITION BY toDate(hour_utc), ORDER BY (source, hour_utc, ...)
   (HISTORY_PARTITION_BY, HISTORY_ORDER).
 
+iono_bandclock_hourly: band clocks, per hour, source, region and band: paths heard over the
+  region, their SNR against each path's own usual level, and WSPR's proof of listening.  Built
+  by the same job (sigmondb/iono_bandclock.py, called from iono_cells.run), same layout.
+
 The publisher's credentials come from the environment (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed from
 every message this module prints or returns.
@@ -314,6 +318,21 @@ SCHEMAS = {
         # miss_pairs: proven single-hop misses; miss_kept: those behind the ceilings (added
         # 2026-12-01 with the ceilings; 0 for psk).
         ("miss_pairs", "UInt32"), ("miss_kept", "UInt32")],
+    # Built by sigmondb/iono_bandclock.py inside the iono-cells job, never by publish(); it
+    # shares replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.  One row per
+    # (hour, source, region, band) with a path, a held-back path or a proven listener over the
+    # region.  region: iono_bandclock.REGIONS' ids; band: MHz rounded down, as wspr.rx's.
+    # state: 1 open, 0 no evidence, -1 listened and heard nothing (wspr only).  anom_db: the
+    # median of the paths' SNR against their own trailing 24-hour median, dB; level_anom_db
+    # the same on snr + noise from wsprdaemon receivers.  No callsign, locator or position.
+    "iono_bandclock_hourly": [
+        ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
+        ("region", "LowCardinality(String)"), ("band", "UInt8"), ("state", "Int8"),
+        ("paths", "UInt32"), ("es_paths", "UInt32"), ("tx", "UInt32"), ("rx", "UInt32"),
+        ("snr_med", "Nullable(Float32)"), ("anom_db", "Nullable(Float32)"),
+        ("anom_paths", "UInt32"), ("level_anom_db", "Nullable(Float32)"),
+        ("level_paths", "UInt32"), ("listened", "UInt32"), ("heard", "UInt32"),
+        ("missed", "UInt32"), ("listen_rx", "UInt32"), ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).
@@ -329,7 +348,8 @@ SCHEMAS = {
 HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
 HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)", "meteor_spot": "toDate(time)",
                         "iono_cell_hourly": "toDate(hour_utc)",
-                        "iono_source_hourly": "toDate(hour_utc)"}
+                        "iono_source_hourly": "toDate(hour_utc)",
+                        "iono_bandclock_hourly": "toDate(hour_utc)"}
 HISTORY_TIME_COLUMN = {"iono_driver": "time", "meteor_spot": "time"}
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
@@ -340,6 +360,7 @@ HISTORY_ORDER = {
     "meteor_spot": "time",
     "iono_cell_hourly": "source, hour_utc, cell_lat, cell_lon",
     "iono_source_hourly": "source, hour_utc",
+    "iono_bandclock_hourly": "source, region, hour_utc, band",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.

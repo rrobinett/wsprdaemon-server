@@ -801,7 +801,8 @@ IONO_CELLS_LOCK_NAME = "iono-cells.lock"
 def cmd_iono_cells(a):
     """WSPRnet and PSK Reporter spots into hourly foF2 floors per 5-degree cell:
     sigmondb_public.iono_cell_hourly and iono_source_hourly on every host in CH_PUB_HOSTS
-    (sigmondb/iono_cells.py).  Reads wd30's spots with the credentials in --conf.  Exit 1
+    (sigmondb/iono_cells.py), and the band clocks, iono_bandclock_hourly
+    (sigmondb/iono_bandclock.py).  Reads wd30's spots with the credentials in --conf.  Exit 1
     when a day's source read or any host+table failed, 2 when the environment lacks
     credentials, 0 with one line when another run holds the lock."""
     import os

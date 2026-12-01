@@ -722,13 +722,17 @@ class _ChdbCh(_ChdbSrc):
 
 
 # wsprdaemon's own tables, as on wd30 (SHOW CREATE TABLE, 2026-12-01), without codecs and TTL;
-# spots carries only the columns the miss query reads, and what makes a row.
+# spots carries only the columns the miss query and the band clocks' level query read, and
+# what makes a row.
 WD_SPOTS_DDL = (
     "CREATE TABLE wsprdaemon.spots (`time` DateTime, `band` Int16, "
     "`rx_sign` LowCardinality(String), `rx_loc` LowCardinality(String), "
     "`tx_sign` LowCardinality(String), `tx_loc` LowCardinality(String), `frequency` UInt64, "
-    "`snr` Int8, `rx_id` LowCardinality(String)) ENGINE = ReplacingMergeTree "
+    "`snr` Int8, `rx_id` LowCardinality(String), `rx_lat` Float32 DEFAULT 0, "
+    "`rx_lon` Float32 DEFAULT 0, `tx_lat` Float32 DEFAULT 0, `tx_lon` Float32 DEFAULT 0, "
+    "`power` Int8 DEFAULT 23, `rms_noise` Float32 DEFAULT 0) ENGINE = ReplacingMergeTree "
     "PARTITION BY toYYYYMM(time) ORDER BY (rx_sign, tx_sign, band, rx_id, time)")
+WD_SPOTS_COLS = "(time, band, rx_sign, rx_loc, tx_sign, tx_loc, frequency, snr, rx_id)"
 WD_NOISE_DDL = (
     "CREATE TABLE wsprdaemon.noise (`time` DateTime, `site` LowCardinality(String), "
     "`receiver` LowCardinality(String), `rx_loc` LowCardinality(String), "
@@ -746,7 +750,8 @@ def _chdb():
                    ("wsprdaemon.spots", WD_SPOTS_DDL), ("wsprdaemon.noise", WD_NOISE_DDL)):
         s.query("DROP TABLE IF EXISTS %s" % t)
         s.query(ddl)
-    for t in ("iono_cell_hourly", "iono_source_hourly", "iono_model_hourly"):
+    for t in ("iono_cell_hourly", "iono_source_hourly", "iono_model_hourly",
+              "iono_bandclock_hourly"):
         s.query("DROP TABLE IF EXISTS sigmondb_public.%s" % t)
     return s
 
@@ -946,9 +951,14 @@ def test_a_failed_source_read_writes_nothing_for_that_day(monkeypatch):
     monkeypatch.setattr(publish, "ChHttp", lambda *a, **k: host)
     lines = []
     fails = ic.run(Bad(), ["h"], "u", "p", now=NOW, out=lines.append)
-    assert [f[:2] for f in fails] == [("source", "2026-11-30"), ("source", "2026-12-01")]
+    assert [f[:2] for f in fails] == [("source", "2026-11-30"), ("source", "2026-12-01"),
+                                      ("source", "iono_bandclock_hourly")]
     assert all("pw-x" not in f[2] for f in fails)
-    assert not any(s.startswith(("INSERT", "ALTER", "CREATE", "DROP")) for s in host.log)
+    # migrate creates the band clocks' table where it is missing, empty; nothing else changes
+    made = [s for s in host.log if s.startswith(("INSERT", "ALTER", "CREATE", "DROP"))]
+    assert made == [publish._history_create_sql(
+        "iono_bandclock_hourly", "iono_bandclock_hourly",
+        publish.SCHEMAS["iono_bandclock_hourly"], if_not_exists=True)]
 
 
 # --- ceilings (WSPR misses) ------------------------------------------------------------------
@@ -1155,7 +1165,8 @@ def test_chdb_miss_query_proof_of_listening_and_the_heard_slots():
         _noise(t2, "rxc"), _noise(t1, "RXD", "40"), _noise(t2, "RXD", "40"),
         _noise(h - 120, "RXC"), _noise(h + H, "RXC"),        # outside the hour: ignored
         _noise(t1, "RXE"), _noise(t2, "RXE"), _noise(t3, "RXE")]))
-    s.query("INSERT INTO wsprdaemon.spots VALUES " + _wd_spot(t3, "K0TX", "RXE"))
+    s.query("INSERT INTO wsprdaemon.spots %s VALUES " % WD_SPOTS_COLS +
+            _wd_spot(t3, "K0TX", "RXE"))
     got = ic.read_misses(_ChdbSrc(s), h)
     rb = b"".join(s.query(f(h, h + H), "RowBinary").bytes()
                   for f in (ic.miss_heard_sql, ic.miss_wd_sql, ic.miss_noise_sql))
@@ -1276,11 +1287,14 @@ def test_migrate_adds_the_columns_to_a_live_table_and_replace_days_still_swaps()
     assert q("SELECT toUInt32(hour_utc), ceiling_mhz, misses FROM "
              "sigmondb_public.iono_cell_hourly ORDER BY 1") == "%d\t\\N\t0\n%d\t4.5\t21" % (
         DAY, DAY + H)
-    # on a host where the tables do not exist yet, migrate does nothing
+    # on a host where the tables do not exist yet, migrate adds no column; it creates only
+    # the band clocks' table, empty
     s.query("DROP TABLE sigmondb_public.iono_cell_hourly")
     s.query("DROP TABLE sigmondb_public.iono_source_hourly")
+    s.query("DROP TABLE IF EXISTS sigmondb_public.iono_bandclock_hourly")
     ic.migrate(ch)
     assert q("EXISTS TABLE sigmondb_public.iono_cell_hourly") == "0"
+    assert q("SELECT count() FROM sigmondb_public.iono_bandclock_hourly") == "0"
 
 
 def test_one_station_s_misses_cannot_pull_the_lead_ceiling_down():
