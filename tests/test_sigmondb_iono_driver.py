@@ -198,7 +198,7 @@ def test_xrays_two_bands_one_minute_zero_flux_skipped():
     assert by[("xray_long", t)]["value"] > by[("xray_short", t)]["value"] > 0
     assert ("xray_long", _t("2026-11-24T15:25")) not in by          # flux 0.0 in the file
     assert f.skipped == 2
-    assert {r["provisional"] for r in f.rows} == {1}
+    assert {r["provisional"] for r in f.rows} == {0}           # the record we keep
     assert {r["source"] for r in f.rows} == {"SWPC GOES"}
     assert f.coverage["xray_long"] == (_t("2026-11-24T15:25"), _t("2026-12-01T14:46") + 60)
     assert len(f.rows) == 2 * 6 + 2   # 23:57..00:02 both bands, and the last minute
@@ -211,7 +211,7 @@ def test_flares_carry_their_class_at_the_peak_time():
         (_t("2026-11-25T04:33"), "B2.2")]
     r = f.rows[0]
     assert r["measure"] == "flare" and r["value"] == pytest.approx(2.0766513841863343e-07)
-    assert r["provisional"] == 1 and r["source"] == "SWPC GOES"
+    assert r["provisional"] == 0 and r["source"] == "SWPC GOES"
     assert f.coverage["flare"] == (_t("2026-11-25T02:24"), NOW + 1)
     # an empty answer covers nothing: no stored flare is dropped on it
     assert iono_driver.parse_flares("[]", now=NOW).coverage == {}
@@ -221,7 +221,7 @@ def test_dst_hourly_real_time_and_both_json_shapes():
     f = iono_driver.parse_dst(TEXTS["dst"])
     by = {r["time"]: r for r in f.rows}
     assert by[_t("2026-12-01T14:00")]["value"] == -1.0
-    assert {r["provisional"] for r in f.rows} == {1}
+    assert {r["provisional"] for r in f.rows} == {1}           # real-time: Kyoto revises it
     assert {r["source"] for r in f.rows} == {"SWPC Kyoto Dst"}
     assert f.coverage["dst"] == (_t("2026-11-30T20:00"), _t("2026-12-01T15:00"))
     table = json.dumps([["time_tag", "dst"], ["2026-12-01 13:00:00", "3"],
@@ -560,7 +560,7 @@ def test_chdb_table_skip_revision_and_the_pages_queries():
     assert ms == sorted(ms) and set(ms) == {"f107", "kp", "dst", "flare"}
     flare = [r for r in rows if r[1] == "flare"]
     assert flare == [[_t("2026-11-30T18:11"), "flare", pytest.approx(5.396977940108627e-07),
-                      "B5.3", 1]]
+                      "B5.3", 0]]
     f107 = [r for r in rows if r[1] == "f107"]
     assert f107 == [[_t("2026-11-29T00:00"), "f107", 101.9, "", 1],
                     [_t("2026-11-30T00:00"), "f107", 102.2, "", 1]]
@@ -580,3 +580,23 @@ def test_chdb_table_skip_revision_and_the_pages_queries():
     publish.replace_days(ch, "iono_driver", [], [], now=NOW, schema=iono_driver.SCHEMA)
     assert q("SELECT count() FROM sigmondb_public.iono_driver WHERE time < %d"
              % (DEC01 - 300 * D)) == "0"
+
+
+def test_dst_time_is_the_start_of_the_hour_it_averages():
+    """Kyoto's real-time page, 2026-12-01 15:00 UT, day 1, columns 1, 2 and 14 (the hours
+    ending 01, 02 and 14 UT) read -4, -7 and 3 nT; SWPC tags those values 00:00, 01:00 and
+    13:00, the hours' starts, and the table keeps the tag."""
+    kyoto_col = {1: -4, 2: -7, 14: 3}
+    by = {r["time"]: r["value"] for r in iono_driver.parse_dst(TEXTS["dst"]).rows}
+    for col, v in kyoto_col.items():
+        assert by[DEC01 + (col - 1) * H] == v
+
+
+def test_only_dst_and_non_definitive_gfz_rows_read_provisional():
+    host = FakeHost()
+    _run({"h": host})
+    prov = {}
+    for r in host.rows():
+        prov.setdefault(r["measure"], set()).add(r["provisional"])
+    assert prov == {"xray_long": {0}, "xray_short": {0}, "flare": {0}, "dst": {1},
+                    "f107": {1}, "kp": {1}, "ap": {1}}

@@ -10,10 +10,23 @@ Ionosphere page.  One row per (measure, time):
               the flare's class (e.g. 'M1.2') in `label`
 
 `time` is the start of the interval a value covers (a flare: its peak).  `label` is '' for
-every measure but flare.  `provisional` is 1 for a value a later fetch may revise: GFZ's
-nowcast days (its D column 0, "Kp and SN preliminary"; the F10.7 of such a day too, since
-the file flags no F10.7 apart), and every SWPC value, which comes from real-time feeds that
-nothing later replaces.  `source` names the provider (SOURCE_LABEL).
+every measure but flare.  `provisional` is 1 when a later fetch from the same source may
+still change the value:
+  GFZ       1 on a day GFZ has not made definitive (its D column 0, "Kp and SN
+            preliminary"; the F10.7 of such a day too, since the file flags no F10.7 apart)
+  Dst       always 1: Kyoto's real-time (quicklook) Dst later becomes provisional, then
+            final, and SWPC's copy shifts as it does (2026-12-01: SWPC's 2026-11-30 23:00
+            read -9 nT, Kyoto's page by then -4)
+  GOES      0 for xray_long, xray_short and flare: SWPC's real-time values are the record
+            this table keeps; nothing later in this pipeline revises them
+`source` names the provider (SOURCE_LABEL).
+
+DST HOURS.  SWPC's kyoto-dst.json tags each value with the START of the hour it averages,
+the table's rule, so `time` takes the tag unchanged.  Checked 2026-12-01 against Kyoto's own
+real-time page (wdc.kugi.kyoto-u.ac.jp/dst_realtime), whose column N holds the hour ending
+at N:00 UT: SWPC's 2026-12-01 00:00, 01:00 and 13:00 (-4, -7, 3 nT) equal Kyoto's columns
+1, 2 and 14 (hours 00-01, 01-02 and 13-14 UT), and SWPC's 2026-11-30 00:00..22:00 equal
+Kyoto's columns 1..23 of that day.
 
 wd30 runs this every 10 minutes (sigmondb-iono-driver.timer) from the publisher's venv: the
 job needs only the stdlib.
@@ -186,7 +199,7 @@ def parse_xrays(text, now=None):
         if flux is None or float(flux) <= 0.0:
             skipped += 1
             continue
-        rows.append(_row(t, m, flux, "xrays", True))
+        rows.append(_row(t, m, flux, "xrays", False))
     if not times:
         raise DriverError("xrays: the file holds no sample of either band")
     cov = {m: (min(ts), max(ts) + 60) for m, ts in times.items()}
@@ -209,7 +222,7 @@ def parse_flares(text, now=None):
             continue
         if not FLARE_CLASS.match(str(cls)):
             raise DriverError("flares: unreadable class %r" % (str(cls)[:20],))
-        r = _row(_utc(tmax), "flare", peak, "flares", True, label=str(cls))
+        r = _row(_utc(tmax), "flare", peak, "flares", False, label=str(cls))
         old = peaks.get(r["time"])
         if old is None or r["value"] > old["value"]:
             peaks[r["time"]] = r
@@ -222,7 +235,8 @@ def parse_flares(text, now=None):
 
 
 def parse_dst(text, now=None):
-    """SWPC's kyoto-dst.json -> Feed of dst.  Takes the list of {time_tag, dst} objects the
+    """SWPC's kyoto-dst.json -> Feed of dst, each value at its tag, the start of the hour it
+    averages (the module docstring, DST HOURS), provisional.  Takes the list of {time_tag, dst} objects the
     file holds, or SWPC's other product shape, a header row then value rows."""
     data = _json_list(text, "dst")
     if data and isinstance(data[0], list):
