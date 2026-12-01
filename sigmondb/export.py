@@ -59,14 +59,20 @@ re-export never replaces a listed file with fewer rows unless --force (publish d
 first, and an unchanged result (same sha256) leaves the index entry as it was; a changed one
 bumps its revision and keeps the earlier sha256 in its history.
 
-A TABLE THAT TURNS FROM SNAPSHOT TO HISTORY (ionosphere_hourly, 2026-12-01).  A day the index
-lists as a snapshot (its entry has no "hours") counts as not yet done for the history export.
+A TABLE THAT TURNS FROM SNAPSHOT TO HISTORY (ionosphere_hourly, 2026-12-01; SUPERSEDES_SNAPSHOT
+names the only such table).  A day of that table the index lists as a snapshot (its entry has no
+"hours") counts as not yet done for the history export.
 Once final, the history file replaces it at the same path as the next revision, and the
 entry's history keeps the snapshot's sha256, rows and written_utc with "kind": "snapshot".
 The history day supersedes the snapshot: the snapshot held the 24 h before the first build
 after midnight (partial first and last hours), the history file the day's whole hours from the
-same source.  The row-count guard does not apply to that one replacement, since the two count
-different windows.
+same source.  The two windows differ by a few minutes at each end, and late uploads only add
+rows, so the history file should hold about as many rows as the snapshot or more.  It may hold
+fewer for another reason: a backfill resolves rows against today's registry (publish.py, TODAY'S
+TARGETS), so a station or transmitter that lost its position since drops out.  So the export
+logs both counts and refuses the swap when the history file holds under SUPERSEDE_MIN_RATIO
+(90 %) of the snapshot's rows, unless --force: 10 % covers the window edges (one hour in 24 is
+4 %) and the hour-to-hour noise in skywave paths, while a lost station costs a larger share.
 """
 import fcntl
 import hashlib
@@ -85,6 +91,8 @@ HISTORY_TABLES = publish.HISTORY_TABLES
 SNAPSHOT_TABLES = publish.TABLES
 FINAL_LAG_H = publish.HISTORY_LOOKBACK_H + 1      # the smallest lag of any history table
 SNAPSHOT_WINDOW_H = 6
+SUPERSEDES_SNAPSHOT = ("ionosphere_hourly",)
+SUPERSEDE_MIN_RATIO = 0.9
 INDEX = "index.json"
 INDEX_VERSION = 1
 
@@ -304,6 +312,11 @@ def _is_snapshot_entry(e):
     return e is not None and "hours" not in e
 
 
+def _supersedes(table, e):
+    """Day entry e is a snapshot that history table `table` may replace."""
+    return table in SUPERSEDES_SNAPSHOT and _is_snapshot_entry(e)
+
+
 def _record(idx, table, kind, d, entry):
     """Put entry in the index as day d.  The same sha256 as the listed one changes nothing;
     a different one bumps revision and keeps the old sha256 in history.  Returns the entry
@@ -317,20 +330,28 @@ def _record(idx, table, kind, d, entry):
     else:
         entry["revision"] = int(old.get("revision", 1)) + 1
         prior = {k: old.get(k) for k in ("sha256", "rows", "written_utc")}
-        if kind == "history" and _is_snapshot_entry(old):
+        if kind == "history" and _supersedes(table, old):
             prior["kind"] = "snapshot"
         entry["history"] = list(old.get("history", [])) + [prior]
     days[day_name(d)] = entry
     return dict(entry, changed=True)
 
 
-def export_history_day(ch, root, idx, table, d, now, force=False):
+def export_history_day(ch, root, idx, table, d, now, force=False, out=None):
     """Write day d of a history table; returns its index entry."""
     before = _tsv(ch.run(history_state_sql(table, d)))
     rows = int(before[0])
     old = _days(idx, table).get(day_name(d))
-    if old is not None and not _is_snapshot_entry(old) and rows < int(old.get("rows", 0)) \
-            and not force:
+    if _supersedes(table, old):
+        snap = int(old.get("rows", 0))
+        if out is not None:
+            out("%s %s: history replaces the snapshot: snapshot %d rows, history %d rows"
+                % (table, day_name(d), snap, rows))
+        if rows < SUPERSEDE_MIN_RATIO * snap and not force:
+            raise Refused("%s %s: the history day holds %d rows, under %d %% of the snapshot's "
+                          "%d; --force to replace" % (table, day_name(d), rows,
+                                                      round(SUPERSEDE_MIN_RATIO * 100), snap))
+    elif old is not None and rows < int(old.get("rows", 0)) and not force:
         raise Refused("%s %s: the archive holds %d rows, the table %d; --force to replace"
                       % (table, day_name(d), int(old["rows"]), rows))
 
@@ -395,7 +416,7 @@ def history_days_due(ch, idx, table, now, lag_h=FINAL_LAG_H):
     first = _first_day(ch, table)
     if first is None:
         return []
-    done = {k for k, e in _days(idx, table).items() if not _is_snapshot_entry(e)}
+    done = {k for k, e in _days(idx, table).items() if not _supersedes(table, e)}
     return [d for d in range(first, last_final_day(now, table_lag_h(table, lag_h)) + DAY_S,
                              DAY_S)
             if day_name(d) not in done]
@@ -482,7 +503,7 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
                     fail(table, "*", e)
                     continue
                 for d in due:
-                    attempt(table, d, export_history_day)
+                    attempt(table, d, export_history_day, out=out)
         else:
             for table in HISTORY_TABLES:
                 try:
@@ -501,6 +522,6 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
                             "before the table's first day (%s): nothing to export"
                             % (day_name(first) if first is not None else "no rows")))
                         continue
-                    attempt(table, d, export_history_day, force=force)
+                    attempt(table, d, export_history_day, force=force, out=out)
         save_index(root, idx, now)
         return fails

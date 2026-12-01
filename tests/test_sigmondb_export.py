@@ -171,26 +171,28 @@ def test_a_snapshot_day_of_a_table_now_kept_as_history_is_replaced_as_revision_2
     at the same path, and keeps the snapshot's sha256 in the entry's history."""
     root, d = str(tmp_path), D - DAY
     snap_rows = [{"reporter_id": "K0X", "hour_utc": float(d + k * H), "built_at_utc": D + 180.0}
-                 for k in range(5)]
+                 for k in range(4)]
     ch = FakeCh(dict(_tables(), ionosphere_hourly=snap_rows))
     idx = export.load_index(root)
     snap = export.export_snapshot(ch, root, idx, "ionosphere_hourly", d, D + 30 * 60)
     export.save_index(root, idx, D + 30 * 60)
     assert snap["revision"] == 1 and "hours" not in snap
-    # after the migration and backfill the table holds the day's hours, fewer rows than the
+    # after the migration and backfill the table holds the day's hours: 4 rows, as many as the
     # snapshot counted (it also held a partial hour of the next day)
-    hist = [_listen(d + k * H) for k in range(3)] + [_listen(D + H)]
+    hist = [_listen(d + k * H) for k in range(4)] + [_listen(D + H)]
     ch = FakeCh(_tables(hist))
     lines = []
     assert export.run(ch, root, D + 2 * H, out=lines.append) == []
     assert export._days(_index(root), "ionosphere_hourly")["2026-11-30"]["revision"] == 1
     assert export.run(ch, root, D + 25 * H, out=lines.append) == []      # final now
     e = export._days(_index(root), "ionosphere_hourly")["2026-11-30"]
-    assert e["revision"] == 2 and e["rows"] == 3 and e["hours"] == 3
+    assert e["revision"] == 2 and e["rows"] == 4 and e["hours"] == 4
     assert e["file"] == snap["file"] == "ionosphere_hourly/ionosphere_hourly_2026-11-30.parquet"
-    assert e["history"] == [{"sha256": snap["sha256"], "rows": 5,
+    assert e["history"] == [{"sha256": snap["sha256"], "rows": 4,
                              "written_utc": snap["written_utc"], "kind": "snapshot"}]
-    assert [r["hour_utc"] for r in _rows_in(root, e["file"])] == [d, d + H, d + 2 * H]
+    assert [r["hour_utc"] for r in _rows_in(root, e["file"])] == [d + k * H for k in range(4)]
+    assert "ionosphere_hourly 2026-11-30: history replaces the snapshot: snapshot 4 rows, " \
+           "history 4 rows" in lines
     assert _index(root)["tables"]["ionosphere_hourly"]["kind"] == "history"
     # from now on it is an ordinary history day: no rewrite, and the row guard applies
     assert export.run(ch, root, D + 26 * H) == []
@@ -198,6 +200,43 @@ def test_a_snapshot_day_of_a_table_now_kept_as_history_is_replaced_as_revision_2
     ch.tables["ionosphere_hourly"] = ch.tables["ionosphere_hourly"][1:]
     fails = export.run(ch, root, D + 26 * H, days=[d])
     assert [(t, day) for t, day, _ in fails] == [("ionosphere_hourly", "2026-11-30")]
+
+
+def _snapshot_then_history(root, table, snap_n, hist_n):
+    d = D - DAY
+    snap = [{"reporter_id": "K0X", "hour_utc": float(d + k * H), "built_at_utc": D + 180.0}
+            for k in range(snap_n)]
+    ch = FakeCh(dict(_tables(), **{table: snap}))
+    idx = export.load_index(root)
+    export.export_snapshot(ch, root, idx, table, d, D + 30 * 60)
+    export.save_index(root, idx, D + 30 * 60)
+    return FakeCh(_tables([_listen(d + k * H) for k in range(hist_n)]))
+
+
+def test_a_history_day_under_90_percent_of_the_snapshot_is_refused_unless_forced(tmp_path):
+    root, d = str(tmp_path), D - DAY
+    ch = _snapshot_then_history(root, "ionosphere_hourly", 10, 8)       # 80 %
+    lines = []
+    fails = export.run(ch, root, D + 25 * H, out=lines.append)
+    assert [(t, day) for t, day, _ in fails] == [("ionosphere_hourly", "2026-11-30")]
+    assert "under 90 % of the snapshot's 10" in fails[0][2]
+    assert "snapshot 10 rows, history 8 rows" in " ".join(lines)
+    assert export._days(_index(root), "ionosphere_hourly")["2026-11-30"]["revision"] == 1
+    assert export.run(ch, root, D + 26 * H, days=[d], force=True) == []
+    e = export._days(_index(root), "ionosphere_hourly")["2026-11-30"]
+    assert e["revision"] == 2 and e["rows"] == 8 and e["history"][0]["kind"] == "snapshot"
+    root2 = str(tmp_path / "b")
+    ch = _snapshot_then_history(root2, "ionosphere_hourly", 10, 9)      # 90 %: taken
+    assert export.run(ch, root2, D + 25 * H) == []
+    assert export._days(_index(root2), "ionosphere_hourly")["2026-11-30"]["rows"] == 9
+
+
+def test_only_ionosphere_hourly_supersedes_a_snapshot():
+    snap = {"rows": 3, "sha256": "x"}
+    assert export._supersedes("ionosphere_hourly", snap)
+    assert not export._supersedes("heard_path_hourly", snap)
+    assert not export._supersedes("ionosphere_hourly", dict(snap, hours=3))
+    assert export.SUPERSEDES_SNAPSHOT == ("ionosphere_hourly",)
 
 
 def test_snapshot_day_is_the_day_just_ended_inside_the_window_only():
