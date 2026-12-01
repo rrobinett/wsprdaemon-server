@@ -509,3 +509,47 @@ def test_an_empty_snapshot_waits_until_another_table_shows_publish_ran_after_mid
     export.run(ch, root, D + 30 * 60)
     e = export._days(_index(root), "t3_calibration")["2026-11-30"]
     assert e["rows"] == 0 and e["built_at_utc"] is None
+
+
+def test_an_empty_table_that_failed_once_gets_its_file_once_others_are_done(tmp_path):
+    root = str(tmp_path)
+    t = _tables(built=D + 300.0)
+    t["t3_calibration"] = []
+    ch = FakeCh(t)
+
+    def flaky(sql):
+        if "t3_calibration" in sql:
+            raise RuntimeError("transient")
+    ch.on_state = flaky
+    export.run(ch, root, D + 30 * 60)
+    assert "t3_calibration" not in _index(root)["tables"]
+    assert "2026-11-30" in export._days(_index(root), "trust")
+    ch.on_state = None
+    assert export.run(ch, root, D + H + 30 * 60) == []     # only the empty table is left
+    assert export._days(_index(root), "t3_calibration")["2026-11-30"]["rows"] == 0
+
+
+def test_a_closed_snapshot_window_is_logged_missed_once(tmp_path):
+    root = str(tmp_path)
+    t = _tables(built=D - 3000.0)          # publish never ran after midnight in the window
+    ch = FakeCh(t)
+    export.run(ch, root, D + 30 * 60)
+    lines = []
+    export.run(ch, root, D + 6 * H + 30 * 60, out=lines.append)
+    hit = [x for x in lines if "missed for good" in x]
+    assert len(hit) == 1 and "2026-11-30" in hit[0] and "receivers" in hit[0]
+    assert set(_index(root)["snapshot_missed"]["2026-11-30"]) == set(publish.TABLES)
+    lines = []
+    export.run(ch, root, D + 7 * H + 30 * 60, out=lines.append)
+    assert not [x for x in lines if "missed for good" in x]
+
+
+def test_stale_temporaries_from_a_killed_run_are_swept(tmp_path):
+    root = str(tmp_path)
+    inc = os.path.join(root, export.INCOMING)
+    os.makedirs(inc)
+    open(os.path.join(inc, "trust_2026-11-30.parquet.tmp.999"), "wb").write(b"half")
+    lines = []
+    export.run(FakeCh(_tables()), root, D + 30 * 60, out=lines.append)
+    assert os.listdir(inc) == []
+    assert any("removed stale" in x for x in lines)

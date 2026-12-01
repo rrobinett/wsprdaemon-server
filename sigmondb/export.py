@@ -27,7 +27,7 @@ TWO KINDS OF TABLE, TWO MEANINGS OF "DAY".
     AT THE DAY'S END: the first publish build after D + 1 d 00:00.  The export takes it only
     while every row's built_at_utc lies at or after D + 1 d and the run falls inside
     SNAPSHOT_WINDOW_H of the day's end; a day missed then is missing for good, and the index
-    says so by leaving it out.  An empty table has no built_at to show; it is taken only when
+    says so by leaving it out and listing it under "snapshot_missed".  An empty table has no built_at to show; it is taken only when
     another table in the same run holds a build from after midnight, which proves publish has
     run since (a Persistent catch-up at 00:01, before publish, must not file yesterday's empty
     table as today's).  A snapshot of ionosphere_hourly therefore spans the 24 hours
@@ -395,6 +395,14 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
         except BlockingIOError:
             out("export: another run holds %s/.lock; nothing done" % root)
             return []
+        inc = os.path.join(root, INCOMING)
+        if os.path.isdir(inc):   # we hold the lock: anything here is a killed run's
+            for name in os.listdir(inc):
+                try:
+                    os.unlink(os.path.join(inc, name))
+                    out("export: removed stale %s/%s" % (INCOMING, name))
+                except OSError as e:
+                    out("export: could not remove stale %s/%s: %s" % (INCOMING, name, e))
         idx = load_index(root)
         fails = []
 
@@ -422,15 +430,26 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
             todo = [t for t in SNAPSHOT_TABLES
                     if sd is not None and day_name(sd) not in _days(idx, t)]
             seen = False
-            for table in todo:   # tables with rows first: they prove publish ran since
+            # Every table, done ones too: a non-empty table filed on an earlier run still
+            # proves publish ran, so an empty one that failed then gets its file now.
+            for table in SNAPSHOT_TABLES if todo else ():
                 try:
                     st = _tsv(ch.run(snapshot_state_sql(table)))
                 except Exception as e:
-                    fail(table, day_name(sd), e)
+                    if table in todo:
+                        fail(table, day_name(sd), e)
                     continue
                 seen = seen or built_after(st, sd)
             for table in todo:
                 attempt(table, sd, export_snapshot, build_seen=seen)
+            if sd is None:   # the window has closed: say once what it never got
+                closed = day_start(now) - DAY_S
+                missed = [t for t in SNAPSHOT_TABLES if day_name(closed) not in _days(idx, t)]
+                log = idx.setdefault("snapshot_missed", {})
+                if missed and day_name(closed) not in log:
+                    log[day_name(closed)] = missed
+                    out("snapshot %s: missed for good: %s" % (day_name(closed),
+                                                             " ".join(missed)))
             for table in HISTORY_TABLES:
                 try:
                     due = history_days_due(ch, idx, table, now, lag_h)
