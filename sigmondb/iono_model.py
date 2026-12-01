@@ -27,8 +27,17 @@ F10.7.  PyIRI runs on one F10.7 per day: GFZ Potsdam's observed F10.7 (F10.7obs,
   would run on now (f107, f107_date or model) differs from the stored one: chiefly when
   GFZ's observed flux for the day replaces a persisted value.  A day whose rows already
   match is left alone.
-  FAILURE.  When the fetch fails or GFZ gives no usable value, the run writes nothing,
-  keeps every existing row, and exits non-zero with one line saying why.
+  GFZ OUTAGE.  When the fetch fails or GFZ's file holds no usable row, the run keeps
+  producing hours: it persists the most recent F10.7 already stored in the table (highest
+  f107_date, read from the hosts; read_latest_f107), with that value's true f107_date, logs
+  "WARNING: GFZ unreachable; persisting F10.7 <v> from <date> (stored)", and labels the rows'
+  model with FALLBACK_SUFFIX, so the page shows the fallback too.  Under the fallback only
+  days that lack hours are written (today's new hour, chiefly); a complete day keeps its
+  rows, since the run knows nothing better.  Once GFZ answers again, every day written under
+  the fallback differs from the normal run in its model label, so RECOMPUTE rebuilds it, and
+  any whose source day changed would differ in f107_date as well.
+  FAILURE.  When GFZ fails and no host holds a stored value, the run writes nothing, keeps
+  every existing row, and exits non-zero with one line saying why.
 
 NEVER A PARTIAL HOUR.  Every needed day is computed and checked (each hour: 2592 finite
   values in range) before anything is sent; a day that fails the check stops the run with
@@ -54,6 +63,8 @@ CELLS = tuple((la, lo) for la in LATS for lo in LONS)
 N_CELLS = len(CELLS)
 LOOKBACK_H = 48
 COEFFICIENTS = "CCIR"
+# Appended to the model label of rows written while GFZ was unreachable (GFZ OUTAGE).
+FALLBACK_SUFFIX = " [F10.7 stored; GFZ unreachable]"
 GFZ_URL = "https://kp.gfz.de/app/files/Kp_ap_Ap_SN_F107_nowcast.txt"
 SCHEMA = publish.SCHEMAS[TABLE]
 # What a published value must lie in; outside it the day is refused, never written.
@@ -68,6 +79,12 @@ STATE_SQL = (
     "toString(min(f107_date)) AS date_min, toString(max(f107_date)) AS date_max, "
     "min(model) AS model_min, max(model) AS model_max "
     "FROM %s.%s WHERE hour_utc >= toDateTime(%d) GROUP BY day ORDER BY day FORMAT TSV")
+
+
+# The most recent F10.7 the table holds, for the GFZ OUTAGE fallback.
+LATEST_F107_SQL = (
+    "/* iono_model:latest_f107 */ SELECT f107, toString(f107_date) FROM %s.%s "
+    "ORDER BY f107_date DESC, hour_utc DESC LIMIT 1 FORMAT TSV")
 
 
 class IonoModelError(Exception):
@@ -163,18 +180,35 @@ def read_state(ch, since, database=DATABASE):
     return out
 
 
+def read_latest_f107(ch, database=DATABASE):
+    """(f107, f107_date) of the table's most recent F10.7 source day, or None when the table
+    is absent or empty."""
+    if ch.run("EXISTS TABLE %s.%s" % (database, TABLE)).strip() != "1":
+        return None
+    text = ch.run(LATEST_F107_SQL % (database, TABLE)).strip()
+    if not text:
+        return None
+    f = text.splitlines()[0].split("\t")
+    if len(f) != 2:
+        raise IonoModelError("unexpected stored-F10.7 row from the host: %r" % text[:120])
+    return round(float(f[0]), 1), date.fromisoformat(f[1])
+
+
 def _f107_same(a, b):
     """F10.7 to GFZ's 0.1 sfu: the table stores Float32."""
     return round(float(a), 1) == round(float(b), 1)
 
 
-def rebuild_reason(hours, have, f107, f107_date, model):
-    """Why a day must be rebuilt, or None when its stored rows already match."""
+def rebuild_reason(hours, have, f107, f107_date, model, hours_only=False):
+    """Why a day must be rebuilt, or None when its stored rows already match.  hours_only
+    (the GFZ OUTAGE fallback): only a day lacking hours counts."""
     if not have:
         return "absent"
     if (have["hours"] != len(hours) or have["n"] != len(hours) * N_CELLS
             or have["first"] != hours[0] or have["last"] != hours[-1]):
         return "hours %d of %d" % (have["hours"], len(hours))
+    if hours_only:
+        return None
     want = f107_date.isoformat()
     if have["date_min"] != want or have["date_max"] != want or not (
             _f107_same(have["f107_min"], f107) and _f107_same(have["f107_max"], f107)):
@@ -185,13 +219,14 @@ def rebuild_reason(hours, have, f107, f107_date, model):
     return None
 
 
-def plan(window, f107s, state, model, force=False):
+def plan(window, f107s, state, model, force=False, hours_only=False):
     """[(day, hours, f107, f107_date, reason)] for the days of `window` to rebuild;
     f107s maps each day to its (f107, f107_date) (f107_for)."""
     out = []
     for d, hours in window:
         f107, f_date = f107s[d]
-        why = "forced" if force else rebuild_reason(hours, state.get(d), f107, f_date, model)
+        why = "forced" if force else rebuild_reason(hours, state.get(d), f107, f_date, model,
+                                                    hours_only)
         if why:
             out.append((d, hours, f107, f_date, why))
     return out
@@ -254,31 +289,64 @@ def run(hosts, user, password, now=None, gfz_text=None, fetch=None, compute=None
         model=None, lookback_h=LOOKBACK_H, retention_days=publish.HISTORY_RETENTION_DAYS,
         force=False, dry_run=False, timeout=120.0, urlopen=None, out=print, clock=None):
     """One run over every host.  Returns the failures as (host, message); raises
-    IonoModelError (nothing written anywhere) when F10.7 or the model fails."""
+    IonoModelError (nothing written anywhere) when the model fails, or when GFZ fails and
+    no host holds a stored F10.7 (the module docstring, GFZ OUTAGE)."""
     import time
     clock = clock or time.monotonic
     now = publish.now_utc() if now is None else now
     built_at = now
-    text = gfz_text if gfz_text is not None else (fetch or fetch_gfz)()
-    series = parse_gfz(text)
-    latest = max(series)
-    out("F10.7: GFZ's latest observed day %s, %.1f sfu" % (latest, series[latest]))
     model = model if model is not None else default_model_label()
     compute = compute or default_compute
     window = model_window(now, lookback_h)
-    f107s = {d: f107_for(d, series) for d, _hours in window}
     since = _day_start(window[0][0])
+    chs = {h: publish.ChHttp(h, user, password, timeout=timeout, urlopen=urlopen)
+           for h in hosts}
+    fails = []
 
-    hosts_plan, fails = {}, []
-    for host in hosts:
-        ch = publish.ChHttp(host, user, password, timeout=timeout, urlopen=urlopen)
+    def host_failed(host, ch, what, e):
+        msg = ch.scrub(str(e) if isinstance(e, publish.PublishError)
+                       else "%s: %s" % (type(e).__name__, e))
+        fails.append((host, msg))
+        out("%s %s: %s FAILED: %s" % (host, TABLE, what, msg))
+
+    try:
+        text = gfz_text if gfz_text is not None else (fetch or fetch_gfz)()
+        series = parse_gfz(text)
+        gfz_error = None
+    except IonoModelError as e:
+        gfz_error = e
+    if gfz_error is None:
+        latest = max(series)
+        out("F10.7: GFZ's latest observed day %s, %.1f sfu" % (latest, series[latest]))
+        f107s = {d: f107_for(d, series) for d, _hours in window}
+    else:
+        stored = []
+        for host, ch in chs.items():
+            try:
+                v = read_latest_f107(ch)
+            except Exception as e:
+                host_failed(host, ch, "stored F10.7 read", e)
+                continue
+            if v is not None:
+                stored.append(v)
+        if not stored:
+            raise IonoModelError("%s; and no host holds a stored F10.7 to persist"
+                                 % gfz_error)
+        v, v_date = max(stored, key=lambda x: x[1])
+        out("WARNING: GFZ unreachable; persisting F10.7 %.1f from %s (stored): %s"
+            % (v, v_date, gfz_error))
+        model = model + FALLBACK_SUFFIX
+        f107s = {d: (v, v_date) for d, _hours in window}
+
+    hosts_plan = {}
+    for host, ch in chs.items():
+        if any(f[0] == host for f in fails):
+            continue
         try:
-            hosts_plan[host] = (ch, plan(window, f107s, read_state(ch, since), model, force))
+            hosts_plan[host] = (ch, plan(window, f107s, read_state(ch, since), model, force,
+                                         hours_only=gfz_error is not None))
         except Exception as e:
-            msg = ch.scrub(str(e) if isinstance(e, publish.PublishError)
-                           else "%s: %s" % (type(e).__name__, e))
-            fails.append((host, msg))
-            out("%s %s: state read FAILED: %s" % (host, TABLE, msg))
+            host_failed(host, ch, "state read", e)
     need = {}
     for _ch, p in hosts_plan.values():
         for d, hours, f107, f_date, why in p:
@@ -290,7 +358,8 @@ def run(hosts, user, password, now=None, gfz_text=None, fetch=None, compute=None
         fo, hm = compute(d, f107, [(h % 86400) / 3600.0 for h in hours])
         rows[d] = day_rows(d, hours, fo, hm, f107, f_date, model, built_at)
         out("%s: %d h, F10.7 %.1f of %s (%s), %.1f s: %s" % (
-            d, len(hours), f107, f_date, "observed" if f_date == d else "persisted",
+            d, len(hours), f107, f_date, "observed" if f_date == d else (
+                "persisted" if gfz_error is None else "stored"),
             clock() - t0, why))
     for host, (ch, p) in hosts_plan.items():
         days = [d for d, *_ in p]

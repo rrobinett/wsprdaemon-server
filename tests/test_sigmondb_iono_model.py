@@ -60,6 +60,12 @@ class FakeHost:
         if self.fail_on and self.fail_on in s:
             raise publish.PublishError("HTTP 500 boom")
         db = r"sigmondb_public\."
+        if s.startswith("/* iono_model:latest_f107 */"):
+            rows = self.rows()
+            if not rows:
+                return ""
+            r = max(rows, key=lambda r: (r["f107_date"], r["hour_utc"]))
+            return "%s\t%s\n" % (_f32(r["f107"]), r["f107_date"])
         if s.startswith("/* iono_model:state */"):
             since = int(re.search(r"toDateTime\((\d+)\)", s).group(1))
             days = {}
@@ -418,7 +424,8 @@ def _env(monkeypatch, tmp_path):
         monkeypatch.setenv(k, v)
 
 
-def test_cli_fetch_failure_writes_nothing_and_exits_1(monkeypatch, tmp_path, capsys):
+def test_cli_fetch_failure_with_an_empty_table_writes_nothing_and_exits_1(monkeypatch,
+                                                                         tmp_path, capsys):
     _env(monkeypatch, tmp_path)
     host = FakeHost()
     monkeypatch.setattr(publish, "ChHttp", lambda *a, **k: _Scrubbed(host, PASSWORD))
@@ -430,7 +437,27 @@ def test_cli_fetch_failure_writes_nothing_and_exits_1(monkeypatch, tmp_path, cap
     assert cli.main(["iono-model"]) == 1
     err = capsys.readouterr().err
     assert "GFZ F10.7 fetch failed" in err and "nothing written, existing rows kept" in err
-    assert PASSWORD not in err and host.log == []
+    assert "no host holds a stored F10.7" in err
+    assert PASSWORD not in err and host.writes() == [] and host.rows() == []
+
+
+def test_cli_fetch_failure_with_a_stored_value_writes_the_new_hour(monkeypatch, tmp_path,
+                                                                   capsys):
+    _env(monkeypatch, tmp_path)
+    host = FakeHost()
+    _run(host)
+    monkeypatch.setattr(publish, "ChHttp", lambda *a, **k: _Scrubbed(host, PASSWORD))
+    monkeypatch.setattr(publish, "now_utc", lambda: NOW + H)
+
+    def refuse(req, timeout=None):
+        raise OSError("Name or service not known")
+    monkeypatch.setattr(iono_model.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(iono_model, "default_model_label", lambda: MODEL)
+    monkeypatch.setattr(iono_model, "default_compute", Model())
+    assert cli.main(["iono-model"]) == 0
+    out = capsys.readouterr().out
+    assert "WARNING: GFZ unreachable; persisting F10.7 101.9 from 2026-11-29 (stored)" in out
+    assert len(host.by_day()[date(2026, 12, 1)]) == 7 * 2592
 
 
 def test_cli_runs_and_a_held_lock_skips(monkeypatch, tmp_path, capsys):
@@ -512,6 +539,7 @@ def test_chdb_table_state_and_the_pages_queries():
         assert st[date(2026, 12, 1)]["n"] == 6 * 2592 and st[date(2026, 12, 1)]["hours"] == 6
         assert st[date(2026, 12, 1)]["date_max"] == "2026-11-29"
         assert st[date(2026, 12, 1)]["first"] == DEC01
+        assert iono_model.read_latest_f107(ch) == (101.9, date(2026, 11, 29))
         # the second run finds the Float32 F10.7 equal and does nothing
         m2 = Model()
         iono_model.run(["h"], "u", "p", now=NOW + 60, gfz_text=GFZ_DEC01, compute=m2,
@@ -554,3 +582,87 @@ def test_chdb_table_state_and_the_pages_queries():
                          schema=iono_model.SCHEMA)
     assert q("SELECT count() FROM sigmondb_public.iono_model_hourly WHERE hour_utc < %d"
              % DEC01) == str(48 * 2592)
+
+
+# --- GFZ outage: persist the stored F10.7 ---------------------------------------------------
+
+def _down():
+    raise IonoModelError("GFZ F10.7 fetch failed (x): OSError: unreachable")
+
+
+def _run_down(host, now, model=None):
+    """_run with GFZ unreachable."""
+    model = model or Model()
+    lines = []
+    real = publish.ChHttp
+    publish.ChHttp = lambda *a, **k: _Scrubbed(host, PASSWORD)
+    try:
+        fails = iono_model.run(["http://h"], "u", PASSWORD, now=now, fetch=_down,
+                               compute=model, model=MODEL, out=lines.append)
+    finally:
+        publish.ChHttp = real
+    return fails, lines, model
+
+
+def test_outage_with_a_stored_value_writes_new_hours_with_its_f107_and_date():
+    host = FakeHost()
+    _run(host)
+    keep = {d: list(r) for d, r in host.by_day().items()}
+    fails, lines, model = _run_down(host, NOW + H)
+    assert fails == []
+    assert any(ln.startswith("WARNING: GFZ unreachable; persisting F10.7 101.9 from "
+                             "2026-11-29 (stored)") for ln in lines)
+    # only today lacked an hour; the complete days keep their rows
+    assert [c[:2] for c in model.calls] == [(date(2026, 12, 1), 101.9)]
+    days = host.by_day()
+    assert days[date(2026, 11, 29)] == keep[date(2026, 11, 29)]
+    assert days[date(2026, 11, 30)] == keep[date(2026, 11, 30)]
+    today = days[date(2026, 12, 1)]
+    assert len(today) == 7 * 2592 and max(r["hour_utc"] for r in today) == DEC01 + 6 * H
+    assert {(r["f107"], r["f107_date"], r["model"]) for r in today} == {
+        (101.9, "2026-11-29", MODEL + iono_model.FALLBACK_SUFFIX)}
+    # still down an hour later: the next hour lands too, nothing else is touched
+    _, _, model = _run_down(host, NOW + 2 * H)
+    assert [c[0] for c in model.calls] == [date(2026, 12, 1)]
+    assert len(host.by_day()[date(2026, 12, 1)]) == 8 * 2592
+
+
+def test_outage_takes_the_latest_stored_source_day():
+    host = FakeHost()
+    gfz = _gfz(d20261128=100.6, d20261129=101.9, d20261130=102.2, d20261201=-1.0)
+    _run(host, gfz=gfz)
+    _, lines, model = _run_down(host, NOW + H)
+    assert [c[1] for c in model.calls] == [102.2]
+    assert {r["f107_date"] for r in host.by_day()[date(2026, 12, 1)]} == {"2026-11-30"}
+
+
+def test_outage_with_an_empty_table_writes_nothing():
+    host = FakeHost()
+    with pytest.raises(IonoModelError, match="no host holds a stored F10.7"):
+        _run_down(host, NOW)
+    assert host.writes() == [] and host.rows() == []
+
+
+def test_recovery_recomputes_every_day_written_under_the_fallback():
+    host = FakeHost()
+    _run(host)
+    _run_down(host, NOW + H)
+    # GFZ back with the very same data: the fallback day still rebuilds (its label)
+    _, lines, model = _run(host, now=NOW + H + 60)
+    assert [c[0] for c in model.calls] == [date(2026, 12, 1)]
+    assert {r["model"] for r in host.by_day()[date(2026, 12, 1)]} == {MODEL}
+    # an outage across midnight, then GFZ back having published 11-30: both the day
+    # written under the fallback and the new day rebuild with observed sources
+    host = FakeHost()
+    _run(host, now=DEC01 + 23 * H + 20 * 60 - D)       # 11-30 23:20, GFZ fine
+    _run_down(host, DEC01 + 20 * 60)                   # 12-01 00:20, GFZ down
+    assert {r["model"] for r in host.by_day()[date(2026, 12, 1)]} == {
+        MODEL + iono_model.FALLBACK_SUFFIX}
+    gfz = _gfz(d20261129=101.9, d20261130=102.2, d20261201=-1.0)
+    _, _, model = _run(host, now=DEC01 + H + 20 * 60, gfz=gfz)
+    assert [c[:2] for c in model.calls] == [(date(2026, 11, 30), 102.2),
+                                            (date(2026, 12, 1), 102.2)]
+    days = host.by_day()
+    assert {(r["f107_date"], r["model"]) for r in days[date(2026, 12, 1)]} == {
+        ("2026-11-30", MODEL)}
+    assert {r["f107_date"] for r in days[date(2026, 11, 30)]} == {"2026-11-30"}
