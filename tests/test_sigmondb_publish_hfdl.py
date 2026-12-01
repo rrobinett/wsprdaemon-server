@@ -204,7 +204,7 @@ class _Src:
 def test_read_source_runs_the_hfdl_aggregates_only_with_a_window():
     src = _Src({})
     out = publish.read_source(src, out=lambda s: None)
-    assert not any(k.startswith("agg:hfdl") for k in out)
+    assert not any(k[4:] in publish.HFDL_AGG_QUERIES for k in out)
     w = publish.history_window(DAY + 3 * H)
     src = _Src({"hfdl_listen": [dict(hour=DAY, reporter_id="AC0G/S", band="HFDL6")]},
                fail={"hfdl_gs_air"})

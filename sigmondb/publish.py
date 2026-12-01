@@ -49,6 +49,17 @@ ionosphere_hourly: per (reporter, target, UTC hour), skywave paths only, the med
   quartile spreads of four arrival measurements and the path's midpoints (from the station's
   grid6 centre).  A HISTORY table since 2026-12-01; see HISTORY TABLES below.
 
+hfdl_heard: the live HFDL map's arrivals, one row per (reporter, HFDL ground station) over the
+  last 24 h of sigmondb.arrival (tx_id "hfdl:<gs_id>"): count, distinct hours, first and last
+  arrival and the mean level, rounded to 0.1 dB.  Rows inside an active 'hfdl' or 'all'
+  set-aside window stay out.  No position: the page places a reporter through station_names
+  or web.receiver_grid, and a ground station through transmitters.
+
+station_names: each reporter's station name and grid6 square from fleet.station_map, for
+  the sources a public page reads (STATION_NAME_SOURCES).  PRIVACY: grid6 only, as in
+  receivers; a value that is not a 6-character Maidenhead square stays out.  The map's
+  alias and expectation columns stay on wd30.
+
 chirps: the established and dormant chirps, never HFDL.  A named chirp (tx_id present and not
   starting "cand:") publishes its position at full precision, pos_precision "full".  An
   unnamed one publishes the centre of its 4-character grid square, pos_precision "grid4", and
@@ -119,6 +130,7 @@ every message this module prints or returns.
 import base64
 import json
 import math
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -132,7 +144,8 @@ from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 
 DATABASE = "sigmondb_public"
 TABLES = ("transmitter_offsets", "trust", "receivers", "transmitters", "groups", "heard",
-          "t3_calibration", "chirps", "chirp_reject_local", "chirp_menu")
+          "t3_calibration", "chirps", "chirp_reject_local", "chirp_menu", "hfdl_heard",
+          "station_names")
 # Kept by UTC day, never swapped whole: replace_days(), and the module docstring.
 HFDL_HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
 HISTORY_TABLES = HFDL_HISTORY_TABLES + ("ionosphere_hourly",)
@@ -143,6 +156,8 @@ LOOKBACK_H = {"heard_path_hourly": HISTORY_LOOKBACK_H,
               "heard_listen_hourly": HISTORY_LOOKBACK_H,
               "ionosphere_hourly": IONOSPHERE_LOOKBACK_H}
 PRE_HISTORY_SUFFIX = "__pre_history"
+# fleet.station_map sources whose names and squares a public page reads (station_names).
+STATION_NAME_SOURCES = ("hfdl",)
 HISTORY_RETENTION_DAYS = 365
 NF64 = "Nullable(Float64)"
 SCHEMAS = {
@@ -203,6 +218,13 @@ SCHEMAS = {
         ("timing_value", "Float64"), ("exploration_value", "Float64"), ("cost", "Float64"),
         ("shared_t6", "UInt16"), ("expected_snr_db", NF64), ("path", "Nullable(String)"),
         ("rank_timing", "UInt16"), ("rank_explore", "UInt16"), ("built_at_utc", "Float64")],
+    "hfdl_heard": [
+        ("reporter_id", "String"), ("tx_id", "String"), ("n", "UInt32"), ("hours", "UInt8"),
+        ("first_utc", "Float64"), ("last_utc", "Float64"), ("level_db", NF64),
+        ("built_at_utc", "Float64")],
+    "station_names": [
+        ("source", "String"), ("reporter_id", "String"), ("name", "String"),
+        ("grid6", "String"), ("built_at_utc", "Float64")],
     "heard_path_hourly": [
         ("hour_utc", "Float64"), ("source", "String"), ("kind", "String"),
         ("tx_id", "String"), ("tx_lat", "Float64"), ("tx_lon", "Float64"),
@@ -287,6 +309,25 @@ IONO_AGG_QUERIES = {
         "time < toDateTime({until:UInt32}) AND " + _CODAR_KEPT +
         " GROUP BY reporter_id, tx_id, group_key, hour"),
 }
+
+# What the public pages read that no other table carries (hfdl_heard, station_names); read
+# with the core aggregates, a failure leaving only its table out.
+PAGE_AGG_QUERIES = {
+    "hfdl_heard": (
+        ("reporter_id", "tx_id", "n", "hours", "first_t", "last_t", "level_db"),
+        "/* agg:hfdl_heard */ SELECT reporter_id, tx_id, count() AS n, "
+        "least(uniqExact(toStartOfHour(time)), 24) AS hours, min(time) AS first_t, "
+        "max(time) AS last_t, round(avg(level_db), 1) AS level_db "
+        "FROM sigmondb.arrival FINAL WHERE tx_id LIKE 'hfdl:%' AND "
+        "time >= now() - INTERVAL 24 HOUR AND " + not_set_aside("hfdl") +
+        " GROUP BY reporter_id, tx_id"),
+    "station_names": (
+        ("source", "reporter", "name", "grid6"),
+        "/* agg:station_names */ SELECT source, reporter, name, grid6 FROM fleet.station_map "
+        "WHERE grid6 != '' AND source IN (" +
+        ", ".join("'%s'" % x for x in STATION_NAME_SOURCES) + ")"),
+}
+
 
 # The HFDL aggregates for the history tables, read only for a window (history_window()):
 # name -> (columns, SQL), {since:UInt32} and {until:UInt32} unix seconds, [since, until).
@@ -871,6 +912,51 @@ def build_heard_listen(source, built_at, out=print):
     return sorted(rows, key=lambda r: (r["hour_utc"], r["rx_id"], r["band"]))
 
 
+GRID6_RE = re.compile(r"^[A-R]{2}[0-9]{2}[a-x]{2}$")
+
+
+def build_hfdl_heard(source, built_at):
+    """hfdl_heard rows from agg:hfdl_heard: HFDL ground stations ("hfdl:<id>") only."""
+    out = []
+    for r in source.get("agg:hfdl_heard") or ():
+        if not str(r.get("tx_id") or "").startswith("hfdl:") or not r.get("reporter_id"):
+            continue
+        lvl = r.get("level_db")
+        out.append({"reporter_id": r["reporter_id"], "tx_id": r["tx_id"], "n": int(r["n"]),
+                    "hours": int(r["hours"]), "first_utc": _unix(r["first_t"]),
+                    "last_utc": _unix(r["last_t"]),
+                    "level_db": None if lvl is None or math.isnan(float(lvl)) else float(lvl),
+                    "built_at_utc": built_at})
+    return sorted(out, key=lambda r: (r["reporter_id"], r["tx_id"]))
+
+
+def normal_grid6(g):
+    """g as a 6-character Maidenhead square ("FN31pr"), or None when it is not one: a longer
+    square would say more than grid6, and a shorter one is not what the page reads."""
+    g = str(g or "").strip()
+    if len(g) != 6:
+        return None
+    g = g[:2].upper() + g[2:4] + g[4:].lower()
+    return g if GRID6_RE.match(g) else None
+
+
+def build_station_names(source, built_at):
+    """station_names rows from agg:station_names: one per (source, reporter), the first by
+    (name, grid6) when the map holds several, STATION_NAME_SOURCES only, grid6 checked."""
+    best = {}
+    rows = sorted(source.get("agg:station_names") or (),
+                  key=lambda r: (str(r.get("source")), str(r.get("reporter")),
+                                 str(r.get("name")), str(r.get("grid6"))))
+    for r in rows:
+        g = normal_grid6(r.get("grid6"))
+        key = (str(r.get("source") or ""), str(r.get("reporter") or ""))
+        if g is None or not key[1] or key[0] not in STATION_NAME_SOURCES or key in best:
+            continue
+        best[key] = {"source": key[0], "reporter_id": key[1], "name": str(r.get("name") or ""),
+                     "grid6": g, "built_at_utc": built_at}
+    return [best[k] for k in sorted(best)]
+
+
 def _optional(tables, names, build, out):
     """Run a map builder on its own.  A failure logs one line and leaves its tables OUT of
     `tables`, so publish() skips them and the public hosts keep their last copy."""
@@ -885,10 +971,11 @@ def _optional(tables, names, build, out):
 
 
 def build_all(source, built_at, out=print):
-    """{table: rows} in ALL_TABLES order.  groups, heard and the three chirp tables are left
-    out when their source or aggregate was not read or their builder fails; so are the three
-    history tables (heard_path_hourly needs all three path aggregates; ionosphere_hourly is
-    read only with its window); the core tables always build."""
+    """{table: rows} in ALL_TABLES order.  groups, heard, the three chirp tables, hfdl_heard
+    and station_names are left out when their source or aggregate was not read or their
+    builder fails; so are the three history tables (heard_path_hourly needs all three path
+    aggregates; ionosphere_hourly is read only with its window); the core tables always
+    build."""
     core = {
         "transmitter_offsets": build_transmitter_offsets(
             source["solution"], source["transmitter"], built_at),
@@ -914,6 +1001,11 @@ def build_all(source, built_at, out=print):
     if "chirp" in source and all("agg:" + n in source for n in CHIRP_AGG_NAMES):
         _optional(extra, ("chirp_menu",),
                   lambda: (build_chirp_menu(source, built_at, out),), out)
+    if "agg:hfdl_heard" in source:
+        _optional(extra, ("hfdl_heard",), lambda: (build_hfdl_heard(source, built_at),), out)
+    if "agg:station_names" in source:
+        _optional(extra, ("station_names",),
+                  lambda: (build_station_names(source, built_at),), out)
     hfdl = ("agg:hfdl_air", "agg:hfdl_gs_station", "agg:hfdl_gs_air")
     if all(n in source for n in hfdl):
         _optional(extra, ("heard_path_hourly",),
@@ -970,7 +1062,8 @@ def read_source(client, out=print, window=None, iono_window=None):
         log("agg:%s: queries FAILED to build, chirp_menu not published this run: %s: %s" % (
             "/".join(CHIRP_AGG_NAMES), type(e).__name__, e))
         chirp_aggs = []
-    for name, (cols, sql) in list(AGG_QUERIES.items()) + chirp_aggs:
+    for name, (cols, sql) in (list(AGG_QUERIES.items()) + list(PAGE_AGG_QUERIES.items())
+                              + chirp_aggs):
         try:
             out_rows = [dict(zip(cols, r)) for r in run(sql, params_for(name, sql)).result_rows]
         except Exception as e:   # the map must not stop the core tables

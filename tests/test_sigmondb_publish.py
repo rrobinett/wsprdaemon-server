@@ -42,7 +42,7 @@ class FakeSource:
         m = re.match(r"\s*/\* agg:(\w+) \*/", sql)
         if m:
             cols = dict(publish.AGG_QUERIES, **publish.IONO_AGG_QUERIES,
-                        **publish.chirp_agg_queries())[m.group(1)][0]
+                        **publish.PAGE_AGG_QUERIES, **publish.chirp_agg_queries())[m.group(1)][0]
             return _Result([tuple(r.get(c) for c in cols)
                             for r in self.tables.get("agg:" + m.group(1), [])])
         m = re.match(r"\s*SELECT (.+?) FROM sigmondb\.(\w+) FINAL", sql)
@@ -453,7 +453,7 @@ def test_build_all_reads_final_and_t3_calibration_is_empty():
     tables = publish.build_all(publish.read_source(src), BUILT)
     assert list(tables) == list(publish.TABLES)
     assert tables["t3_calibration"] == []
-    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     assert all(" FINAL" in s for s in src.sql if not s.startswith("/* agg:"))
     for t in publish.TABLES:
         for r in tables[t]:
@@ -481,7 +481,7 @@ def _core_tables():
 
 def _tables():
     return dict(_core_tables(), groups=[], heard=[], chirps=[], chirp_reject_local=[],
-                chirp_menu=[])
+                chirp_menu=[], hfdl_heard=[], station_names=[])
 
 
 def test_first_run_creates_then_renames():
@@ -749,6 +749,7 @@ def test_publish_creates_new_tables():
 
 CORE = ("transmitter_offsets", "trust", "receivers", "transmitters", "t3_calibration")
 CHIRP = {"chirps", "chirp_reject_local", "chirp_menu"}
+PAGE = {"hfdl_heard", "station_names"}
 
 
 class _AggFails(FakeSource):
@@ -776,14 +777,14 @@ def test_failing_aggregate_read_still_yields_core_tables():
     assert "agg:heard" not in source and "agg:ionosphere" not in source
     assert len(logs) == 2 and "agg:heard" in logs[0] and "RuntimeError" in logs[0]
     tables = publish.build_all(source, BUILT, out=logs.append)
-    assert set(tables) == set(CORE) | CHIRP
+    assert set(tables) == set(CORE) | CHIRP | PAGE
 
 
 def test_one_failing_aggregate_leaves_only_its_tables_out():
     src = _core_src(_AggFails, ("ionosphere",))
     tables = publish.build_all(publish.read_source(
         src, out=lambda s: None, iono_window=publish.history_window(BUILT, 24)), BUILT)
-    assert set(tables) == set(CORE) | {"groups", "heard"} | CHIRP
+    assert set(tables) == set(CORE) | {"groups", "heard"} | CHIRP | PAGE
 
 
 def test_a_failing_builder_leaves_only_its_tables_out(monkeypatch):
@@ -794,12 +795,12 @@ def test_a_failing_builder_leaves_only_its_tables_out(monkeypatch):
     logs = []
     monkeypatch.setattr(publish, "build_groups_heard", boom)
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == set(CORE) | {"ionosphere_hourly"} | CHIRP
+    assert set(t) == set(CORE) | {"ionosphere_hourly"} | CHIRP | PAGE
     assert len(logs) == 1 and "groups/heard" in logs[0] and "ValueError: odd row" in logs[0]
     monkeypatch.undo()
     monkeypatch.setattr(publish, "build_ionosphere", boom)
     t = publish.build_all(source, BUILT, out=lambda s: None)
-    assert set(t) == set(CORE) | {"groups", "heard"} | CHIRP
+    assert set(t) == set(CORE) | {"groups", "heard"} | CHIRP | PAGE
 
 
 def test_publish_skips_absent_tables_and_leaves_their_copy():
@@ -962,7 +963,7 @@ def test_chirp_source_read_failing_leaves_only_chirp_tables_out():
     logs = []
     source = publish.read_source(_core_src(_ChirpFails), out=logs.append)
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == set(CORE) | {"groups", "heard",
+    assert set(t) == set(CORE) | PAGE | {"groups", "heard",
                                   "chirp_reject_local"}
     assert any("chirp" in s and "RuntimeError" in s for s in logs)
 
@@ -1060,7 +1061,7 @@ def test_a_raising_reject_builder_leaves_only_that_table_out(monkeypatch):
     monkeypatch.setattr(publish, "build_chirp_reject_local", boom)
     logs = []
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == (set(CORE) | {"groups", "heard"} | CHIRP) - {
+    assert set(t) == (set(CORE) | {"groups", "heard"} | CHIRP | PAGE) - {
         "chirp_reject_local"}
     assert any("chirp_reject_local" in s and "ValueError: odd reject" in s for s in logs)
 
@@ -1069,7 +1070,7 @@ def test_a_failing_t6_read_drops_only_the_menu():
     logs = []
     source = publish.read_source(_core_src(_AggFails, ("t6_arrival",)), out=logs.append)
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == (set(CORE) | {"groups", "heard"} | CHIRP) - {
+    assert set(t) == (set(CORE) | {"groups", "heard"} | CHIRP | PAGE) - {
         "chirp_menu"}
     assert len(logs) == 1 and "agg:t6_arrival" in logs[0]
 
