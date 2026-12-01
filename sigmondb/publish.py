@@ -138,6 +138,12 @@ iono_model_hourly: IRI's foF2 and hmF2 per 5-degree cell and UTC hour.  A histor
   by its own job (sigmondb/iono_model.py, cli iono-model), not by this module's publish(); it
   reuses replace_days and the HISTORY layout (hour_utc there is DateTime('UTC')).
 
+iono_driver: the ionosphere's drivers (space weather) as one row per (measure, time): F10.7,
+  Kp, ap, GOES X-rays, flares and Dst.  A history table built by its own job
+  (sigmondb/iono_driver.py, cli iono-driver), not by publish().  It reuses replace_days with
+  its own layout: column `time`, PARTITION BY toDate(time), ORDER BY (measure, time)
+  (HISTORY_TIME_COLUMN, HISTORY_PARTITION_BY, HISTORY_ORDER).
+
 The publisher's credentials come from the environment (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed from
 every message this module prints or returns.
@@ -260,14 +266,25 @@ SCHEMAS = {
         ("fof2_mhz", "Float32"), ("hmf2_km", "Float32"), ("f107", "Float32"),
         ("f107_date", "Date"), ("model", "LowCardinality(String)"),
         ("built_at_utc", "Float64")],
+    # Built by sigmondb/iono_driver.py (cli iono-driver, its own timer), never by publish();
+    # it shares replace_days with its own time column and partition key.  Not in ALL_TABLES.
+    "iono_driver": [
+        ("time", "DateTime('UTC')"), ("measure", "LowCardinality(String)"),
+        ("value", "Float64"), ("label", "String"), ("provisional", "UInt8"),
+        ("source", "LowCardinality(String)"), ("built_at_utc", "DateTime('UTC')")],
 }
-# The history tables' layout on the public hosts (replace_days).
+# The history tables' layout on the public hosts (replace_days).  A table's partition key
+# must give the partition id partition_id() computes from its time column: YYYYMMDD of the
+# UTC day (toDate(time) on a DateTime('UTC') column does).
 HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
+HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)"}
+HISTORY_TIME_COLUMN = {"iono_driver": "time"}
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
     "heard_listen_hourly": "hour_utc, rx_id, band",
     "ionosphere_hourly": "hour_utc, reporter_id, target_id",
     "iono_model_hourly": "hour_utc, cell_lat, cell_lon",
+    "iono_driver": "measure, time",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
@@ -1197,8 +1214,8 @@ def _create_sql(name, schema, database=DATABASE):
 def _history_create_sql(name, table, schema, database=DATABASE, if_not_exists=False):
     cols = ", ".join("`%s` %s" % (c, t) for c, t in schema)
     return "CREATE TABLE %s%s.%s (%s) ENGINE = MergeTree PARTITION BY %s ORDER BY (%s)" % (
-        "IF NOT EXISTS " if if_not_exists else "", database, name, cols, HISTORY_PARTITION,
-        HISTORY_ORDER[table])
+        "IF NOT EXISTS " if if_not_exists else "", database, name, cols,
+        HISTORY_PARTITION_BY.get(table, HISTORY_PARTITION), HISTORY_ORDER[table])
 
 
 def partition_id(t):
@@ -1210,15 +1227,17 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
                  schema=None, database=DATABASE):
     """Put each UTC day in `days` (day-start unix seconds) of a history table in place whole,
     from `rows`, then drop the days older than retention_days.  See the module docstring.
-    Every row must fall inside one of `days`; else nothing is sent."""
+    Every row must fall inside one of `days`; else nothing is sent.  The table's time column
+    is hour_utc unless HISTORY_TIME_COLUMN names another."""
     schema = SCHEMAS[table] if schema is None else schema
+    tcol = HISTORY_TIME_COLUMN.get(table, "hour_utc")
     ids = [partition_id(d) for d in days]
-    stray = [r for r in rows if partition_id(r["hour_utc"]) not in ids]
+    stray = [r for r in rows if partition_id(r[tcol]) not in ids]
     if stray:
         raise ValueError("%s: %d row(s) outside the days being replaced" % (table, len(stray)))
     data = _jsonl(rows)
     live, stage = "%s.%s" % (database, table), "%s.%s__stage" % (database, table)
-    have = {partition_id(r["hour_utc"]) for r in rows}
+    have = {partition_id(r[tcol]) for r in rows}
     ch.run(_history_create_sql(table, table, schema, database, if_not_exists=True))
     ch.run("DROP TABLE IF EXISTS %s" % stage)
     ch.run(_history_create_sql(table + "__stage", table, schema, database))
@@ -1240,8 +1259,8 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
                            % (table, " ".join(lost)))
     now = now_utc() if now is None else now
     cutoff = int(now) // 86400 * 86400 - int(retention_days) * 86400
-    old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE hour_utc < %d FORMAT TSV"
-                 % (live, cutoff))
+    old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE %s < %d FORMAT TSV"
+                 % (live, tcol, cutoff))
     for pid in sorted(p.strip() for p in old.splitlines() if p.strip()):
         if not pid.isdigit():
             raise PublishError("%s: unexpected partition id %r" % (table, pid[:40]))

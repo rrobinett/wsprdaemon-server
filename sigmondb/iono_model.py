@@ -93,10 +93,12 @@ class IonoModelError(Exception):
 
 # --- F10.7 ------------------------------------------------------------------------------------
 
-def parse_gfz(text):
-    """GFZ's Kp_ap_Ap_SN_F107 file (since_1932 or nowcast) -> {date: F10.7obs} for the days
-    with an observed value (GFZ writes -1.0 for a missing one)."""
-    out, rows = {}, 0
+def parse_gfz_days(text):
+    """GFZ's Kp_ap_Ap_SN_F107 file (since_1932 or nowcast) -> one dict per data row, in file
+    order: date, kp (8 floats, one per 3-hour interval), ap (8 ints), f107 (F10.7obs) and
+    definitive (the D column: 0 = Kp and SN still preliminary).  GFZ writes -1 for a missing
+    value; it stays -1 here.  Shared with sigmondb/iono_driver.py."""
+    out = []
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"):
             continue
@@ -104,23 +106,30 @@ def parse_gfz(text):
         if len(f) < 28:
             continue
         try:
-            d = date(int(f[0]), int(f[1]), int(f[2]))
-            v = float(f[25])
+            row = {"date": date(int(f[0]), int(f[1]), int(f[2])),
+                   "kp": [float(x) for x in f[7:15]],
+                   "ap": [int(x) for x in f[15:23]],
+                   "f107": float(f[25]),
+                   "definitive": int(f[27])}
         except ValueError:
             continue
-        rows += 1
-        if v > 0.0:
-            out[d] = v
-    if not rows:
+        out.append(row)
+    if not out:
         raise IonoModelError("the GFZ file holds no data rows")
     return out
 
 
-def fetch_gfz(url=GFZ_URL, timeout=60.0, urlopen=None):
+def parse_gfz(text):
+    """GFZ's Kp_ap_Ap_SN_F107 file (since_1932 or nowcast) -> {date: F10.7obs} for the days
+    with an observed value (GFZ writes -1.0 for a missing one)."""
+    return {r["date"]: r["f107"] for r in parse_gfz_days(text) if r["f107"] > 0.0}
+
+
+def fetch_gfz(url=GFZ_URL, timeout=60.0, urlopen=None, agent="sigmondb-iono-model"):
     """The GFZ file's text.  Raises IonoModelError on any failure."""
     urlopen = urlopen or urllib.request.urlopen
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "sigmondb-iono-model"})
+        req = urllib.request.Request(url, headers={"User-Agent": agent})
         with urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("ascii", errors="replace")
     except Exception as e:
