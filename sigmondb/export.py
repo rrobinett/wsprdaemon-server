@@ -58,6 +58,15 @@ re-export never replaces a listed file with fewer rows unless --force (publish d
 365, so the archive may hold rows the table no longer does), refuses days before the table's
 first, and an unchanged result (same sha256) leaves the index entry as it was; a changed one
 bumps its revision and keeps the earlier sha256 in its history.
+
+A TABLE THAT TURNS FROM SNAPSHOT TO HISTORY (ionosphere_hourly, 2026-12-01).  A day the index
+lists as a snapshot (its entry has no "hours") counts as not yet done for the history export.
+Once final, the history file replaces it at the same path as the next revision, and the
+entry's history keeps the snapshot's sha256, rows and written_utc with "kind": "snapshot".
+The history day supersedes the snapshot: the snapshot held the 24 h before the first build
+after midnight (partial first and last hours), the history file the day's whole hours from the
+same source.  The row-count guard does not apply to that one replacement, since the two count
+different windows.
 """
 import fcntl
 import hashlib
@@ -290,6 +299,11 @@ def verify(tmp, result, expected_rows):
                                                              expected_rows))
 
 
+def _is_snapshot_entry(e):
+    """A day entry the snapshot export wrote: the history export always records "hours"."""
+    return e is not None and "hours" not in e
+
+
 def _record(idx, table, kind, d, entry):
     """Put entry in the index as day d.  The same sha256 as the listed one changes nothing;
     a different one bumps revision and keeps the old sha256 in history.  Returns the entry
@@ -302,8 +316,10 @@ def _record(idx, table, kind, d, entry):
         entry["revision"], entry["history"] = 1, []
     else:
         entry["revision"] = int(old.get("revision", 1)) + 1
-        entry["history"] = list(old.get("history", [])) + [
-            {k: old.get(k) for k in ("sha256", "rows", "written_utc")}]
+        prior = {k: old.get(k) for k in ("sha256", "rows", "written_utc")}
+        if kind == "history" and _is_snapshot_entry(old):
+            prior["kind"] = "snapshot"
+        entry["history"] = list(old.get("history", [])) + [prior]
     days[day_name(d)] = entry
     return dict(entry, changed=True)
 
@@ -313,7 +329,8 @@ def export_history_day(ch, root, idx, table, d, now, force=False):
     before = _tsv(ch.run(history_state_sql(table, d)))
     rows = int(before[0])
     old = _days(idx, table).get(day_name(d))
-    if old is not None and rows < int(old.get("rows", 0)) and not force:
+    if old is not None and not _is_snapshot_entry(old) and rows < int(old.get("rows", 0)) \
+            and not force:
         raise Refused("%s %s: the archive holds %d rows, the table %d; --force to replace"
                       % (table, day_name(d), int(old["rows"]), rows))
 
@@ -378,7 +395,7 @@ def history_days_due(ch, idx, table, now, lag_h=FINAL_LAG_H):
     first = _first_day(ch, table)
     if first is None:
         return []
-    done = _days(idx, table)
+    done = {k for k, e in _days(idx, table).items() if not _is_snapshot_entry(e)}
     return [d for d in range(first, last_final_day(now, table_lag_h(table, lag_h)) + DAY_S,
                              DAY_S)
             if day_name(d) not in done]
