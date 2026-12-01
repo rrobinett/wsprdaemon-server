@@ -41,7 +41,8 @@ class FakeSource:
         self.params.append(parameters)
         m = re.match(r"\s*/\* agg:(\w+) \*/", sql)
         if m:
-            cols = dict(publish.AGG_QUERIES, **publish.chirp_agg_queries())[m.group(1)][0]
+            cols = dict(publish.AGG_QUERIES, **publish.IONO_AGG_QUERIES,
+                        **publish.chirp_agg_queries())[m.group(1)][0]
             return _Result([tuple(r.get(c) for c in cols)
                             for r in self.tables.get("agg:" + m.group(1), [])])
         m = re.match(r"\s*SELECT (.+?) FROM sigmondb\.(\w+) FINAL", sql)
@@ -412,11 +413,36 @@ def test_ionosphere_nulls_stay_null():
     assert r["doppler_med"] == 0.5
 
 
-def test_ionosphere_schema_and_table_order():
-    assert publish.TABLES[7] == "ionosphere_hourly"
+def test_ionosphere_is_a_history_table_read_over_its_window():
+    assert "ionosphere_hourly" in publish.HISTORY_TABLES
+    assert "ionosphere_hourly" not in publish.TABLES
     assert ("midpoints", "Array(Tuple(Float64, Float64))") in publish.SCHEMAS["ionosphere_hourly"]
-    assert "agg:ionosphere" in publish.AGG_QUERIES["ionosphere"][1] or \
-        publish.AGG_QUERIES["ionosphere"][1].startswith("/* agg:ionosphere */")
+    assert publish.HISTORY_ORDER["ionosphere_hourly"] == "hour_utc, reporter_id, target_id"
+    assert "ionosphere" not in publish.AGG_QUERIES
+    cols, sql = publish.IONO_AGG_QUERIES["ionosphere"]
+    assert sql.startswith("/* agg:ionosphere */")
+    assert "time >= toDateTime({since:UInt32})" in sql
+    assert "time < toDateTime({until:UInt32})" in sql
+    assert "FROM sigmondb.arrival FINAL WHERE" in sql and "set_aside" in sql
+    assert publish.LOOKBACK_H["ionosphere_hourly"] == 24
+
+
+def test_read_source_reads_the_ionosphere_only_with_its_window():
+    src = FakeSource(**{"agg:ionosphere": [_ion_row()]})
+    assert "agg:ionosphere" not in publish.read_source(src)
+    w = publish.history_window(BUILT, lookback_h=24)
+    src = FakeSource(**{"agg:ionosphere": [_ion_row()]})
+    out = publish.read_source(src, iono_window=w)
+    assert out["agg:ionosphere"][0]["n"] == 7
+    i = [k for k, q in enumerate(src.sql) if q.startswith("/* agg:ionosphere */")]
+    assert len(i) == 1 and src.params[i[0]] == {"since": w["since"], "until": w["until"]}
+
+
+def test_ionosphere_rows_fall_inside_their_window_days():
+    w = publish.history_window(_utc(2026, 11, 14, 7).timestamp() + 120, lookback_h=24)
+    rows = publish.build_ionosphere(_ion_src([_ion_row()]), BUILT)
+    ids = {publish.partition_id(d) for d in w["days"]}
+    assert rows and all(publish.partition_id(r["hour_utc"]) in ids for r in rows)
 
 
 # --- build_all and the source read -----------------------------------------------------------
@@ -427,7 +453,7 @@ def test_build_all_reads_final_and_t3_calibration_is_empty():
     tables = publish.build_all(publish.read_source(src), BUILT)
     assert list(tables) == list(publish.TABLES)
     assert tables["t3_calibration"] == []
-    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
     assert all(" FINAL" in s for s in src.sql if not s.startswith("/* agg:"))
     for t in publish.TABLES:
         for r in tables[t]:
@@ -454,8 +480,8 @@ def _core_tables():
 
 
 def _tables():
-    return dict(_core_tables(), groups=[], heard=[], ionosphere_hourly=[], chirps=[],
-                chirp_reject_local=[], chirp_menu=[])
+    return dict(_core_tables(), groups=[], heard=[], chirps=[], chirp_reject_local=[],
+                chirp_menu=[])
 
 
 def test_first_run_creates_then_renames():
@@ -555,7 +581,9 @@ def test_the_password_never_appears_in_urls_logs_or_errors():
 # --- the CLI verb -----------------------------------------------------------------------------
 
 def test_cli_publish_reads_env_and_exits_nonzero_on_any_failure(monkeypatch, capsys):
-    src = FakeSource(solution=[], transmitter=[], receiver=[_rx("W1AW")])
+    # FakeServer holds only replace-whole tables: the history tables' reads fail here
+    # (test_sigmondb_publish_hfdl covers them).
+    src = _AggFails(("ionosphere",), solution=[], transmitter=[], receiver=[_rx("W1AW")])
     monkeypatch.setattr(cli, "connect", lambda conf: src)
     up, down = FakeServer(), FakeServer(down=True)
     monkeypatch.setattr(publish, "_default_urlopen", Router({H1: up, H2: down}))
@@ -743,7 +771,8 @@ def _core_src(cls=FakeSource, *a):
 def test_failing_aggregate_read_still_yields_core_tables():
     logs = []
     src = _core_src(_AggFails, ("heard", "ionosphere"))
-    source = publish.read_source(src, out=logs.append)
+    source = publish.read_source(src, out=logs.append,
+                                 iono_window=publish.history_window(BUILT, 24))
     assert "agg:heard" not in source and "agg:ionosphere" not in source
     assert len(logs) == 2 and "agg:heard" in logs[0] and "RuntimeError" in logs[0]
     tables = publish.build_all(source, BUILT, out=logs.append)
@@ -752,14 +781,16 @@ def test_failing_aggregate_read_still_yields_core_tables():
 
 def test_one_failing_aggregate_leaves_only_its_tables_out():
     src = _core_src(_AggFails, ("ionosphere",))
-    tables = publish.build_all(publish.read_source(src, out=lambda s: None), BUILT)
+    tables = publish.build_all(publish.read_source(
+        src, out=lambda s: None, iono_window=publish.history_window(BUILT, 24)), BUILT)
     assert set(tables) == set(CORE) | {"groups", "heard"} | CHIRP
 
 
 def test_a_failing_builder_leaves_only_its_tables_out(monkeypatch):
     def boom(*a, **k):
         raise ValueError("odd row")
-    source = publish.read_source(_core_src(), out=lambda s: None)
+    source = publish.read_source(_core_src(), out=lambda s: None,
+                                 iono_window=publish.history_window(BUILT, 24))
     logs = []
     monkeypatch.setattr(publish, "build_groups_heard", boom)
     t = publish.build_all(source, BUILT, out=logs.append)
@@ -931,7 +962,7 @@ def test_chirp_source_read_failing_leaves_only_chirp_tables_out():
     logs = []
     source = publish.read_source(_core_src(_ChirpFails), out=logs.append)
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == set(CORE) | {"groups", "heard", "ionosphere_hourly",
+    assert set(t) == set(CORE) | {"groups", "heard",
                                   "chirp_reject_local"}
     assert any("chirp" in s and "RuntimeError" in s for s in logs)
 
@@ -1029,7 +1060,7 @@ def test_a_raising_reject_builder_leaves_only_that_table_out(monkeypatch):
     monkeypatch.setattr(publish, "build_chirp_reject_local", boom)
     logs = []
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == (set(CORE) | {"groups", "heard", "ionosphere_hourly"} | CHIRP) - {
+    assert set(t) == (set(CORE) | {"groups", "heard"} | CHIRP) - {
         "chirp_reject_local"}
     assert any("chirp_reject_local" in s and "ValueError: odd reject" in s for s in logs)
 
@@ -1038,7 +1069,7 @@ def test_a_failing_t6_read_drops_only_the_menu():
     logs = []
     source = publish.read_source(_core_src(_AggFails, ("t6_arrival",)), out=logs.append)
     t = publish.build_all(source, BUILT, out=logs.append)
-    assert set(t) == (set(CORE) | {"groups", "heard", "ionosphere_hourly"} | CHIRP) - {
+    assert set(t) == (set(CORE) | {"groups", "heard"} | CHIRP) - {
         "chirp_menu"}
     assert len(logs) == 1 and "agg:t6_arrival" in logs[0]
 

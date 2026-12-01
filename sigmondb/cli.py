@@ -622,10 +622,15 @@ def cmd_publish(a):
         return 2
     built_at = publish.now_utc()
     window = publish.history_window(built_at, a.history_lookback_h, a.history_from)
-    tables = publish.build_all(publish.read_source(connect(a.conf), window=window), built_at)
+    iono = publish.history_window(built_at, a.ionosphere_lookback_h, a.history_from)
+    days = {t: window["days"] for t in publish.HFDL_HISTORY_TABLES}
+    days["ionosphere_hourly"] = iono["days"]
+    tables = publish.build_all(publish.read_source(connect(a.conf), window=window,
+                                                   iono_window=iono), built_at)
     fails = publish.publish(tables, hosts, user, password, timeout=a.timeout,
-                            out=lambda s: print(s, flush=True), history_days=window["days"],
-                            retention_days=a.history_retention_days, now=built_at)
+                            out=lambda s: print(s, flush=True), history_days=days,
+                            retention_days=a.history_retention_days, now=built_at,
+                            migrate=a.migrate_history)
     if fails:
         print("publish: %d of %d host+table replacements FAILED"
               % (len(fails), len(hosts) * len(publish.ALL_TABLES)), file=sys.stderr)
@@ -1036,11 +1041,17 @@ def build_parser():
     s.add_argument("--conf", default=DEFAULT_CONF, help="this host's sigmondb credentials")
     s.add_argument("--timeout", type=float, default=30.0, help="seconds per HTTP request")
     s.add_argument("--history-lookback-h", type=float, default=6.0,
-                   help="the history tables (heard_path_hourly, heard_listen_hourly) rebuild "
-                        "every UTC day from the one holding now minus this many hours "
+                   help="the HFDL history tables (heard_path_hourly, heard_listen_hourly) "
+                        "rebuild every UTC day from the one holding now minus this many hours "
                         "(default 6)")
+    s.add_argument("--ionosphere-lookback-h", type=float, default=24.0,
+                   help="the same for ionosphere_hourly (default 24: arrivals land late)")
     s.add_argument("--history-from", metavar="YYYY-MM-DD", type=_utc_day,
-                   help="backfill: rebuild the history tables from this UTC day on")
+                   help="backfill: rebuild every history table from this UTC day on")
+    s.add_argument("--migrate-history", action="store_true",
+                   help="first rename a history table that a host still holds as a "
+                        "replace-whole table to <table>__pre_history (once, for "
+                        "ionosphere_hourly; idempotent)")
     s.add_argument("--history-retention-days", type=int, default=365,
                    help="drop history days older than this (default 365)")
     s.set_defaults(fn=cmd_publish)
@@ -1055,8 +1066,10 @@ def build_parser():
     s.add_argument("--timeout", type=float, default=300.0, help="seconds per HTTP request")
     from sigmondb.export import FINAL_LAG_H
     s.add_argument("--lag-h", type=float, default=FINAL_LAG_H,
-                   help="a history day is final this many hours after it ends (default %g: "
-                        "publish's lookback plus 1 h; a smaller value is refused)" % FINAL_LAG_H)
+                   help="a history day is final at least this many hours after it ends "
+                        "(default %g; each table waits its own publish lookback plus 1 h if "
+                        "that is longer: 25 h for ionosphere_hourly; a smaller value is "
+                        "refused)" % FINAL_LAG_H)
     s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="re-export the history tables' final days from this one ...")
     s.add_argument("--to", dest="day_to", metavar="YYYY-MM-DD", type=_utc_day,

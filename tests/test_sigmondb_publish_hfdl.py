@@ -158,7 +158,8 @@ def test_listen_rows_carry_grid6_centres_and_counts():
 
 def test_build_all_adds_history_tables_only_with_their_aggregates():
     src = _source()
-    assert set(publish.HISTORY_TABLES) <= set(publish.build_all(src, BUILT, out=lambda s: None))
+    assert set(publish.HFDL_HISTORY_TABLES) <= set(
+        publish.build_all(src, BUILT, out=lambda s: None))
     del src["agg:hfdl_gs_air"]
     t = publish.build_all(src, BUILT, out=lambda s: None)
     assert "heard_path_hourly" not in t and "heard_listen_hourly" in t
@@ -231,11 +232,15 @@ class FakeHistHost:
 
     def __init__(self):
         self.tables, self.log = {}, []
+        self.flat = set()   # tables held as replace-whole (no partition key)
 
     def run(self, sql, data=None):
         s = " ".join(sql.split())
         self.log.append(s)
         db = r"sigmondb_public\."
+        m = re.match(r"ALTER TABLE %s(\w+) (REPLACE|DROP) PARTITION" % db, s)
+        if m and m.group(1) in self.flat:
+            raise AssertionError("BAD_ARGUMENTS: the table has no partition key")
         m = re.match(r"CREATE TABLE (IF NOT EXISTS )?%s(\w+) \(.*\) ENGINE = MergeTree "
                      r"PARTITION BY .* ORDER BY \(.*\)$" % db, s)
         if m:
@@ -265,6 +270,24 @@ class FakeHistHost:
         m = re.match(r"ALTER TABLE %s(\w+) DROP PARTITION ID '(\d{8})'$" % db, s)
         if m:
             self.tables[m.group(1)].pop(m.group(2), None)
+            return ""
+        m = re.match(r"SELECT count\(\), any\(partition_key\) FROM system.tables WHERE "
+                     r"database = 'sigmondb_public' AND name = '(\w+)' FORMAT TSV$", s)
+        if m:
+            t = m.group(1)
+            if t not in self.tables:
+                return "0\t\n"
+            return "1\t\n" if t in self.flat else "1\t%s\n" % publish.HISTORY_PARTITION
+        m = re.match(r"EXISTS TABLE %s(\w+)$" % db, s)
+        if m:
+            return "1\n" if m.group(1) in self.tables else "0\n"
+        m = re.match(r"RENAME TABLE %s(\w+) TO %s(\w+)$" % (db, db), s)
+        if m:
+            assert m.group(2) not in self.tables, "TABLE_ALREADY_EXISTS"
+            self.tables[m.group(2)] = self.tables.pop(m.group(1))
+            if m.group(1) in self.flat:
+                self.flat.discard(m.group(1))
+                self.flat.add(m.group(2))
             return ""
         m = re.match(r"SELECT DISTINCT _partition_id FROM %s(\w+) WHERE hour_utc < (\d+) "
                      r"FORMAT TSV$" % db, s)
@@ -352,8 +375,8 @@ def test_cli_publish_passes_the_history_window_and_flags(monkeypatch):
     monkeypatch.setattr(cli, "connect", lambda conf: "client")
     monkeypatch.setattr(publish, "now_utc", lambda: DAY + 3 * H + 10.0)
 
-    def read_source(client, out=print, window=None):
-        seen["window"] = window
+    def read_source(client, out=print, window=None, iono_window=None):
+        seen["window"], seen["iono"] = window, iono_window
         return {}
     monkeypatch.setattr(publish, "read_source", read_source)
     monkeypatch.setattr(publish, "build_all", lambda src, built_at, out=print: {})
@@ -368,10 +391,19 @@ def test_cli_publish_passes_the_history_window_and_flags(monkeypatch):
     assert cli.main(["publish", "--history-from", "2026-11-30",
                      "--history-retention-days", "30"]) == 0
     assert seen["window"]["since"] == DAY - 86400 and seen["window"]["until"] == DAY + 3 * H
-    assert seen["history_days"] == [DAY - 86400, DAY]
+    assert seen["iono"]["since"] == DAY - 86400 and seen["iono"]["until"] == DAY + 3 * H
+    assert seen["history_days"] == {t: [DAY - 86400, DAY] for t in publish.HISTORY_TABLES}
     assert seen["retention_days"] == 30 and seen["now"] == DAY + 3 * H + 10.0
+    assert seen["migrate"] is False
     assert cli.main(["publish"]) == 0
     assert seen["window"]["since"] == DAY - 86400   # 03Z minus 6 h falls on the day before
+    monkeypatch.setattr(publish, "now_utc", lambda: DAY + 10 * H + 10.0)
+    assert cli.main(["publish", "--migrate-history"]) == 0
+    assert seen["history_days"]["heard_path_hourly"] == [DAY]           # 10Z - 6 h: today
+    assert seen["history_days"]["ionosphere_hourly"] == [DAY - 86400, DAY]   # 10Z - 24 h
+    assert seen["migrate"] is True
+    assert cli.main(["publish", "--ionosphere-lookback-h", "6"]) == 0
+    assert seen["history_days"]["ionosphere_hourly"] == [DAY]
     with pytest.raises(SystemExit):
         cli.main(["publish", "--history-from", "30/11/2026"])
 
@@ -490,3 +522,78 @@ def test_chdb_replace_days_is_idempotent_on_the_real_engine():
     publish.replace_days(ch, t, rows[:1], [DAY], now=DAY + 2 * H, retention_days=1)
     assert count() == 1
     publish.replace_days(ch, "heard_path_hourly", [], [DAY], now=DAY)
+
+
+# --- ionosphere_hourly as a history table ---------------------------------------------------
+
+def _iono(hour, rid="AC0G/S", target="g1", n=5):
+    return {"reporter_id": rid, "target_id": target, "target_type": "group",
+            "hour_utc": float(hour), "n": n, "midpoints": [[40.0, -80.0]],
+            "doppler_med": 0.1, "doppler_iqr": 0.2, "s4_med": None, "s4_iqr": None,
+            "sphi_med": None, "sphi_iqr": None, "level_med": -70.0, "level_iqr": 3.0,
+            "built_at_utc": BUILT}
+
+
+def _iono_rows(host):
+    return sorted((r for rows in host.tables["ionosphere_hourly"].values() for r in rows),
+                  key=lambda r: (r["hour_utc"], r["reporter_id"], r["target_id"]))
+
+
+def test_ionosphere_lookback_and_a_late_upload_lands_on_the_next_run():
+    assert publish.LOOKBACK_H == {"heard_path_hourly": 6, "heard_listen_hourly": 6,
+                                  "ionosphere_hourly": 24}
+    host, t = FakeHistHost(), "ionosphere_hourly"
+    w = publish.history_window(DAY + 3 * H + 120, publish.LOOKBACK_H[t])
+    assert w["days"] == [DAY - 86400, DAY]          # 03Z - 24 h falls on the day before
+    publish.replace_days(host, t, [_iono(DAY - 2 * H), _iono(DAY + H)], w["days"],
+                         now=DAY + 3 * H)
+    # an upload 20 h late for 22Z yesterday: the next run still rebuilds yesterday
+    w = publish.history_window(DAY + 4 * H + 120, publish.LOOKBACK_H[t])
+    assert DAY - 86400 in w["days"]
+    publish.replace_days(host, t, [_iono(DAY - 2 * H, n=9), _iono(DAY + H)], w["days"],
+                         now=DAY + 4 * H)
+    assert [r["n"] for r in _iono_rows(host)] == [9, 5]
+
+
+def test_migrate_history_renames_a_replace_whole_table_once():
+    host, t = FakeHistHost(), "ionosphere_hourly"
+    assert publish.migrate_history(host, t) == "absent"
+    host.tables[t] = {"all": [_iono(DAY - 86400)]}
+    host.flat.add(t)
+    with pytest.raises(AssertionError):     # REPLACE PARTITION refuses a flat table
+        publish.replace_days(host, t, [_iono(DAY)], [DAY], now=DAY + H)
+    assert publish.migrate_history(host, t) == "renamed"
+    assert "ionosphere_hourly__pre_history" in host.flat and t not in host.tables
+    publish.replace_days(host, t, [_iono(DAY)], [DAY], now=DAY + H)
+    assert publish.migrate_history(host, t) == "history"        # idempotent
+    assert _iono_rows(host) == [_iono(DAY)]
+    host.tables["heard_listen_hourly"] = {}
+    host.flat.add("heard_listen_hourly")
+    host.tables["heard_listen_hourly__pre_history"] = {}
+    with pytest.raises(publish.PublishError):
+        publish.migrate_history(host, "heard_listen_hourly")
+
+
+def test_publish_migrates_then_backfills_with_per_table_days():
+    host = FakeHistHost()
+    host.tables["ionosphere_hourly"] = {"all": [_iono(DAY - 86400)]}
+    host.flat.add("ionosphere_hourly")
+    real = publish.ChHttp
+    publish.ChHttp = lambda *a, **kw: host
+    try:
+        lines = []
+        tables = {"ionosphere_hourly": [_iono(DAY - 86400 + H), _iono(DAY + H)],
+                  "heard_listen_hourly": [_listen(DAY)]}
+        days = {"ionosphere_hourly": [DAY - 86400, DAY], "heard_listen_hourly": [DAY]}
+        fails = publish.publish(tables, ["h"], "u", "p", out=lines.append, history_days=days,
+                                now=DAY + 2 * H, migrate=True)
+        assert fails == []
+        assert "h ionosphere_hourly: migrated, the replace-whole table is now " \
+               "ionosphere_hourly__pre_history" in lines
+        assert [r["hour_utc"] for r in _iono_rows(host)] == [DAY - 86400 + H, DAY + H]
+        lines = []
+        assert publish.publish(tables, ["h"], "u", "p", out=lines.append, history_days=days,
+                               now=DAY + 2 * H, migrate=True) == []
+        assert not any("migrated" in s for s in lines)
+    finally:
+        publish.ChHttp = real

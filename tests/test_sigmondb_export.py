@@ -88,8 +88,8 @@ def _snap(built):
 
 def _tables(history=None, built=D + 300.0):
     t = {name: _snap(built) for name in publish.TABLES}
-    t["heard_path_hourly"] = list(history or [])
-    t["heard_listen_hourly"] = list(history or [])
+    for name in publish.HISTORY_TABLES:
+        t[name] = list(history or [])
     return t
 
 
@@ -127,6 +127,42 @@ def test_a_day_is_final_only_after_publish_last_rebuilds_it():
     assert export.is_final(D, D + DAY + 7 * H)
     assert export.last_final_day(D + DAY + 7 * H) == D
     assert export.last_final_day(D + DAY + 7 * H - 1) == D - DAY
+
+
+def test_each_history_table_waits_its_own_lookback_plus_an_hour():
+    assert "ionosphere_hourly" in export.HISTORY_TABLES
+    assert "ionosphere_hourly" not in export.SNAPSHOT_TABLES
+    assert export.table_lag_h("heard_path_hourly") == 7
+    assert export.table_lag_h("ionosphere_hourly") == publish.IONOSPHERE_LOOKBACK_H + 1 == 25
+    assert export.table_lag_h("heard_path_hourly", 9) == 9     # --lag-h only adds caution
+    assert export.table_lag_h("ionosphere_hourly", 9) == 25
+    # publish's last rebuild of ionosphere day D is the run at D + 1 d + 23:00 (24 h lookback)
+    last = D + DAY + 23 * H
+    assert D in publish.history_window(last + 120, 24)["days"]
+    assert D not in publish.history_window(last + H + 120, 24)["days"]
+
+
+def test_an_ionosphere_day_is_written_only_25_h_after_it_ends(tmp_path):
+    root = str(tmp_path)
+    ch = FakeCh(_tables([_listen(D + H)]))
+    export.run(ch, root, D + DAY + 7 * H)
+    idx = _index(root)
+    assert "2026-12-01" in export._days(idx, "heard_listen_hourly")
+    assert "2026-12-01" not in export._days(idx, "ionosphere_hourly")
+    assert idx["final_lag_h_by_table"]["ionosphere_hourly"] == 25
+    export.run(ch, root, D + DAY + 25 * H)
+    e = export._days(_index(root), "ionosphere_hourly")["2026-12-01"]
+    assert e["rows"] == 1 and e["hours"] == 1 and _index(root)["tables"][
+        "ionosphere_hourly"]["kind"] == "history"
+
+
+def test_by_hand_a_day_not_final_for_one_table_is_left_for_later(tmp_path):
+    root, lines = str(tmp_path), []
+    ch = FakeCh(_tables([_listen(D + H)]))
+    assert export.run(ch, root, D + DAY + 7 * H, days=[D], out=lines.append) == []
+    assert any(ln.startswith("ionosphere_hourly 2026-12-01: not final yet") for ln in lines)
+    assert "2026-12-01" in export._days(_index(root), "heard_path_hourly")
+    assert "2026-12-01" not in export._days(_index(root), "ionosphere_hourly")
 
 
 def test_snapshot_day_is_the_day_just_ended_inside_the_window_only():
@@ -473,7 +509,8 @@ def test_a_by_hand_rerun_refuses_days_before_the_table_holds_any(tmp_path):
     ch = FakeCh(_tables([_listen(D + H)]))
     fails = export.run(ch, root, now, days=[D - DAY, D])
     assert sorted({(t, d) for t, d, _ in fails}) == [
-        ("heard_listen_hourly", "2026-11-30"), ("heard_path_hourly", "2026-11-30")]
+        ("heard_listen_hourly", "2026-11-30"), ("heard_path_hourly", "2026-11-30"),
+        ("ionosphere_hourly", "2026-11-30")]
     assert not os.path.exists(os.path.join(root, export.file_rel("heard_listen_hourly",
                                                                  D - DAY)))
     assert "2026-12-01" in export._days(_index(root), "heard_listen_hourly")

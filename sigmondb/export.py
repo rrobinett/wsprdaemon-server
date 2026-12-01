@@ -13,25 +13,25 @@ HTTP endpoint uses; it holds no write grant and no password.  The fleetboard tab
 the database (fleet_board, fleet_alarms) stay out: they are not ionospheric data.
 
 TWO KINDS OF TABLE, TWO MEANINGS OF "DAY".
-  history (heard_path_hourly, heard_listen_hourly): the day file holds the rows whose hour_utc
-    falls in that UTC day, [D, D + 1 d).  publish rebuilds a day while the day holding
-    (now - lookback) still reaches it: its last rebuild of day D is the run at D + 1 d +
-    05:00 (lookback 6 h, hourly runs).  An upload that lands later never reaches the public
-    table for D, so D's public rows stop changing then.  The export calls D FINAL once
-    now >= D + 1 d + FINAL_LAG_H, with FINAL_LAG_H = lookback + 1 h: the hour covers the
-    timer's randomized delay (5 min) and the publish run itself (30 s, at most 15 min).  It
-    writes only final days.
+  history (heard_path_hourly, heard_listen_hourly, ionosphere_hourly): the day file holds the
+    rows whose hour_utc falls in that UTC day, [D, D + 1 d).  publish rebuilds a day while the
+    day holding (now - lookback) still reaches it: for the HFDL tables (lookback 6 h, hourly
+    runs) its last rebuild of day D is the run at D + 1 d + 05:00.  An upload that lands
+    later never reaches the public table for D, so D's public rows stop changing then.  The
+    export calls D FINAL once now >= D + 1 d + the table's lag, with lag = that table's
+    lookback (publish.LOOKBACK_H) + 1 h: 7 h for the HFDL tables (FINAL_LAG_H), 25 h for
+    ionosphere_hourly.  The hour covers the timer's randomized delay (5 min) and the publish
+    run itself (30 s, at most 15 min).  It writes only final days.
   snapshot (every other table: replaced whole each hour, no history): no row says which day
-    it belongs to (receivers, transmitters, trust ...), and ionosphere_hourly's rolling 24 h
-    window never holds one whole UTC day.  So a snapshot day file holds the table AS IT STOOD
+    it belongs to (receivers, transmitters, trust ...), and a rolling 24 h window (heard,
+    hfdl_heard) never holds one whole UTC day.  So a snapshot day file holds the table AS IT STOOD
     AT THE DAY'S END: the first publish build after D + 1 d 00:00.  The export takes it only
     while every row's built_at_utc lies at or after D + 1 d and the run falls inside
     SNAPSHOT_WINDOW_H of the day's end; a day missed then is missing for good, and the index
     says so by leaving it out and listing it under "snapshot_missed".  An empty table has no built_at to show; it is taken only when
     another table in the same run holds a build from after midnight, which proves publish has
     run since (a Persistent catch-up at 00:01, before publish, must not file yesterday's empty
-    table as today's).  A snapshot of ionosphere_hourly therefore spans the 24 hours
-    before that build, not the calendar day.
+    table as today's).
 
 THE FILES.  <dir>/<table>/<table>_YYYY-MM-DD.parquet, written to a temporary name in the same
 directory and renamed into place: a reader never sees half a file, and a re-run of a day
@@ -74,7 +74,7 @@ DEFAULT_USER = "public_web"
 DATABASE = publish.DATABASE
 HISTORY_TABLES = publish.HISTORY_TABLES
 SNAPSHOT_TABLES = publish.TABLES
-FINAL_LAG_H = publish.HISTORY_LOOKBACK_H + 1
+FINAL_LAG_H = publish.HISTORY_LOOKBACK_H + 1      # the smallest lag of any history table
 SNAPSHOT_WINDOW_H = 6
 INDEX = "index.json"
 INDEX_VERSION = 1
@@ -91,6 +91,12 @@ def day_name(d):
 def is_final(d, now, lag_h=FINAL_LAG_H):
     """History day d (its start, unix) is final once now >= d + 1 d + lag_h."""
     return now >= d + DAY_S + lag_h * 3600
+
+
+def table_lag_h(table, lag_h=FINAL_LAG_H):
+    """The lag after which a day of history table `table` is final: its publish lookback
+    plus 1 h, or lag_h when that is larger (a by-hand --lag-h only ever adds caution)."""
+    return max(float(lag_h), publish.LOOKBACK_H.get(table, publish.HISTORY_LOOKBACK_H) + 1.0)
 
 
 def last_final_day(now, lag_h=FINAL_LAG_H):
@@ -224,6 +230,7 @@ def save_index(root, idx, now):
     idx["version"] = INDEX_VERSION
     idx["updated_utc"] = _iso(now)
     idx["final_lag_h"] = FINAL_LAG_H
+    idx["final_lag_h_by_table"] = {t: table_lag_h(t) for t in HISTORY_TABLES}
     idx["about"] = ("One Parquet file per sigmondb_public table per UTC day.  history: rows whose "
                     "hour_utc falls in the day, written once final (no later upload can change "
                     "them).  snapshot: the table as the first publish build after the day's end "
@@ -372,7 +379,8 @@ def history_days_due(ch, idx, table, now, lag_h=FINAL_LAG_H):
     if first is None:
         return []
     done = _days(idx, table)
-    return [d for d in range(first, last_final_day(now, lag_h) + DAY_S, DAY_S)
+    return [d for d in range(first, last_final_day(now, table_lag_h(table, lag_h)) + DAY_S,
+                             DAY_S)
             if day_name(d) not in done]
 
 
@@ -466,6 +474,11 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
                     fail(table, "*", e)
                     continue
                 for d in days:
+                    if not is_final(d, now, table_lag_h(table, lag_h)):
+                        # not an error: a scheduled run takes the day once it is final
+                        out("%s %s: not final yet for this table (lag %g h); left for a "
+                            "later run" % (table, day_name(d), table_lag_h(table, lag_h)))
+                        continue
                     if first is None or d < first:
                         fail(table, day_name(d), Refused(
                             "before the table's first day (%s): nothing to export"

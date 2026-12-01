@@ -45,6 +45,10 @@ transmitters: the latest version per tx_id, at full precision (public infrastruc
   cannot leak what chirps hides.  groups, heard and ionosphere_hourly place such a
   transmitter at that same centre.
 
+ionosphere_hourly: per (reporter, target, UTC hour), skywave paths only, the medians and
+  quartile spreads of four arrival measurements and the path's midpoints (from the station's
+  grid6 centre).  A HISTORY table since 2026-12-01; see HISTORY TABLES below.
+
 chirps: the established and dormant chirps, never HFDL.  A named chirp (tx_id present and not
   starting "cand:") publishes its position at full precision, pos_precision "full".  An
   unnamed one publishes the centre of its 4-character grid square, pos_precision "grid4", and
@@ -62,9 +66,10 @@ in place and never stops the core tables.
 
 t3_calibration: no source yet; published EMPTY with its schema so clients see a valid table.
 
-HISTORY TABLES.  heard_path_hourly and heard_listen_hourly differ from every table above:
-  they keep history.  A modeller trains on months, and the whole-table swap above keeps only
-  what one build reads (the last 24 h or 7 d).  So the publisher never swaps these two whole.
+HISTORY TABLES.  heard_path_hourly, heard_listen_hourly and ionosphere_hourly differ from
+  every other table: they keep history.  A modeller trains on months, and the whole-table
+  swap above keeps only what one build reads (the last 24 h or 7 d).  So the publisher never
+  swaps these three whole.
   Each run rebuilds a window of COMPLETED UTC hours, from the start of the UTC day that holds
   (now - lookback) to the start of the current hour, and puts each UTC day of that window in
   place with one ALTER TABLE ... REPLACE PARTITION (the tables partition by UTC day): the rows
@@ -76,6 +81,16 @@ HISTORY TABLES.  heard_path_hourly and heard_listen_hourly differ from every tab
   EXISTS makes the table on first use; a later schema change needs a hand migration (the stage
   takes the code's schema, so REPLACE PARTITION refuses a mismatch loudly).  Backfill with a
   wider window (cli publish --history-from).
+  LOOKBACK, per table (LOOKBACK_H).  The HFDL tables keep 6 h.  ionosphere_hourly takes 24 h:
+  its source, sigmondb.arrival, lands late (received_at - time over 30 days to 2026-12-01:
+  p90 0.6 h, p99 8.3 h, p99.9 13.9 h, max 144 h).  A 6 h lookback would have left 1.4 % of
+  the CODAR arrivals out of their hour for good; 24 h leaves 0.001 %.  The export (export.py)
+  calls a day final at lookback + 1 h after its end, per table.
+  MIGRATION.  A table that exists on a host as a replace-whole table (no partition key; so
+  ionosphere_hourly before 2026-12-01) cannot take REPLACE PARTITION.  publish
+  --migrate-history renames it to <t>__pre_history (migrate_history) before the run builds the
+  history table; with --history-from it backfills in the same run.  Idempotent: a later run
+  finds the partitioned table and leaves it.
 
 heard_path_hourly: HFDL paths heard, one row per (hour, kind, transmitter end, receiver end,
   frequency); n counts the paths that hour.  Three kinds:
@@ -117,11 +132,17 @@ from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 
 DATABASE = "sigmondb_public"
 TABLES = ("transmitter_offsets", "trust", "receivers", "transmitters", "groups", "heard",
-          "t3_calibration", "ionosphere_hourly", "chirps", "chirp_reject_local", "chirp_menu")
+          "t3_calibration", "chirps", "chirp_reject_local", "chirp_menu")
 # Kept by UTC day, never swapped whole: replace_days(), and the module docstring.
-HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
+HFDL_HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
+HISTORY_TABLES = HFDL_HISTORY_TABLES + ("ionosphere_hourly",)
 ALL_TABLES = TABLES + HISTORY_TABLES
-HISTORY_LOOKBACK_H = 6
+HISTORY_LOOKBACK_H = 6            # the HFDL tables
+IONOSPHERE_LOOKBACK_H = 24        # the module docstring, LOOKBACK
+LOOKBACK_H = {"heard_path_hourly": HISTORY_LOOKBACK_H,
+              "heard_listen_hourly": HISTORY_LOOKBACK_H,
+              "ionosphere_hourly": IONOSPHERE_LOOKBACK_H}
+PRE_HISTORY_SUFFIX = "__pre_history"
 HISTORY_RETENTION_DAYS = 365
 NF64 = "Nullable(Float64)"
 SCHEMAS = {
@@ -201,6 +222,7 @@ HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
     "heard_listen_hourly": "hour_utc, rx_id, band",
+    "ionosphere_hourly": "hour_utc, reporter_id, target_id",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
@@ -246,6 +268,11 @@ AGG_QUERIES = {
         "min(time) AS first_t, max(time) AS last_t "
         "FROM sigmondb.arrival FINAL WHERE time > now() - INTERVAL 7 DAY AND " + _CODAR_KEPT +
         " GROUP BY reporter_id, tx_id, group_key"),
+}
+
+# ionosphere_hourly's aggregate, read only for a window (history_window()) over [since, until),
+# {since:UInt32} and {until:UInt32} unix seconds: completed hours, as the HFDL history tables.
+IONO_AGG_QUERIES = {
     "ionosphere": (
         ("reporter_id", "tx_id", "group_key", "centre_hz", "rate_hz_per_s", "hour", "n",
          "dq", "sq", "pq", "lq"),
@@ -256,7 +283,8 @@ AGG_QUERIES = {
         "quantilesIf(0.25, 0.5, 0.75)(s4, isNotNull(s4)) AS sq, "
         "quantilesIf(0.25, 0.5, 0.75)(sigma_phi_rad, isNotNull(sigma_phi_rad)) AS pq, "
         "quantilesIf(0.25, 0.5, 0.75)(level_db, isNotNull(level_db)) AS lq "
-        "FROM sigmondb.arrival FINAL WHERE time > now() - INTERVAL 24 HOUR AND " + _CODAR_KEPT +
+        "FROM sigmondb.arrival FINAL WHERE time >= toDateTime({since:UInt32}) AND "
+        "time < toDateTime({until:UInt32}) AND " + _CODAR_KEPT +
         " GROUP BY reporter_id, tx_id, group_key, hour"),
 }
 
@@ -857,10 +885,10 @@ def _optional(tables, names, build, out):
 
 
 def build_all(source, built_at, out=print):
-    """{table: rows} in ALL_TABLES order.  groups, heard, ionosphere_hourly and the three chirp
-    tables are left out when their source or aggregate was not read or their builder fails;
-    so are the two history tables (heard_path_hourly needs all three path aggregates); the
-    core tables always build."""
+    """{table: rows} in ALL_TABLES order.  groups, heard and the three chirp tables are left
+    out when their source or aggregate was not read or their builder fails; so are the three
+    history tables (heard_path_hourly needs all three path aggregates; ionosphere_hourly is
+    read only with its window); the core tables always build."""
     core = {
         "transmitter_offsets": build_transmitter_offsets(
             source["solution"], source["transmitter"], built_at),
@@ -897,11 +925,12 @@ def build_all(source, built_at, out=print):
     return {t: core[t] for t in ALL_TABLES if t in core}
 
 
-def read_source(client, out=print, window=None):
+def read_source(client, out=print, window=None, iono_window=None):
     """The SOURCE_COLUMNS tables from wd30's sigmondb, every table FINAL, and the aggregates
     as "agg:<name>".  A failed aggregate, or a failed read of an OPTIONAL_SOURCES table, is
     logged and left out; the chirp aggregates take chirp_evidence.agg_params(rules).
-    With a window (history_window()), the HFDL_AGG_QUERIES run over [since, until) too."""
+    With a window (history_window()), the HFDL_AGG_QUERIES run over [since, until) too; with
+    an iono_window, IONO_AGG_QUERIES over its [since, until)."""
     log, out = out, {}
     rules = []
 
@@ -949,9 +978,11 @@ def read_source(client, out=print, window=None):
                 name, type(e).__name__, e))
             continue
         out["agg:" + name] = out_rows
-    if window is not None:
-        params = {"since": int(window["since"]), "until": int(window["until"])}
-        for name, (cols, sql) in HFDL_AGG_QUERIES.items():
+    for win, queries in ((window, HFDL_AGG_QUERIES), (iono_window, IONO_AGG_QUERIES)):
+        if win is None:
+            continue
+        params = {"since": int(win["since"]), "until": int(win["until"])}
+        for name, (cols, sql) in queries.items():
             try:
                 out["agg:" + name] = [dict(zip(cols, r)) for r in run(sql, params).result_rows]
             except Exception as e:   # the history tables must not stop the others
@@ -1087,6 +1118,26 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
     return len(rows)
 
 
+def migrate_history(ch, table, database=DATABASE):
+    """Make way for history table `table` on one host: when it exists there as a
+    replace-whole table (no partition key), rename it to <table>__pre_history so replace_days
+    can create the partitioned one.  Returns "absent", "history" (already partitioned:
+    nothing done) or "renamed".  Refuses when <table>__pre_history already exists."""
+    n, key = (ch.run("SELECT count(), any(partition_key) FROM system.tables WHERE database = "
+                     "'%s' AND name = '%s' FORMAT TSV" % (database, table)).rstrip("\n")
+              .split("\t") + [""])[:2]
+    if n.strip() == "0":
+        return "absent"
+    if key.strip():
+        return "history"
+    old = "%s.%s%s" % (database, table, PRE_HISTORY_SUFFIX)
+    if ch.run("EXISTS TABLE %s" % old).strip() == "1":
+        raise PublishError("%s is a replace-whole table and %s already exists; drop or rename "
+                           "that first" % (table, old))
+    ch.run("RENAME TABLE %s.%s TO %s" % (database, table, old))
+    return "renamed"
+
+
 def _jsonl(rows):
     return "".join(json.dumps(r, allow_nan=False, ensure_ascii=False) + "\n" for r in rows)
 
@@ -1113,12 +1164,13 @@ def replace_table(ch, table, rows, schema=None, database=DATABASE):
 
 def publish(tables, hosts, user, password, urlopen=None, out=print, timeout=30.0,
             names=None, schemas=None, database=DATABASE, history_days=None,
-            retention_days=HISTORY_RETENTION_DAYS, now=None):
+            retention_days=HISTORY_RETENTION_DAYS, now=None, migrate=False):
     """Replace every table on every host.  One line per host+table.  Returns the failures
     as (host, table, message); a failure never stops the next table or host.
     names, schemas and database default to this module's own; fleetboard passes its.
-    A HISTORY_TABLES table goes through replace_days() over history_days (the window's
-    "days"); without them it is not published."""
+    A HISTORY_TABLES table goes through replace_days() over history_days (its window's
+    "days": one list for every history table, or {table: days}); without them it is not
+    published.  migrate=True runs migrate_history() on each history table first."""
     names = ALL_TABLES if names is None else names
     fails = []
     for host in hosts:
@@ -1126,12 +1178,19 @@ def publish(tables, hosts, user, password, urlopen=None, out=print, timeout=30.0
         for table in names:
             if table not in tables:   # not built this run: the host keeps its last copy
                 continue
-            if table in HISTORY_TABLES and history_days is None:
+            days = (history_days.get(table) if isinstance(history_days, dict)
+                    else history_days)
+            if table in HISTORY_TABLES and days is None:
                 out("%s %s: no history window, not published" % (host, table))
                 continue
             try:
                 if table in HISTORY_TABLES:
-                    n = replace_days(ch, table, tables[table], history_days,
+                    if migrate:
+                        m = migrate_history(ch, table, database)
+                        if m == "renamed":
+                            out("%s %s: migrated, the replace-whole table is now %s%s"
+                                % (host, table, table, PRE_HISTORY_SUFFIX))
+                    n = replace_days(ch, table, tables[table], days,
                                      retention_days=retention_days, now=now,
                                      schema=None if schemas is None else schemas[table],
                                      database=database)
