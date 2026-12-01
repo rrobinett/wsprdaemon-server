@@ -989,24 +989,36 @@ class ChHttp:
         return self._post(sql, data, lambda resp: resp.read().decode())
 
     def run_to(self, sql, fileobj, chunk=1 << 20):
-        """POST sql and copy the response body, as bytes, to fileobj (export.py's Parquet).
-        Returns the number of bytes copied."""
+        """POST sql with wait_end_of_query=1 and copy the response body, as bytes, to fileobj
+        (export.py's Parquet).  Returns {"bytes": n, "summary": the X-ClickHouse-Summary
+        header as a dict, or None}.  wait_end_of_query makes the server finish the query
+        before it sends the status, so the summary holds the final result_rows; a caller
+        must still check the body, since a 200 does not prove the bytes whole."""
         def copy(resp):
             n = 0
             while True:
                 b = resp.read(chunk)
                 if not b:
-                    return n
+                    break
                 fileobj.write(b)
                 n += len(b)
-        return self._post(sql, None, copy)
+            raw = resp.headers.get("X-ClickHouse-Summary") if getattr(resp, "headers", None) \
+                else None
+            try:
+                summary = json.loads(raw) if raw else None
+            except ValueError:
+                summary = None
+            return {"bytes": n, "summary": summary}
+        return self._post(sql, None, copy, params={"wait_end_of_query": "1"})
 
-    def _post(self, sql, data, consume):
+    def _post(self, sql, data, consume, params=None):
+        q = dict(params or {})
         if data is None:
-            url, body = self.base + "/", sql.encode()
+            body = sql.encode()
         else:
-            url = self.base + "/?" + urllib.parse.urlencode({"query": sql})
+            q["query"] = sql
             body = data.encode()
+        url = self.base + "/" + ("?" + urllib.parse.urlencode(q) if q else "")
         req = urllib.request.Request(url, data=body, method="POST",
                                      headers={"Authorization": self._auth})
         try:

@@ -27,17 +27,25 @@ TWO KINDS OF TABLE, TWO MEANINGS OF "DAY".
     AT THE DAY'S END: the first publish build after D + 1 d 00:00.  The export takes it only
     while every row's built_at_utc lies at or after D + 1 d and the run falls inside
     SNAPSHOT_WINDOW_H of the day's end; a day missed then is missing for good, and the index
-    says so by leaving it out.  A snapshot of ionosphere_hourly therefore spans the 24 hours
+    says so by leaving it out.  An empty table has no built_at to show; it is taken only when
+    another table in the same run holds a build from after midnight, which proves publish has
+    run since (a Persistent catch-up at 00:01, before publish, must not file yesterday's empty
+    table as today's).  A snapshot of ionosphere_hourly therefore spans the 24 hours
     before that build, not the calendar day.
 
 THE FILES.  <dir>/<table>/<table>_YYYY-MM-DD.parquet, written to a temporary name in the same
 directory and renamed into place: a reader never sees half a file, and a re-run of a day
-replaces its file whole.  ClickHouse writes the Parquet itself (FORMAT Parquet, zstd), so the
-export adds no Python dependency; rows come sorted, so a re-run of an unchanged day gives the
-same bytes.
+replaces its file whole.  The temporary sits in <dir>/.incoming, hidden from nginx.  ClickHouse
+writes the Parquet itself (FORMAT Parquet, zstd), so the export adds no Python dependency.
+ClickHouse streams the body after a 200, and a query that dies midway appends its error and
+closes cleanly; so before the rename the export checks that the file starts and ends with PAR1
+and that the server's X-ClickHouse-Summary reports the row count the table held.  Rows come
+sorted, so a re-run of an unchanged day gives the same bytes, on the same ClickHouse version
+(the writer stamps its version into the file).
 
 THE INDEX.  <dir>/index.json lists every file the export has finished: rows, bytes, sha256,
-the built_at_utc range, the hours present (history), and when it was written.  A reader trusts
+the built_at_utc range, the hours present (history), when it was written, its revision and
+the sha256 of each earlier revision.  A reader trusts
 a day only when the index lists it; a file the index does not list (an interrupted run) is not
 yet part of the record.  "hours" tells a day with gaps (a day the station listened for half
 of, the first day of a series) from a full one.  The index is rewritten whole, the same way.
@@ -45,7 +53,11 @@ of, the first day of a series) from a full one.  The index is rewritten whole, t
 RUNS.  sigmondb-export.timer, hourly at :30, after publish's :00-:05.  Each run writes the
 snapshot of the day just ended if it is still to do, and every final history day, from the
 first day the table holds, that the index does not list yet.  --from and
---to re-export final history days by hand, after a publish --history-from backfill.
+--to re-export final history days by hand, after a publish --history-from backfill.  A
+re-export never replaces a listed file with fewer rows unless --force (publish drops days after
+365, so the archive may hold rows the table no longer does), refuses days before the table's
+first, and an unchanged result (same sha256) leaves the index entry as it was; a changed one
+bumps its revision and keeps the earlier sha256 in its history.
 """
 import fcntl
 import hashlib
@@ -143,6 +155,10 @@ def _tsv(text):
 
 # --- files ----------------------------------------------------------------------------------
 
+INCOMING = ".incoming"    # temporaries: hidden, so nginx neither lists nor serves them
+MAGIC = b"PAR1"
+
+
 class _Hashing:
     def __init__(self, f):
         self.f, self.h, self.n = f, hashlib.sha256(), 0
@@ -153,24 +169,36 @@ class _Hashing:
         self.n += len(b)
 
 
-def write_atomic(path, fill, check=None):
-    """Write path through a temporary file in its directory, then rename it into place.
-    fill(fileobj) writes the bytes; check(), when given, runs before the rename and raises to
-    abandon the file.  Returns (bytes, sha256 hex).  On any failure the old file stays and the
-    temporary one goes."""
+def _fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_atomic(path, fill, check=None, incoming=None):
+    """Write path through a temporary file, then rename it into place and fsync the directory.
+    The temporary goes in `incoming` (default: path's own directory), which must lie on the
+    same filesystem.  fill(fileobj) writes the bytes and returns a result; check(tmp, result),
+    when given, runs before the rename and raises to abandon the file.  Returns (bytes, sha256
+    hex).  On any failure the old file stays and the temporary one goes."""
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o755, exist_ok=True)
-    tmp = "%s.tmp.%d" % (path, os.getpid())
+    tdir = incoming or d
+    os.makedirs(tdir, mode=0o700, exist_ok=True)
+    tmp = os.path.join(tdir, "%s.tmp.%d" % (os.path.basename(path), os.getpid()))
     try:
         with open(tmp, "wb") as f:
             hf = _Hashing(f)
-            fill(hf)
+            result = fill(hf)
             f.flush()
             os.fsync(f.fileno())
         if check is not None:
-            check()
+            check(tmp, result)
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
+        _fsync_dir(d)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -199,9 +227,11 @@ def save_index(root, idx, now):
     idx["about"] = ("One Parquet file per sigmondb_public table per UTC day.  history: rows whose "
                     "hour_utc falls in the day, written once final (no later upload can change "
                     "them).  snapshot: the table as the first publish build after the day's end "
-                    "left it.  A day is part of the record only when listed here.")
+                    "left it.  A day is part of the record only when listed here; revision "
+                    "counts its rewrites and history keeps each earlier sha256.")
     body = (json.dumps(idx, indent=1, sort_keys=True) + "\n").encode()
-    write_atomic(os.path.join(root, INDEX), lambda f: f.write(body))
+    write_atomic(os.path.join(root, INDEX), lambda f: f.write(body),
+                 incoming=os.path.join(root, INCOMING))
 
 
 def _iso(t):
@@ -216,111 +246,212 @@ def _table_entry(idx, table, kind):
     return t
 
 
+def _days(idx, table):
+    return idx["tables"].get(table, {}).get("days", {})
+
+
 # --- the export -----------------------------------------------------------------------------
 
 class StateChanged(Exception):
     """The table changed while the export read it; the run discards that file."""
 
 
-def export_history_day(ch, root, idx, table, d, now):
+class BadFile(Exception):
+    """The response is not one whole Parquet file of the expected rows."""
+
+
+class Refused(Exception):
+    """A by-hand re-export that would lose rows the archive holds."""
+
+
+def verify(tmp, result, expected_rows):
+    """Raise BadFile unless tmp starts and ends with PAR1 and the server's summary reports
+    exactly expected_rows result rows.  A query that dies after the status line went out
+    appends its exception text and closes cleanly: only these checks catch it."""
+    size = os.path.getsize(tmp)
+    with open(tmp, "rb") as f:
+        head = f.read(4)
+        f.seek(max(size - 4, 0))
+        tail = f.read(4)
+    if size < 8 or head != MAGIC or tail != MAGIC:
+        raise BadFile("not a whole Parquet file (%d bytes)" % size)
+    summary = (result or {}).get("summary") if isinstance(result, dict) else None
+    if not summary or "result_rows" not in summary:
+        raise BadFile("no X-ClickHouse-Summary result_rows")
+    if int(summary["result_rows"]) != int(expected_rows):
+        raise BadFile("server sent %s rows, expected %d" % (summary["result_rows"],
+                                                             expected_rows))
+
+
+def _record(idx, table, kind, d, entry):
+    """Put entry in the index as day d.  The same sha256 as the listed one changes nothing;
+    a different one bumps revision and keeps the old sha256 in history.  Returns the entry
+    the index holds, with "changed"."""
+    days = _table_entry(idx, table, kind)["days"]
+    old = days.get(day_name(d))
+    if old is not None and old.get("sha256") == entry["sha256"]:
+        return dict(old, changed=False)
+    if old is None:
+        entry["revision"], entry["history"] = 1, []
+    else:
+        entry["revision"] = int(old.get("revision", 1)) + 1
+        entry["history"] = list(old.get("history", [])) + [
+            {k: old.get(k) for k in ("sha256", "rows", "written_utc")}]
+    days[day_name(d)] = entry
+    return dict(entry, changed=True)
+
+
+def export_history_day(ch, root, idx, table, d, now, force=False):
     """Write day d of a history table; returns its index entry."""
     before = _tsv(ch.run(history_state_sql(table, d)))
+    rows = int(before[0])
+    old = _days(idx, table).get(day_name(d))
+    if old is not None and rows < int(old.get("rows", 0)) and not force:
+        raise Refused("%s %s: the archive holds %d rows, the table %d; --force to replace"
+                      % (table, day_name(d), int(old["rows"]), rows))
 
-    def check():
+    def check(tmp, result):
+        verify(tmp, result, rows)
         if _tsv(ch.run(history_state_sql(table, d))) != before:
             raise StateChanged("%s %s changed during the export" % (table, day_name(d)))
     path = os.path.join(root, file_rel(table, d))
-    n_bytes, sha = write_atomic(path, lambda f: ch.run_to(history_sql(table, d), f), check)
-    rows, hours, h0, h1, b0, b1 = before
-    entry = {"file": file_rel(table, d), "rows": int(rows), "bytes": n_bytes, "sha256": sha,
+    n_bytes, sha = write_atomic(path, lambda f: ch.run_to(history_sql(table, d), f), check,
+                                os.path.join(root, INCOMING))
+    _, hours, h0, h1, b0, b1 = before
+    entry = {"file": file_rel(table, d), "rows": rows, "bytes": n_bytes, "sha256": sha,
              "hours": int(hours or 0), "first_hour_utc": h0 if rows else None,
              "last_hour_utc": h1 if rows else None,
              "built_at_utc": [b0, b1] if rows else None, "final": True,
              "written_utc": _iso(now)}
-    _table_entry(idx, table, "history")["days"][day_name(d)] = entry
-    return entry
+    return _record(idx, table, "history", d, entry)
 
 
-def export_snapshot(ch, root, idx, table, d, now):
+def built_after(state, d):
+    """A snapshot state [rows, min built_at, max built_at] holds one build from after day d."""
+    rows, b0, b1 = state
+    return bool(rows) and b0 == b1 and b0 >= d + DAY_S
+
+
+def export_snapshot(ch, root, idx, table, d, now, build_seen=False):
     """Write the end-of-day snapshot of day d; returns its entry, or None when the table does
-    not yet hold a build from after the day's end (the next run retries)."""
-    rows, b0, b1 = _tsv(ch.run(snapshot_state_sql(table)))
-    if rows and (b0 != b1 or b0 < d + DAY_S):
+    not yet hold a build from after the day's end (the next run retries).  An empty table
+    carries no built_at, so it counts only when build_seen: another table read in this run
+    already holds a build from after the day's end, proof that publish has run since."""
+    state = _tsv(ch.run(snapshot_state_sql(table)))
+    rows, b0, b1 = state
+    if rows and not built_after(state, d):
         return None   # an older build, or two builds at once: not this day's end
+    if not rows and not build_seen:
+        return None   # empty, and no sign yet that publish has run since midnight
 
-    def check():
-        if _tsv(ch.run(snapshot_state_sql(table))) != [rows, b0, b1]:
+    def check(tmp, result):
+        verify(tmp, result, rows)
+        if _tsv(ch.run(snapshot_state_sql(table))) != state:
             raise StateChanged("%s %s changed during the export" % (table, day_name(d)))
     path = os.path.join(root, file_rel(table, d))
-    n_bytes, sha = write_atomic(path, lambda f: ch.run_to(snapshot_sql(table), f), check)
+    n_bytes, sha = write_atomic(path, lambda f: ch.run_to(snapshot_sql(table), f), check,
+                                os.path.join(root, INCOMING))
     entry = {"file": file_rel(table, d), "rows": int(rows), "bytes": n_bytes, "sha256": sha,
              "built_at_utc": [b0, b1] if rows else None, "final": True,
              "written_utc": _iso(now)}
-    _table_entry(idx, table, "snapshot")["days"][day_name(d)] = entry
-    return entry
+    return _record(idx, table, "snapshot", d, entry)
+
+
+def _first_day(ch, table):
+    """The first day a history table holds, or None (no table yet, or no rows)."""
+    if ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() != "1":
+        return None   # publish has not made it yet
+    n, first = _tsv(ch.run(first_day_sql(table)))
+    return day_start(first) if n else None
 
 
 def history_days_due(ch, idx, table, now, lag_h=FINAL_LAG_H):
     """Every final day of a history table, from the first day the table holds, that the index
     does not list yet: a day a failed run missed comes round again on the next one."""
-    if ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() != "1":
-        return []   # publish has not made it yet
-    n, first = _tsv(ch.run(first_day_sql(table)))
-    if not n:
+    first = _first_day(ch, table)
+    if first is None:
         return []
-    done = idx["tables"].get(table, {}).get("days", {})
-    return [d for d in range(day_start(first), last_final_day(now, lag_h) + DAY_S, DAY_S)
+    done = _days(idx, table)
+    return [d for d in range(first, last_final_day(now, lag_h) + DAY_S, DAY_S)
             if day_name(d) not in done]
 
 
-def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print):
+def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
     """One export run.  days=None: the snapshot due and every history day due; else exactly
-    those history days (day starts), each of which must be final.  Returns the failures as
-    (table, day, message); a failure never stops the next file."""
+    those history days (day starts), each of which must be final and must not lie before the
+    table's first day.  Returns the failures as (table, day, message); a failure never stops
+    the next file.  A run that finds another holding the lock logs it and returns []."""
+    if lag_h < FINAL_LAG_H:
+        raise ValueError("--lag-h %g is under %g h: publish may still rebuild those days"
+                         % (lag_h, FINAL_LAG_H))
+    if days is not None:
+        early = [day_name(d) for d in days if not is_final(d, now, lag_h)]
+        if early:
+            raise ValueError("not final yet (lag %g h): %s" % (lag_h, " ".join(early)))
     os.makedirs(root, mode=0o755, exist_ok=True)
     with open(os.path.join(root, ".lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            out("export: another run holds %s/.lock" % root)
-            return [("*", "*", "locked")]
+            out("export: another run holds %s/.lock; nothing done" % root)
+            return []
         idx = load_index(root)
         fails = []
 
-        def attempt(table, d, fn):
+        def fail(table, day, e):
+            msg = ch.scrub(str(e)) if hasattr(ch, "scrub") else str(e)
+            fails.append((table, day, msg))
+            out("%s %s: FAILED: %s" % (table, day, msg))
+
+        def attempt(table, d, fn, **kw):
             try:
-                e = fn(ch, root, idx, table, d, now)
+                e = fn(ch, root, idx, table, d, now, **kw)
             except Exception as e:   # one file must not stop the others
-                msg = ch.scrub(str(e)) if hasattr(ch, "scrub") else str(e)
-                fails.append((table, day_name(d), msg))
-                out("%s %s: FAILED: %s" % (table, day_name(d), msg))
-                return
+                fail(table, day_name(d), e)
+                return None
             if e is None:
                 out("%s %s: no build from after the day's end yet" % (table, day_name(d)))
             else:
-                out("%s %s: %d rows, %d bytes" % (table, day_name(d), e["rows"], e["bytes"]))
+                out("%s %s: %d rows, %d bytes, revision %d%s" % (
+                    table, day_name(d), e["rows"], e["bytes"], e["revision"],
+                    "" if e["changed"] else ", unchanged"))
+            return e
 
         if days is None:
             sd = snapshot_day(now)
-            for table in SNAPSHOT_TABLES:
-                if sd is not None and day_name(sd) not in \
-                        idx["tables"].get(table, {}).get("days", {}):
-                    attempt(table, sd, export_snapshot)
+            todo = [t for t in SNAPSHOT_TABLES
+                    if sd is not None and day_name(sd) not in _days(idx, t)]
+            seen = False
+            for table in todo:   # tables with rows first: they prove publish ran since
+                try:
+                    st = _tsv(ch.run(snapshot_state_sql(table)))
+                except Exception as e:
+                    fail(table, day_name(sd), e)
+                    continue
+                seen = seen or built_after(st, sd)
+            for table in todo:
+                attempt(table, sd, export_snapshot, build_seen=seen)
             for table in HISTORY_TABLES:
                 try:
                     due = history_days_due(ch, idx, table, now, lag_h)
                 except Exception as e:
-                    fails.append((table, "*", str(e)))
-                    out("%s: FAILED to list days: %s" % (table, e))
+                    fail(table, "*", e)
                     continue
                 for d in due:
                     attempt(table, d, export_history_day)
         else:
-            early = [day_name(d) for d in days if not is_final(d, now, lag_h)]
-            if early:
-                raise ValueError("not final yet (lag %g h): %s" % (lag_h, " ".join(early)))
             for table in HISTORY_TABLES:
+                try:
+                    first = _first_day(ch, table)
+                except Exception as e:
+                    fail(table, "*", e)
+                    continue
                 for d in days:
-                    attempt(table, d, export_history_day)
+                    if first is None or d < first:
+                        fail(table, day_name(d), Refused(
+                            "before the table's first day (%s): nothing to export"
+                            % (day_name(first) if first is not None else "no rows")))
+                        continue
+                    attempt(table, d, export_history_day, force=force)
         save_index(root, idx, now)
         return fails

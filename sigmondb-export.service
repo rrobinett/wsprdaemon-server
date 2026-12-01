@@ -13,7 +13,14 @@ WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
 # nginx serves at https://wd30.wsprdaemon.org/sigmondb/daily/.
 ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb export
 TimeoutStartSec=30min
-NoNewPrivileges=true
+NoNewPrivileges=yes
+# Read-only everywhere but the export directory, which must exist before the first start
+# (mkdir -m 755 /srv/wd_data/sigmondb-export, as wsprdaemon).  ProtectHome=read-only still
+# lets it read ~/wsprdaemon-server; it needs no env file and no credentials.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/srv/wd_data/sigmondb-export
 Nice=10
 IOSchedulingClass=idle
 StandardOutput=journal

@@ -30,6 +30,7 @@ class FakeCh:
         self.tables = tables
         self.sql = []
         self.on_state = None     # called on every state query; lets a test change a table
+        self.mangle = None       # (body, rows) -> (body, summary): a broken response
 
     def scrub(self, text):
         return text
@@ -68,9 +69,13 @@ class FakeCh:
     def run_to(self, sql, f):
         self.sql.append(sql)
         assert sql.endswith("FORMAT Parquet")
-        body = b"PAR1" + json.dumps(self._rows(sql), sort_keys=True).encode() + b"PAR1"
+        rows = self._rows(sql)
+        body = b"PAR1" + json.dumps(rows, sort_keys=True).encode() + b"PAR1"
+        summary = {"result_rows": str(len(rows))}
+        if self.mangle is not None:
+            body, summary = self.mangle(body, len(rows))
         f.write(body)
-        return len(body)
+        return {"bytes": len(body), "summary": summary}
 
 
 def _listen(hour, built=D + 5 * H):
@@ -301,7 +306,9 @@ def test_a_second_run_while_one_holds_the_lock_does_nothing(tmp_path):
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, ".lock"), "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        assert export.run(FakeCh(_tables()), root, D + 30 * 60) == [("*", "*", "locked")]
+        lines = []
+        assert export.run(FakeCh(_tables()), root, D + 30 * 60, out=lines.append) == []
+        assert "another run holds" in lines[0]
     assert not os.path.exists(os.path.join(root, "index.json"))
 
 
@@ -322,21 +329,25 @@ class _Resp:
         return False
 
 
-def test_run_to_streams_the_body_in_chunks():
+def test_run_to_streams_the_body_in_chunks_and_returns_the_summary():
     sent = []
 
     def urlopen(req, timeout=None):
         sent.append(req)
-        return _Resp(b"PAR1" + b"x" * 10 + b"PAR1")
+        r = _Resp(b"PAR1" + b"x" * 10 + b"PAR1")
+        r.headers = {"X-ClickHouse-Summary": '{"read_rows":"3","result_rows":"3"}'}
+        return r
     ch = publish.ChHttp("http://h:8123", "public_web", "", urlopen=urlopen)
     buf = []
 
     class W:
         def write(self, b):
             buf.append(b)
-    assert ch.run_to("SELECT 1 FORMAT Parquet", W(), chunk=5) == 18
+    got = ch.run_to("SELECT 1 FORMAT Parquet", W(), chunk=5)
+    assert got == {"bytes": 18, "summary": {"read_rows": "3", "result_rows": "3"}}
     assert b"".join(buf) == b"PAR1" + b"x" * 10 + b"PAR1" and len(buf) == 4
     assert sent[0].data == b"SELECT 1 FORMAT Parquet"
+    assert sent[0].full_url == "http://h:8123/?wait_end_of_query=1"
 
 
 def test_cli_export_wants_from_and_to_together(tmp_path, capsys):
@@ -344,17 +355,32 @@ def test_cli_export_wants_from_and_to_together(tmp_path, capsys):
     assert "go together" in capsys.readouterr().err
 
 
-def test_cli_export_passes_days_and_lag(monkeypatch, tmp_path):
+def test_cli_export_passes_days_lag_and_force(monkeypatch, tmp_path):
     seen = {}
 
-    def fake_run(ch, root, now, days=None, lag_h=None, out=print):
-        seen.update(root=root, days=days, lag_h=lag_h, user=ch._auth)
+    def fake_run(ch, root, now, days=None, lag_h=None, out=print, force=False):
+        seen.update(root=root, days=days, lag_h=lag_h, force=force)
         return []
     monkeypatch.setattr(export, "run", fake_run)
     assert cli.main(["export", "--dir", str(tmp_path), "--from", "2026-11-29",
                      "--to", "2026-11-30", "--lag-h", "8"]) == 0
     assert seen["days"] == [D - 2 * DAY, D - DAY] and seen["lag_h"] == 8.0
-    assert seen["root"] == str(tmp_path)
+    assert seen["root"] == str(tmp_path) and seen["force"] is False
+    assert cli.main(["export", "--dir", str(tmp_path), "--from", "2026-11-29",
+                     "--to", "2026-11-29", "--force"]) == 0 and seen["force"] is True
+
+
+def test_cli_export_refuses_root(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert cli.main(["export", "--dir", str(tmp_path)]) == 2
+    assert "root" in capsys.readouterr().err
+    assert not os.listdir(str(tmp_path))
+
+
+def test_a_lag_under_the_final_lag_is_refused(tmp_path, capsys):
+    with pytest.raises(ValueError, match="under 7"):
+        export.run(FakeCh(_tables()), str(tmp_path), D + 30 * 60, lag_h=6)
+    assert cli.main(["export", "--dir", str(tmp_path), "--lag-h", "6"]) == 2
 
 
 def _unit(name):
@@ -371,7 +397,10 @@ def test_the_export_runs_hourly_at_half_past_and_never_pulls_publish():
     assert s["Type"] == "oneshot" and s["User"] == "wsprdaemon" and s["Group"] == "wsprdaemon"
     assert s["ExecStart"] == "/opt/wsprdaemon-server/venv/bin/python -m sigmondb export"
     assert s["WorkingDirectory"] == "/home/wsprdaemon/wsprdaemon-server"
-    assert s["NoNewPrivileges"] == "true" and s["SyslogIdentifier"] == "sigmondb-export"
+    assert s["NoNewPrivileges"] == "yes" and s["SyslogIdentifier"] == "sigmondb-export"
+    assert s["ProtectSystem"] == "strict" and s["ProtectHome"] == "read-only"
+    assert s["PrivateTmp"] == "yes"
+    assert s["ReadWritePaths"] == export.DEFAULT_DIR
     assert s["Nice"] == "10" and s["IOSchedulingClass"] == "idle"
     assert "EnvironmentFile" not in s           # no credentials: public_web has no password
     assert "sigmondb-publish.service" in u["Unit"]["After"].split()
@@ -381,3 +410,102 @@ def test_the_export_runs_hourly_at_half_past_and_never_pulls_publish():
     assert t["Unit"] == "sigmondb-export.service"
     pub = _unit("sigmondb-publish.service")["Unit"]
     assert "sigmondb-export.service" not in pub.get("Wants", "")
+
+
+# --- review fixes: broken responses, shrinking re-exports, revisions, empty snapshots -------
+
+_BROKEN = {
+    "truncated": lambda body, n: (body[:-6], {"result_rows": str(n)}),
+    "exception text": lambda body, n: (
+        body[:10] + b"Code: 241. DB::Exception: Memory limit exceeded", {"result_rows": str(n)}),
+    "wrong summary": lambda body, n: (body, {"result_rows": str(n - 1)}),
+    "no summary": lambda body, n: (body, None),
+}
+
+
+@pytest.mark.parametrize("how", sorted(_BROKEN))
+def test_a_broken_response_writes_no_file_and_no_index_entry(tmp_path, how):
+    root = str(tmp_path)
+    ch = FakeCh(_tables([_listen(D + H), _listen(D + 2 * H)]))
+    ch.mangle = _BROKEN[how]
+    fails = export.run(ch, root, D + DAY + 7 * H)
+    assert ("heard_listen_hourly", "2026-12-01") in [(t, d) for t, d, _ in fails]
+    assert "2026-12-01" not in export._days(_index(root), "heard_listen_hourly")
+    assert not os.path.exists(os.path.join(root, export.file_rel("heard_listen_hourly", D)))
+    assert os.listdir(os.path.join(root, export.INCOMING)) == []
+    ch.mangle = None
+    assert export.run(ch, root, D + DAY + 8 * H) == []     # the next run gets it whole
+    assert export._days(_index(root), "heard_listen_hourly")["2026-12-01"]["rows"] == 2
+
+
+def test_temporaries_live_in_a_hidden_incoming_directory(tmp_path):
+    root = str(tmp_path)
+    seen = []
+    real = export.write_atomic
+
+    def spy(path, fill, check=None, incoming=None):
+        seen.append(incoming)
+        return real(path, fill, check, incoming)
+    export.write_atomic = spy
+    try:
+        export.run(FakeCh(_tables([_listen(D + H)])), root, D + DAY + 7 * H)
+    finally:
+        export.write_atomic = real
+    assert seen and all(i == os.path.join(root, ".incoming") for i in seen)
+
+
+def test_a_by_hand_rerun_never_shrinks_an_archived_day_without_force(tmp_path):
+    root, now = str(tmp_path), D + DAY + 7 * H
+    ch = FakeCh(_tables([_listen(D + H), _listen(D + 2 * H)]))
+    export.run(ch, root, now)
+    keep = _body(root, export.file_rel("heard_listen_hourly", D))
+    ch.tables["heard_listen_hourly"] = [_listen(D + H)]    # publish's retention, or a loss
+    fails = export.run(ch, root, now, days=[D])
+    assert any("--force" in m for t, _, m in fails if t == "heard_listen_hourly")
+    assert _body(root, export.file_rel("heard_listen_hourly", D)) == keep
+    assert export.run(ch, root, now, days=[D], force=True) == []
+    e = export._days(_index(root), "heard_listen_hourly")["2026-12-01"]
+    assert e["rows"] == 1 and e["revision"] == 2
+
+
+def test_a_by_hand_rerun_refuses_days_before_the_table_holds_any(tmp_path):
+    root, now = str(tmp_path), D + DAY + 7 * H
+    ch = FakeCh(_tables([_listen(D + H)]))
+    fails = export.run(ch, root, now, days=[D - DAY, D])
+    assert sorted({(t, d) for t, d, _ in fails}) == [
+        ("heard_listen_hourly", "2026-11-30"), ("heard_path_hourly", "2026-11-30")]
+    assert not os.path.exists(os.path.join(root, export.file_rel("heard_listen_hourly",
+                                                                 D - DAY)))
+    assert "2026-12-01" in export._days(_index(root), "heard_listen_hourly")
+
+
+def test_revisions_count_changes_and_an_identical_rerun_changes_nothing(tmp_path):
+    root, now = str(tmp_path), D + DAY + 7 * H
+    ch = FakeCh(_tables([_listen(D + H)]))
+    export.run(ch, root, now)
+    first = export._days(_index(root), "heard_listen_hourly")["2026-12-01"]
+    assert first["revision"] == 1 and first["history"] == []
+    export.run(ch, root, now + H, days=[D])
+    assert export._days(_index(root), "heard_listen_hourly")["2026-12-01"] == first
+    ch.tables["heard_listen_hourly"].append(_listen(D + 3 * H))   # a backfill adds a row
+    export.run(ch, root, now + 2 * H, days=[D])
+    e = export._days(_index(root), "heard_listen_hourly")["2026-12-01"]
+    assert e["revision"] == 2 and e["rows"] == 2
+    assert e["history"] == [{"sha256": first["sha256"], "rows": 1,
+                             "written_utc": first["written_utc"]}]
+
+
+def test_an_empty_snapshot_waits_until_another_table_shows_publish_ran_after_midnight(
+        tmp_path):
+    root = str(tmp_path)
+    t = _tables(built=D - 3000.0)          # 00:01 catch-up: publish has not run since midnight
+    t["t3_calibration"] = []
+    ch = FakeCh(t)
+    export.run(ch, root, D + 60)
+    assert "t3_calibration" not in _index(root)["tables"]
+    t2 = _tables(built=D + 300.0)          # the 00:05 build
+    t2["t3_calibration"] = []
+    ch.tables = t2
+    export.run(ch, root, D + 30 * 60)
+    e = export._days(_index(root), "t3_calibration")["2026-11-30"]
+    assert e["rows"] == 0 and e["built_at_utc"] is None

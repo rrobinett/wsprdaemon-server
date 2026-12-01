@@ -636,7 +636,12 @@ def cmd_publish(a):
 def cmd_export(a):
     """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
     read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
+    import os
     from sigmondb import export, publish
+    if os.geteuid() == 0:
+        print("export: refusing to run as root; run it as wsprdaemon (sigmondb-export.service)",
+              file=sys.stderr)
+        return 2
     now = publish.now_utc()
     days = None
     if a.day_from or a.day_to:
@@ -649,7 +654,7 @@ def cmd_export(a):
             return 2
     ch = publish.ChHttp(a.url, a.user, "", timeout=a.timeout)
     try:
-        fails = export.run(ch, a.dir, now, days=days, lag_h=a.lag_h,
+        fails = export.run(ch, a.dir, now, days=days, lag_h=a.lag_h, force=a.force,
                            out=lambda s: print(s, flush=True))
     except ValueError as e:
         print("export: %s" % e, file=sys.stderr)
@@ -1048,13 +1053,16 @@ def build_parser():
     s.add_argument("--user", default="public_web",
                    help="a read-only account with no password (default public_web)")
     s.add_argument("--timeout", type=float, default=300.0, help="seconds per HTTP request")
-    s.add_argument("--lag-h", type=float, default=7.0,
-                   help="a history day is final this many hours after it ends (default 7: "
-                        "publish's 6 h lookback plus 1 h)")
+    from sigmondb.export import FINAL_LAG_H
+    s.add_argument("--lag-h", type=float, default=FINAL_LAG_H,
+                   help="a history day is final this many hours after it ends (default %g: "
+                        "publish's lookback plus 1 h; a smaller value is refused)" % FINAL_LAG_H)
     s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="re-export the history tables' final days from this one ...")
     s.add_argument("--to", dest="day_to", metavar="YYYY-MM-DD", type=_utc_day,
                    help="... through this one (both, inclusive)")
+    s.add_argument("--force", action="store_true",
+                   help="with --from/--to: replace a listed file even with fewer rows")
     s.set_defaults(fn=cmd_export)
     s = sub.add_parser("set-aside",
                        help="keep a reporter's rows in a UTC window out of every product; "

@@ -9,7 +9,10 @@ location /sigmondb/daily/ {
     limit_except GET HEAD {
         deny all;
     }
-    location ~ /\.|\.tmp\. {        # the lock file and unfinished files stay private
+    # the same rate limit as `location /` (40 req/min per IP, burst 3000, delay 1000)
+    limit_req zone=queryratelimit burst=3000 delay=1000;
+    # .lock and .incoming/ (unfinished files) stay private; autoindex already hides dot names
+    location ~ /\. {
         deny all;
     }
     types {
