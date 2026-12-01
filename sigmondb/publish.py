@@ -150,7 +150,8 @@ meteor_spot: PSK Reporter's meteor-scatter spots, one row per spot.  Built by
   (HISTORY_TIME_COLUMN, HISTORY_PARTITION_BY, HISTORY_ORDER).
 
 iono_cell_hourly, iono_source_hourly: hourly foF2 floors per 5-degree cell from WSPRnet and
-  PSK Reporter spots, and per hour and source what was kept and dropped.  History tables built
+  PSK Reporter spots, ceilings from WSPR misses, and per hour and source what was kept and
+  dropped.  History tables built
   by their own job (sigmondb/iono_cells.py, cli iono-cells), not by publish().  They reuse
   replace_days with PARTITION BY toDate(hour_utc), ORDER BY (source, hour_utc, ...)
   (HISTORY_PARTITION_BY, HISTORY_ORDER).
@@ -295,13 +296,24 @@ SCHEMAS = {
         ("floor_max_mhz", "Nullable(Float32)"), ("floor_p90_mhz", "Nullable(Float32)"),
         ("f_mhz", "Float32"), ("hop_km", "Float32"), ("paths", "UInt32"), ("spots", "UInt32"),
         ("clamped", "UInt32"), ("es_paths", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
-        ("built_at_utc", "DateTime('UTC')")],
+        ("built_at_utc", "DateTime('UTC')"),
+        # Ceilings, WSPR only (iono_cells.py, CEILINGS); added 2026-12-01 by ALTER TABLE ADD
+        # COLUMN (iono_cells.migrate), so they sit last.  ceiling_mhz: the strict ceiling,
+        # NULL without 3 distinct transmitters and receivers among the misses;
+        # ceiling_p10_mhz, the page's lead ceiling, NULL under 20 misses; NULL and 0 where
+        # the cell has no kept miss (every psk row).
+        ("ceiling_mhz", "Nullable(Float32)"), ("ceiling_min_mhz", "Nullable(Float32)"),
+        ("ceiling_p10_mhz", "Nullable(Float32)"), ("ceil_f_mhz", "Float32"),
+        ("ceil_hop_km", "Float32"), ("misses", "UInt32")],
     # spots, spots_bad count spots; paths_* count deduplicated paths.
     "iono_source_hourly": [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
         ("spots", "UInt32"), ("spots_bad", "UInt32"), ("paths", "UInt32"),
         ("paths_kept", "UInt32"), ("paths_short", "UInt32"), ("paths_long", "UInt32"),
-        ("paths_es", "UInt32"), ("built_at_utc", "DateTime('UTC')")],
+        ("paths_es", "UInt32"), ("built_at_utc", "DateTime('UTC')"),
+        # miss_pairs: proven single-hop misses; miss_kept: those behind the ceilings (added
+        # 2026-12-01 with the ceilings; 0 for psk).
+        ("miss_pairs", "UInt32"), ("miss_kept", "UInt32")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).

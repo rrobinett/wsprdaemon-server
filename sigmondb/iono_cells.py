@@ -1,5 +1,6 @@
 """sigmondb_public.iono_cell_hourly and iono_source_hourly: hourly foF2 floors per 5-degree
-square from worldwide WSPR and PSK Reporter spots, for the public Ionosphere page.
+square from worldwide WSPR and PSK Reporter spots, and ceilings from WSPR misses (CEILINGS), for
+the public Ionosphere page.
 
 WHAT A FLOOR IS.  A path from transmitter to receiver that was heard proves that the F2 layer
   carried its frequency f.  Where the path met the layer (its control points), the
@@ -72,6 +73,53 @@ THE PAGE'S LEAD VALUE, floor_p90_mhz: the 90th percentile of the cell's kept pat
   not a strict lower bound: a tenth of the cell's paths prove more.  floor_mhz remains the
   strict bound two independent paths prove.
 
+CEILINGS, WSPR ONLY.  A floor says the layer did at least this much; a ceiling says at most.
+  A path that should have worked and did not suggests the F2 layer could not carry it: its
+  maximum usable frequency stood under f, so foF2 at the bounce stayed under f cos(i), the
+  same secant law as a floor.  But most misses come from something else: too little signal
+  (power, antenna, noise at the receiver), the lower layer soaking up the signal by day, a
+  receiver tuned elsewhere, a decoder that lost the signal under a stronger one.  Measured
+  over 33 hours of 29 Nov - 1 Dec 2026, ceilings from every listened-for miss sat under the
+  WSPR floors in the same square and hour in 80 % of squares (/var/tmp/wspr-ceilings-report.md).
+  So a miss counts only when all of this holds (miss_pairs, miss_points):
+  - THE TRANSMITTER SENT.  In the two-minute slot, at least MISS_TX_MIN_RX (2) receivers
+    decoded it on that band.
+  - THE RECEIVER LISTENED, on that band in that slot, and did not decode it.  Proof by noise:
+    a wsprdaemon receiver logged its noise there (wsprdaemon.noise).  Proof by spots: it
+    reported some other spot there (wspr.rx).  A pair counts when, in the hour, the
+    receiver never decoded the transmitter on that band (in wspr.rx or wsprdaemon.spots),
+    and missed it in at least MISS_MIN_NOISE_SLOTS (1) slot with noise proof or
+    MISS_MIN_SPOT_SLOTS (3) slots with spot proof.  wsprdaemon receivers' misses proved far
+    cleaner than the rest (report), hence the two thresholds.  A receiver with neither proof
+    never makes a ceiling, however long the silence.
+  - ONE HOP, 1,000 to 3,500 km, a ray above the horizon (not clamped).  A two-hop miss
+    cannot say which bounce failed.
+  - THE SKIP ZONE.  The miss runs shorter than every path heard on the same band with its
+    bounce in the same square that hour.  A band limited by the layer fails short and works
+    long; a miss longer than a path that worked more likely lacked signal.  (So a ceiling
+    never contradicts a floor of its own band in its own square; the acceptance check tests
+    it against the other bands, PSK Reporter and IRI.)
+  - A BAND NEAR THE MUF.  Where the sun stands high, the MUF runs well above the low bands,
+    so their misses come from absorption or weak signals, not from the layer.  The miss needs
+    f >= CEIL_BAND_RULE's minimum for the solar zenith angle at its bounce, at the middle of
+    the hour: 24 MHz with the sun within 50 deg of overhead, 18 MHz up to the horizon (90),
+    10 MHz once it has set.  This rule rests on where the MUF usually lies, not on IRI, and
+    it hides ceilings rather than inventing them on a day when the layer runs unusually low.
+  A cell's misses give three values (HourCells.ceilings):
+    ceiling_mhz      the lowest value v such that the misses at or below v come from at least
+                     CEIL_MIN_ENDS (3) distinct transmitters and 3 distinct receivers (by
+                     locator): the strict ceiling, ceil_f_mhz and ceil_hop_km that miss's.
+    ceiling_p10_mhz  the 10th percentile of the cell's miss ceilings, from CEIL_P10_MIN_MISSES
+                     (20) misses and 3 distinct transmitters and receivers, raised to ceiling_mhz
+                     where that sits higher, so that one or two stations' misses cannot pull it
+                     down on their own: the page's lead ceiling, where most misses allow.  Not a
+                     strict bound.  (The raise halved the lead ceilings that sat under the lead
+                     floor in the dry run, 2.7 % to 1.3 % of squares; report.)
+    ceiling_min_mhz  the plain minimum.
+  misses counts the cell's kept misses; iono_source_hourly's miss_pairs counts the proven
+  single-hop misses before the skip-zone and band rules, miss_kept those after.  psk rows
+  carry NULL ceilings and 0 misses: PSK Reporter records no listening.
+
 DROPPED, and counted per hour and source in iono_source_hourly.  spots and spots_bad count
   spots; every paths_* column counts deduplicated paths:
   spots        every spot of the source's modes in the hour on HF or at frequency 0.
@@ -101,7 +149,10 @@ THE RUN (cli iono-cells, sigmondb-iono-cells.timer, hourly at :25, after iono-mo
   goes day by day: it computes both sources' rows for the day's recomputed hours, reads the
   host's stored rows for the day's other completed hours back, and swaps the merged day in
   whole with publish.replace_days (stage table, ALTER TABLE ... REPLACE PARTITION), in both
-  tables, as iono_driver does.  A day whose source read fails is not written, nor is a host's
+  tables, as iono_driver does.  Before it reads a host, a run that writes brings that host's
+  tables up to the schema (migrate: ALTER TABLE ... ADD COLUMN IF NOT EXISTS for ADDED_COLUMNS);
+  a host where that fails gets nothing written.  Stored hours from before the ceilings keep NULL
+  ceilings until a run rebuilds them (the 03:25 run rebuilds yesterday; --from reaches further).  A day whose source read fails is not written, nor is a host's
   day whose stored rows cannot be read: the hosts keep their last rows.  Days older than the
   retention (365) go.  Neither table is in publish.ALL_TABLES, and the daily Parquet export
   (export.py) does not cover them.
@@ -146,6 +197,17 @@ P90_MIN_PATHS = 5
 # Possible sporadic E, held back from every floor (module docstring, SPORADIC E).
 ES_MIN_MHZ = 21.0
 ES_MAX_KM = 2300.0
+# Ceilings (module docstring, CEILINGS), WSPR only.
+CEIL_SOURCE = "wspr"
+SLOT_S = 120                     # a WSPR slot
+MISS_TX_MIN_RX = 2               # receivers that must decode a transmitter in a slot
+MISS_MIN_NOISE_SLOTS = 1         # missed slots with a noise record ...
+MISS_MIN_SPOT_SLOTS = 3          # ... or with other spots decoded
+# (solar zenith at the bounce below this, deg; the lowest frequency whose miss counts, MHz)
+CEIL_BAND_RULE = ((50.0, 24.0), (90.0, 18.0), (float("inf"), 10.0))
+CEIL_MIN_ENDS = 3
+CEIL_P10_MIN_MISSES = 20
+CEIL_Q = 0.1
 CELL_DEG = 5
 NLAT, NLON = 36, 72
 N_CELLS = NLAT * NLON
@@ -382,6 +444,100 @@ def two_path_floor(floors, txs, rxs):
     return None, None
 
 
+def wspr_band_v(khz):
+    """The WSPR band of each frequency, as wspr.rx numbers it (MHz, rounded down; 13 for the
+    22 m band at 13.55 MHz): the band key of the skip-zone rule.  Edges as _band_sql's."""
+    np = _np()
+    k = np.asarray(khz, dtype=np.int64)
+    edges = np.array([2000, 4000, 6000, 8000, 11000, 14000, 15000, 19000, 22000, 25000])
+    codes = np.array([1, 3, 5, 7, 10, 13, 14, 18, 21, 24, 28])
+    return codes[np.searchsorted(edges, k, side="right")]
+
+
+def solar_zenith_v(t_unix, lat, lon):
+    """The sun's zenith angle, deg, at unix time t over (lat, lon): the Astronomical Almanac's
+    low-precision formulas (as the page's solarPosition), good to about 0.01 deg."""
+    np = _np()
+    n = np.asarray(t_unix, dtype=np.float64) / 86400.0 + 2440587.5 - 2451545.0
+    L = np.radians(np.mod(280.460 + 0.9856474 * n, 360))
+    g = np.radians(np.mod(357.528 + 0.9856003 * n, 360))
+    lam = L + np.radians(1.915) * np.sin(g) + np.radians(0.020) * np.sin(2 * g)
+    eps = np.radians(23.439 - 4e-7 * n)
+    dec = np.arcsin(np.sin(eps) * np.sin(lam))
+    ra = np.arctan2(np.cos(eps) * np.sin(lam), np.cos(lam))
+    gmst = np.mod(18.697374558 + 24.06570982441908 * n, 24)
+    ha = np.radians(gmst * 15 + np.asarray(lon, dtype=np.float64)) - ra
+    la = np.radians(np.asarray(lat, dtype=np.float64))
+    cz = np.sin(la) * np.sin(dec) + np.cos(la) * np.cos(dec) * np.cos(ha)
+    return np.degrees(np.arccos(np.clip(cz, -1.0, 1.0)))
+
+
+def ceil_min_mhz_v(zenith):
+    """CEIL_BAND_RULE: the lowest frequency whose miss counts, for each solar zenith angle."""
+    np = _np()
+    z = np.asarray(zenith, dtype=np.float64)
+    out = np.full(z.shape, np.inf)
+    for below, fmin in reversed(CEIL_BAND_RULE):
+        out = np.where(z < below, fmin, out)
+    return out
+
+
+# txh, rxh as PATH_DTYPE's.  n_hit: slots of the hour in which the receiver decoded the
+# transmitter on that band; n_noise, n_spot: slots it missed it while proven to listen.
+MISS_DTYPE = [("tx_lat", "<f4"), ("tx_lon", "<f4"), ("rx_lat", "<f4"), ("rx_lon", "<f4"),
+              ("khz", "<u4"), ("n_hit", "u1"), ("n_noise", "u1"), ("n_spot", "u1"),
+              ("txh", "<u8"), ("rxh", "<u8")]
+
+
+def miss_points(rows, heights, hour):
+    """One hour's transmitter-receiver pairs (a numpy record array of MISS_DTYPE) -> (points,
+    counts).  points: the kept misses (module docstring, CEILINGS), a dict of arrays: cell,
+    lat, lon (the bounce), hop, f, ceiling, txh, rxh.  counts: miss_pairs (proven single-hop
+    misses), miss_kept."""
+    np = _np()
+    tla, tlo = rows["tx_lat"].astype(np.float64), rows["tx_lon"].astype(np.float64)
+    rla, rlo = rows["rx_lat"].astype(np.float64), rows["rx_lon"].astype(np.float64)
+    khz = rows["khz"].astype(np.int64)
+    f = khz / 1000.0
+    d = gc_dist_km_v(tla, tlo, rla, rlo)
+    one = (d >= MIN_PATH_KM) & (d <= SINGLE_HOP_MAX_KM)
+    lat, lon = gc_point_v(tla, tlo, rla, rlo, 0.5)
+    cell = cell_of_v(lat, lon)
+    ceil, clamped = curved_floor_v(f, d, heights[cell])
+    hit = rows["n_hit"] > 0
+    proven = (rows["n_noise"] >= MISS_MIN_NOISE_SLOTS) | (rows["n_spot"] >= MISS_MIN_SPOT_SLOTS)
+    miss = one & ~hit & proven
+    # the skip zone: shorter than every path heard on the band with its bounce in the cell
+    key = cell * 64 + wspr_band_v(khz)
+    shortest = {}
+    hk, hd = key[one & hit], d[one & hit]
+    if len(hk):
+        o = np.lexsort((hd, hk))
+        hk, hd = hk[o], hd[o]
+        first = np.r_[True, hk[1:] != hk[:-1]]
+        shortest = dict(zip(hk[first].tolist(), hd[first].tolist()))
+    dmin = np.array([shortest.get(k, np.inf) for k in key.tolist()]) if len(key) \
+        else np.zeros(0)
+    zen = solar_zenith_v(np.full(len(f), hour + 1800.0), lat, lon)
+    kept = miss & ~clamped & (d < dmin) & (f >= ceil_min_mhz_v(zen))
+    pts = {"cell": cell[kept], "lat": lat[kept], "lon": lon[kept], "hop": d[kept], "f": f[kept],
+           "ceiling": ceil[kept], "txh": rows["txh"][kept], "rxh": rows["rxh"][kept]}
+    return pts, {"miss_pairs": int(miss.sum()), "miss_kept": int(kept.sum())}
+
+
+def ends_ceiling(ceils, txs, rxs, k=CEIL_MIN_ENDS):
+    """The lowest v such that the misses with ceiling <= v come from at least k distinct
+    transmitters and k distinct receivers, and the index of the miss that reaches it; or
+    (None, None).  ceils in ascending order."""
+    T, R = set(), set()
+    for j in range(len(ceils)):
+        T.add(txs[j])
+        R.add(rxs[j])
+        if len(T) >= k and len(R) >= k:
+            return ceils[j], j
+    return None, None
+
+
 class HourCells:
     """The cells of one source and hour, built up from chunks of control points; the floor
     statistics wait for the whole hour (rows())."""
@@ -396,6 +552,10 @@ class HourCells:
         self.v_es = np.zeros((3, N_CELLS))    # held-back points: an Es-only cell's position
         self.items = []
         self.counts = {"paths": 0, "short": 0, "long": 0, "es": 0}
+        self.miss_counts = {"miss_pairs": 0, "miss_kept": 0}
+        self.misses = np.zeros(N_CELLS, dtype=np.int64)
+        self.v_miss = np.zeros((3, N_CELLS))  # kept misses' bounces: a ceiling-only cell's
+        self.miss_items = []
 
     def add(self, pts, counts=None):
         np = _np()
@@ -420,6 +580,56 @@ class HourCells:
         self.items.append({k: pts[src][item] for k, src in (
             ("cell", "cell"), ("floor", "item"), ("f", "f"), ("hop", "hop"), ("txh", "txh"),
             ("rxh", "rxh"))})
+
+    def add_misses(self, pts, counts=None):
+        """Kept misses (miss_points) of the hour."""
+        np = _np()
+        for k, v in (counts or {}).items():
+            self.miss_counts[k] += v
+        cell = pts["cell"]
+        if len(cell) == 0:
+            return
+        self.misses += np.bincount(cell, minlength=N_CELLS)
+        la, lo = pts["lat"] * np.pi / 180, pts["lon"] * np.pi / 180
+        for k, comp in enumerate((np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo),
+                                  np.sin(la))):
+            self.v_miss[k] += np.bincount(cell, weights=comp, minlength=N_CELLS)
+        self.miss_items.append({k: pts[k] for k in ("cell", "ceiling", "f", "hop", "txh",
+                                                     "rxh")})
+
+    def ceilings(self):
+        """{cell: (ceiling, f, hop, ceiling_min, ceiling_p10)}: ceiling None without
+        CEIL_MIN_ENDS distinct ends (f, hop then the lowest miss's), p10 None under
+        CEIL_P10_MIN_MISSES misses or CEIL_MIN_ENDS distinct ends, and never under ceiling."""
+        np = _np()
+        if not self.miss_items:
+            return {}
+        it = {k: np.concatenate([x[k] for x in self.miss_items]) for k in self.miss_items[0]}
+        if len(it["cell"]) == 0:
+            return {}
+        # ascending ceiling per cell; ties: the higher frequency, then the shorter hop
+        order = np.lexsort((it["hop"], -it["f"], it["ceiling"], it["cell"]))
+        cell, ceil = it["cell"][order], it["ceiling"][order]
+        f, hop = it["f"][order], it["hop"][order]
+        txh, rxh = it["txh"][order], it["rxh"][order]
+        starts = np.nonzero(np.r_[True, cell[1:] != cell[:-1]])[0]
+        ends = np.r_[starts[1:], len(cell)]
+        out = {}
+        for s, e in zip(starts.tolist(), ends.tolist()):
+            seg = ceil[s:e]
+            n = e - s
+            tx, rx = txh[s:e].tolist(), rxh[s:e].tolist()
+            v, j = ends_ceiling(seg.tolist(), tx, rx)
+            p10 = None
+            if n >= CEIL_P10_MIN_MISSES and len(set(tx)) >= CEIL_MIN_ENDS and \
+                    len(set(rx)) >= CEIL_MIN_ENDS:
+                q = CEIL_Q * (n - 1)
+                lo = int(math.floor(q))
+                p10 = float(seg[lo] + (seg[min(lo + 1, n - 1)] - seg[lo]) * (q - lo))
+                p10 = max(p10, v)       # v exists: the cell has CEIL_MIN_ENDS distinct ends
+            jj = 0 if j is None else j
+            out[int(cell[s])] = (v, float(f[s + jj]), float(hop[s + jj]), float(seg[0]), p10)
+        return out
 
     def floors(self):
         """{cell: (floor, f, hop, floor_max, floor_p90)}, floor None without a pair."""
@@ -459,15 +669,18 @@ class HourCells:
         """The table rows, one per cell with a control point, in cell order.  Without a
         two-path floor, floor_mhz is None and f_mhz, hop_km come from the highest path;
         in a cell that holds only held-back (Es) paths, the floors are None and f_mhz,
-        hop_km 0."""
+        hop_km 0.  A cell with kept misses but no path carries ceilings alone: paths 0, the
+        floors NULL, its position the misses' bounces."""
         np = _np()
         fl = self.floors()
+        ce = self.ceilings()
         out = []
 
         def r4(x):
             return None if x is None else round(x, 4)
-        for c in np.nonzero(self.paths + self.es_paths)[0]:
-            x, y, z = self.v[:, c] if self.paths[c] else self.v_es[:, c]
+        for c in np.nonzero(self.paths + self.es_paths + self.misses)[0]:
+            x, y, z = self.v[:, c] if self.paths[c] else self.v_es[:, c] if self.es_paths[c] \
+                else self.v_miss[:, c]
             lat = round(math.degrees(math.atan2(z, math.hypot(x, y))), 1)
             lon = round(math.degrees(math.atan2(y, x)), 1)
             lon = -180.0 if lon >= 180.0 else lon
@@ -482,6 +695,11 @@ class HourCells:
                         "spots": int(self.spots[c]), "clamped": int(self.clamped[c]),
                         "es_paths": int(self.es_paths[c]), "lat": lat, "lon": lon,
                         "built_at_utc": int(built_at)})
+            cv, cf, ch, cmin, cp10 = ce.get(int(c), (None, 0.0, 0.0, None, None))
+            out[-1].update({"ceiling_mhz": r4(cv), "ceiling_min_mhz": r4(cmin),
+                            "ceiling_p10_mhz": r4(cp10), "ceil_f_mhz": round(float(cf), 6),
+                            "ceil_hop_km": round(float(ch), 1),
+                            "misses": int(self.misses[c])})
         return out
 
 
@@ -528,6 +746,167 @@ def path_sql(source, a, b):
             % (table, w, HF_MIN_HZ, HF_MAX_HZ, GOOD))
 
 
+def _band_sql(col):
+    """wspr_band_v in SQL, on a frequency in Hz."""
+    return ("multiIf(%(c)s < 2000000, 1, %(c)s < 4000000, 3, %(c)s < 6000000, 5, %(c)s < 8000000, "
+            "7, %(c)s < 11000000, 10, %(c)s < 14000000, 13, %(c)s < 15000000, 14, %(c)s < "
+            "19000000, 18, %(c)s < 22000000, 21, %(c)s < 25000000, 24, 28)" % {"c": col})
+
+
+# wsprdaemon.noise names bands in metres; the 'eu' variants share their band.
+NOISE_BANDS = (("160", 1), ("80", 3), ("80eu", 3), ("60", 5), ("60eu", 5), ("40", 7),
+               ("30", 10), ("22", 13), ("20", 14), ("17", 18), ("15", 21), ("12", 24),
+               ("10", 28))
+
+
+# The three reads behind the misses, one scan of each table per hour (miss_pairs joins them):
+#   heard  wspr.rx per (band, transmitter, receiver): the slots the receiver decoded the
+#          transmitter in, the ends' positions, kHz, and hashes of the callsigns (to match the
+#          other tables; cityHash64 of the upper-cased sign) and of the locators (independence);
+#   wd     wsprdaemon.spots per (band, transmitter, receiver): the slots, the same callsign hashes
+#          (wsprdaemon receivers' decodes that never reached WSPRnet still count as heard);
+#   noise  wsprdaemon.noise per (band, site): the slots a wsprdaemon receiver logged its noise in;
+#          its site hashes like a WSPRnet reporter's sign (2026-11-30: 79 of 90 sites match).
+# Each slot is one bit of a UInt32 (30 slots an hour).  Callsigns and sites stay in the queries.
+MISS_HEARD_DTYPE = [("tx_lat", "<f4"), ("tx_lon", "<f4"), ("rx_lat", "<f4"), ("rx_lon", "<f4"),
+                    ("khz", "<u4"), ("b", "u1"), ("mask", "<u4"), ("txk", "<u8"), ("rxk", "<u8"),
+                    ("txh", "<u8"), ("rxh", "<u8")]
+MISS_WD_DTYPE = [("b", "u1"), ("mask", "<u4"), ("txk", "<u8"), ("rxk", "<u8")]
+MISS_NOISE_DTYPE = [("b", "u1"), ("mask", "<u4"), ("rxk", "<u8")]
+
+
+def _slot_sql(a):
+    return "groupBitOr(bitShiftLeft(toUInt32(1), toUInt8(intDiv(toUInt32(time) - %d, %d))))" % (
+        int(a), SLOT_S)
+
+
+def miss_heard_sql(a, b):
+    """wspr.rx over [a, b), one hour, per (band, transmitter, receiver): MISS_HEARD_DTYPE."""
+    t = "time >= toDateTime(%d) AND time < toDateTime(%d)" % (int(a), int(b))
+    return ("/* iono_cells:miss_heard */ SELECT toFloat32(any(tx_lat)), toFloat32(any(tx_lon)), "
+            "toFloat32(any(rx_lat)), toFloat32(any(rx_lon)), "
+            "toUInt32(round(median(frequency) / 1000)), toUInt8(%s) AS b, %s, "
+            "cityHash64(upper(tx_sign)) AS txk, cityHash64(upper(rx_sign)) AS rxk, "
+            "cityHash64(upper(any(tx_loc))), cityHash64(upper(any(rx_loc))) FROM wspr.rx WHERE %s "
+            "AND frequency >= %d AND frequency <= %d AND %s GROUP BY b, txk, rxk FORMAT RowBinary"
+            % (_band_sql("frequency"), _slot_sql(a), t, HF_MIN_HZ, HF_MAX_HZ, GOOD))
+
+
+def miss_wd_sql(a, b):
+    """wsprdaemon.spots over [a, b) per (band, transmitter, receiver): MISS_WD_DTYPE."""
+    t = "time >= toDateTime(%d) AND time < toDateTime(%d)" % (int(a), int(b))
+    return ("/* iono_cells:miss_wd */ SELECT toUInt8(%s) AS b, %s, cityHash64(upper(tx_sign)) AS "
+            "txk, cityHash64(upper(rx_sign)) AS rxk FROM wsprdaemon.spots WHERE %s AND "
+            "frequency >= %d AND frequency <= %d GROUP BY b, txk, rxk FORMAT RowBinary"
+            % (_band_sql("frequency"), _slot_sql(a), t, HF_MIN_HZ, HF_MAX_HZ))
+
+
+def miss_noise_sql(a, b):
+    """wsprdaemon.noise over [a, b) per (band, site): MISS_NOISE_DTYPE."""
+    t = "time >= toDateTime(%d) AND time < toDateTime(%d)" % (int(a), int(b))
+    nb = "multiIf(" + ", ".join("band = '%s', %d" % x for x in NOISE_BANDS) + ", 0)"
+    return ("/* iono_cells:miss_noise */ SELECT toUInt8(%s) AS b, %s, cityHash64(upper(site)) AS "
+            "rxk FROM wsprdaemon.noise WHERE %s GROUP BY b, rxk HAVING b > 0 FORMAT RowBinary"
+            % (nb, _slot_sql(a), t))
+
+
+def _groups(*keys):
+    """Sort order and group starts of rows by the given key columns."""
+    np = _np()
+    order = np.lexsort(tuple(reversed(keys)))
+    ks = [k[order] for k in keys]
+    new = np.zeros(len(order), dtype=bool)
+    if len(order):
+        new[0] = True
+        for k in ks:
+            new[1:] |= k[1:] != k[:-1]
+    return order, np.nonzero(new)[0]
+
+
+def miss_pairs(heard, wd, noise):
+    """The three reads of one hour -> MISS_DTYPE rows: every pair of a transmitter on the air
+    (MISS_TX_MIN_RX receivers decoded it in a slot, on that band) and a receiver proven to listen
+    on that band (it decoded something there, or logged noise there), MIN_PATH_KM to
+    SINGLE_HOP_MAX_KM apart, with the slots it decoded the transmitter in and the slots it
+    missed it while proven to listen, by noise (n_noise) or by other spots (n_spot); rows with
+    neither stay out.  A receiver needs a position, so one that decoded nothing on any band that
+    hour drops out, noise or not."""
+    np = _np()
+    out = np.zeros(0, dtype=MISS_DTYPE)
+    if len(heard) == 0:
+        return out
+    bits = np.arange(30, dtype=np.uint32)
+    hb, htx, hrx, hm = heard["b"], heard["txk"], heard["rxk"], heard["mask"]
+    # transmitters on the air, per (band, tx): slots where >= MISS_TX_MIN_RX receivers decoded it
+    o, st = _groups(hb, htx)
+    per_slot = ((hm[o][:, None] >> bits) & 1).astype(np.int32)
+    cnt = np.add.reduceat(per_slot, st, axis=0)
+    tmask = ((cnt >= MISS_TX_MIN_RX).astype(np.uint32) << bits).sum(axis=1).astype(np.uint32)
+    # the transmitter's frequency: the median of its pairs' kHz; position: its first pair's
+    tx_b, tx_k = hb[o][st], htx[o][st]
+    en = np.r_[st[1:], len(o)]
+    khz = np.empty(len(st), dtype=np.uint32)
+    k_sorted = heard["khz"][o]
+    for g, (s0, e0) in enumerate(zip(st.tolist(), en.tolist())):
+        khz[g] = int(np.sort(k_sorted[s0:e0])[(e0 - s0 - 1) // 2])
+    first = o[st]
+    tx_lat, tx_lon = heard["tx_lat"][first], heard["tx_lon"][first]
+    tx_h = heard["txh"][first]
+    # receivers: position from their first row on any band; per (band, rx) the slots decoded
+    ro, rst = _groups(hrx)
+    rx_pos = {int(k): int(i) for k, i in zip(hrx[ro][rst].tolist(), ro[rst].tolist())}
+    o2, st2 = _groups(hb, hrx)
+    smask = np.bitwise_or.reduceat(hm[o2], st2) if len(o2) else np.zeros(0, dtype=np.uint32)
+    lis = {}
+    for b_, r_, m_ in zip(hb[o2][st2].tolist(), hrx[o2][st2].tolist(), smask.tolist()):
+        lis[(b_, r_)] = [m_, 0]
+    for b_, r_, m_ in zip(noise["b"].tolist(), noise["rxk"].tolist(), noise["mask"].tolist()):
+        if r_ in rx_pos:
+            lis.setdefault((b_, r_), [0, 0])[1] |= m_
+    # heard pairs: WSPRnet's decodes and wsprdaemon's own
+    hmask = {}
+    for b_, t_, r_, m_ in zip(hb.tolist(), htx.tolist(), hrx.tolist(), hm.tolist()):
+        hmask[(b_, t_, r_)] = m_
+    for b_, t_, r_, m_ in zip(wd["b"].tolist(), wd["txk"].tolist(), wd["rxk"].tolist(),
+                              wd["mask"].tolist()):
+        hmask[(b_, t_, r_)] = hmask.get((b_, t_, r_), 0) | m_
+    parts = []
+    for band in sorted(set(tx_b.tolist())):
+        ti = np.nonzero((tx_b == band) & (tmask != 0))[0]
+        lr = [(r_, v) for (b_, r_), v in lis.items() if b_ == band]
+        if not len(ti) or not lr:
+            continue
+        rk = np.array([r_ for r_, _ in lr], dtype=np.uint64)
+        rs = np.array([v[0] for _, v in lr], dtype=np.uint32)
+        rn = np.array([v[1] for _, v in lr], dtype=np.uint32)
+        ri = np.array([rx_pos[int(r_)] for r_ in rk.tolist()])
+        rla, rlo = heard["rx_lat"][ri], heard["rx_lon"][ri]
+        T, R = np.meshgrid(ti, np.arange(len(rk)), indexing="ij")
+        T, R = T.ravel(), R.ravel()
+        d = gc_dist_km_v(tx_lat[T], tx_lon[T], rla[R], rlo[R])
+        keep = (d >= MIN_PATH_KM) & (d <= SINGLE_HOP_MAX_KM) & (tx_k[T] != rk[R])
+        T, R = T[keep], R[keep]
+        if not len(T):
+            continue
+        h = np.array([hmask.get((band, t_, r_), 0) for t_, r_ in
+                      zip(tx_k[T].tolist(), rk[R].tolist())], dtype=np.uint32)
+        tm = tmask[T]
+        n_hit = np.bitwise_count(h)
+        n_noise = np.bitwise_count(tm & rn[R] & ~h)
+        n_spot = np.bitwise_count(tm & rs[R] & ~h)
+        sel = (n_hit > 0) | (n_noise > 0) | (n_spot > 0)
+        rows = np.zeros(int(sel.sum()), dtype=MISS_DTYPE)
+        T, R = T[sel], R[sel]
+        rows["tx_lat"], rows["tx_lon"] = tx_lat[T], tx_lon[T]
+        rows["rx_lat"], rows["rx_lon"] = rla[R], rlo[R]
+        rows["khz"] = khz[T]
+        rows["n_hit"], rows["n_noise"], rows["n_spot"] = n_hit[sel], n_noise[sel], n_spot[sel]
+        rows["txh"] = tx_h[T]
+        rows["rxh"] = heard["rxh"][ri[R]]
+        parts.append(rows)
+    return np.concatenate(parts) if parts else out
+
+
 def summary_sql(source, a, b):
     """Per hour of [a, b): every spot of the source's modes on HF or at frequency 0, and how
     many of them are bad (GOOD fails)."""
@@ -569,11 +948,11 @@ class SourceCh:
         return self.ch._post(sql, None, consume)
 
 
-def chunks_of(blocks, chunk_paths=CHUNK_PATHS):
-    """Byte blocks of RowBinary path rows -> PATH_DTYPE record arrays of up to chunk_paths
-    rows.  Raises IonoCellsError when the bytes do not end on a whole row."""
+def chunks_of(blocks, chunk_paths=CHUNK_PATHS, dtype=PATH_DTYPE):
+    """Byte blocks of RowBinary rows -> record arrays (PATH_DTYPE, or MISS_DTYPE) of up to
+    chunk_paths rows.  Raises IonoCellsError when the bytes do not end on a whole row."""
     np = _np()
-    dt = np.dtype(PATH_DTYPE)
+    dt = np.dtype(dtype)
     size = dt.itemsize * chunk_paths
     buf = bytearray()
     for b in blocks:
@@ -648,6 +1027,33 @@ def plan_hours(now, since=None):
     return sorted(hours), until
 
 
+# Columns added after the tables first went live (2026-12-01, ceilings).  They sit last in the
+# schemas, so ALTER TABLE ... ADD COLUMN, which appends, gives a live table the same column
+# order as a fresh CREATE; REPLACE PARTITION from the stage needs the same structure.
+ADDED_COLUMNS = {
+    CELL_TABLE: ("ceiling_mhz", "ceiling_min_mhz", "ceiling_p10_mhz", "ceil_f_mhz",
+                 "ceil_hop_km", "misses"),
+    SOURCE_TABLE: ("miss_pairs", "miss_kept"),
+}
+
+
+def migrate_sql(table):
+    """ALTER TABLE statements that bring an older live table up to the schema: each added
+    column, IF NOT EXISTS, with its type's default for the rows already there (NULL for the
+    ceilings, 0 for the counts: no ceiling known).  Metadata only: no part gets rewritten."""
+    types = dict(publish.SCHEMAS[table])
+    return ["ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS `%s` %s" % (DATABASE, table, c, types[c])
+            for c in ADDED_COLUMNS[table]]
+
+
+def migrate(ch):
+    """Run migrate_sql for both tables on one host, where they exist."""
+    for table in (CELL_TABLE, SOURCE_TABLE):
+        if _exists(ch, table):
+            for sql in migrate_sql(table):
+                ch.run(sql)
+
+
 def _exists(ch, table):
     return ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() == "1"
 
@@ -681,10 +1087,26 @@ def read_stored(ch, table, day, hours):
     return [r for r in rows if int(r["hour_utc"]) in hours]
 
 
+def read_misses(src, hour):
+    """The pair rows of one hour (miss_pairs over its three reads), as MISS_DTYPE."""
+    np = _np()
+
+    def read(sql, dtype):
+        parts = list(chunks_of(src.stream(sql), 1 << 30, dtype))
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=dtype)
+    a, b = hour, hour + 3600
+    return miss_pairs(read(miss_heard_sql(a, b), MISS_HEARD_DTYPE),
+                      read(miss_wd_sql(a, b), MISS_WD_DTYPE),
+                      read(miss_noise_sql(a, b), MISS_NOISE_DTYPE))
+
+
 def build_hour(src, source, hour, heights, chunk_paths=CHUNK_PATHS):
-    """HourCells of one source and hour."""
+    """HourCells of one source and hour; for CEIL_SOURCE, with its ceilings."""
     blocks = src.stream(path_sql(source, hour, hour + 3600))
-    return cells_for_hour(chunks_of(blocks, chunk_paths), heights)
+    acc = cells_for_hour(chunks_of(blocks, chunk_paths), heights)
+    if source == CEIL_SOURCE:
+        acc.add_misses(*miss_points(read_misses(src, hour), heights, hour))
+    return acc
 
 
 def source_row(hour, source, summary, counts, built_at):
@@ -694,7 +1116,9 @@ def source_row(hour, source, summary, counts, built_at):
             "paths_kept": int(counts["paths"] - counts["short"] - counts["long"]
                               - counts["es"]),
             "paths_short": int(counts["short"]), "paths_long": int(counts["long"]),
-            "paths_es": int(counts["es"]), "built_at_utc": int(built_at)}
+            "paths_es": int(counts["es"]), "built_at_utc": int(built_at),
+            "miss_pairs": int(counts.get("miss_pairs", 0)),
+            "miss_kept": int(counts.get("miss_kept", 0))}
 
 
 def build_hours(src, hours, heights, built_at, sources=SOURCES, out=print, clock=None,
@@ -713,7 +1137,8 @@ def build_hours(src, hours, heights, built_at, sources=SOURCES, out=print, clock
                              chunk_paths)
             rows = acc.rows(h, source, built_at)
             cells += rows
-            srows.append(source_row(h, source, summary.get(h, (0, 0)), acc.counts, built_at))
+            srows.append(source_row(h, source, summary.get(h, (0, 0)),
+                                    dict(acc.counts, **acc.miss_counts), built_at))
             n_cells += len(rows)
             n_paths += acc.counts["paths"]
         out("%s %s: %d h, %d paths, %d cell-hours, %.1f s" % (
@@ -746,6 +1171,12 @@ def run(src, hosts, user, password, now=None, since=None, sources=SOURCES,
     rebuild = set(hours)
     live = []
     for host, ch in chs:      # an hour a host lacks is rebuilt, not left empty
+        try:
+            if not dry_run:
+                migrate(ch)
+        except Exception as e:
+            host_failed(host, ch, "migrate", e)
+            continue
         try:
             have = stored_hours(ch, days[0], days[-1] + 86400)
         except Exception as e:

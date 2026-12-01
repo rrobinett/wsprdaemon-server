@@ -510,12 +510,18 @@ def test_the_tables_carry_the_contract_and_nothing_that_identifies():
         ("floor_max_mhz", "Nullable(Float32)"), ("floor_p90_mhz", "Nullable(Float32)"),
         ("f_mhz", "Float32"), ("hop_km", "Float32"), ("paths", "UInt32"), ("spots", "UInt32"),
         ("clamped", "UInt32"), ("es_paths", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
-        ("built_at_utc", "DateTime('UTC')")]
+        ("built_at_utc", "DateTime('UTC')"), ("ceiling_mhz", "Nullable(Float32)"),
+        ("ceiling_min_mhz", "Nullable(Float32)"), ("ceiling_p10_mhz", "Nullable(Float32)"),
+        ("ceil_f_mhz", "Float32"), ("ceil_hop_km", "Float32"), ("misses", "UInt32")]
     assert publish.SCHEMAS["iono_source_hourly"] == [
         ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
         ("spots", "UInt32"), ("spots_bad", "UInt32"), ("paths", "UInt32"),
         ("paths_kept", "UInt32"), ("paths_short", "UInt32"), ("paths_long", "UInt32"),
-        ("paths_es", "UInt32"), ("built_at_utc", "DateTime('UTC')")]
+        ("paths_es", "UInt32"), ("built_at_utc", "DateTime('UTC')"), ("miss_pairs", "UInt32"),
+        ("miss_kept", "UInt32")]
+    # the added columns sit last, in the order migrate adds them
+    for t, cols in ic.ADDED_COLUMNS.items():
+        assert [c for c, _ in publish.SCHEMAS[t]][-len(cols):] == list(cols)
     for t in ("iono_cell_hourly", "iono_source_hourly"):
         names = " ".join(c for c, _ in publish.SCHEMAS[t])
         assert not re.search(r"sign|call|loc|tx_|rx_|grid", names)
@@ -531,6 +537,13 @@ def test_the_tables_carry_the_contract_and_nothing_that_identifies():
     sel = ic.path_sql("psk", DAY, DAY + H).split(" FROM ")[0]
     bare = sel.replace("cityHash64(upper(tx_loc))", "").replace("cityHash64(upper(rx_loc))", "")
     assert "sign" not in sel and "_loc" not in bare and "AS txh" in sel
+    # the miss reads return positions, kHz, slot masks and hashes: no sign, no locator, no site
+    for sql in (ic.miss_heard_sql(DAY, DAY + H), ic.miss_wd_sql(DAY, DAY + H),
+                ic.miss_noise_sql(DAY, DAY + H)):
+        sel = sql.split(" FROM ")[0]
+        bare = re.sub(r"cityHash64\(upper\((any\()?(tx_sign|rx_sign|tx_loc|rx_loc|site)\)?\)\)",
+                      "", sel)
+        assert not re.search(r"sign|_loc|site", bare), bare
 
 
 def test_queries_filter_on_time_first_modes_and_hf():
@@ -548,6 +561,13 @@ def test_queries_filter_on_time_first_modes_and_hf():
         assert m not in p
     w = ic.path_sql("wspr", DAY, DAY + H)
     assert "FROM wspr.rx" in w and "mode" not in w
+    t = "time >= toDateTime(%d) AND time < toDateTime(%d)" % (DAY, DAY + H)
+    for table, f in (("wspr.rx", ic.miss_heard_sql), ("wsprdaemon.spots", ic.miss_wd_sql),
+                     ("wsprdaemon.noise", ic.miss_noise_sql)):
+        m = f(DAY, DAY + H)
+        # one scan of each table: a single FROM, time first
+        assert m.count(" FROM ") == 1 and ("FROM %s WHERE %s" % (table, t)) in m
+        assert "FINAL" not in m
 
 
 def test_public_web_may_read_the_tables():
@@ -701,12 +721,29 @@ class _ChdbCh(_ChdbSrc):
         return ""
 
 
+# wsprdaemon's own tables, as on wd30 (SHOW CREATE TABLE, 2026-12-01), without codecs and TTL;
+# spots carries only the columns the miss query reads, and what makes a row.
+WD_SPOTS_DDL = (
+    "CREATE TABLE wsprdaemon.spots (`time` DateTime, `band` Int16, "
+    "`rx_sign` LowCardinality(String), `rx_loc` LowCardinality(String), "
+    "`tx_sign` LowCardinality(String), `tx_loc` LowCardinality(String), `frequency` UInt64, "
+    "`snr` Int8, `rx_id` LowCardinality(String)) ENGINE = ReplacingMergeTree "
+    "PARTITION BY toYYYYMM(time) ORDER BY (rx_sign, tx_sign, band, rx_id, time)")
+WD_NOISE_DDL = (
+    "CREATE TABLE wsprdaemon.noise (`time` DateTime, `site` LowCardinality(String), "
+    "`receiver` LowCardinality(String), `rx_loc` LowCardinality(String), "
+    "`band` LowCardinality(String), `rms_level` Float32, `c2_level` Float32, `ov` Int32, "
+    "`ingested_at` DateTime DEFAULT toDateTime(0)) ENGINE = ReplacingMergeTree "
+    "PARTITION BY toYYYYMM(time) ORDER BY (site, band, receiver, time)")
+
+
 def _chdb():
     chdb_session = pytest.importorskip("chdb.session")
     s = chdb_session.Session()
-    for db in ("pskreporter", "wspr", "sigmondb_public"):
+    for db in ("pskreporter", "wspr", "sigmondb_public", "wsprdaemon"):
         s.query("CREATE DATABASE IF NOT EXISTS %s" % db)
-    for t, ddl in (("pskreporter.rx", PSK_DDL), ("wspr.rx", WSPR_DDL)):
+    for t, ddl in (("pskreporter.rx", PSK_DDL), ("wspr.rx", WSPR_DDL),
+                   ("wsprdaemon.spots", WD_SPOTS_DDL), ("wsprdaemon.noise", WD_NOISE_DDL)):
         s.query("DROP TABLE IF EXISTS %s" % t)
         s.query(ddl)
     for t in ("iono_cell_hourly", "iono_source_hourly", "iono_model_hourly"):
@@ -877,7 +914,7 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
     assert not any(c in dump for c in CALLS + LOCS + ("JO50", "EM11", "EN53", "W0AB"))
     # retention: a day past 365 goes
     s.query("INSERT INTO sigmondb_public.iono_cell_hourly VALUES (%d, 'psk', 0, 0, NULL, 1, 1, "
-            "1, 1, 1, 1, 0, 0, 0, 0, 0)" % (DAY - 400 * D))
+            "1, 1, 1, 1, 0, 0, 0, 0, 0, NULL, NULL, NULL, 0, 0, 0)" % (DAY - 400 * D))
     publish.replace_days(ch, "iono_cell_hourly", [], [], now=NOW,
                          schema=publish.SCHEMAS["iono_cell_hourly"])
     assert q("SELECT count() FROM sigmondb_public.iono_cell_hourly WHERE hour_utc < %d"
@@ -912,3 +949,349 @@ def test_a_failed_source_read_writes_nothing_for_that_day(monkeypatch):
     assert [f[:2] for f in fails] == [("source", "2026-11-30"), ("source", "2026-12-01")]
     assert all("pw-x" not in f[2] for f in fails)
     assert not any(s.startswith(("INSERT", "ALTER", "CREATE", "DROP")) for s in host.log)
+
+
+# --- ceilings (WSPR misses) ------------------------------------------------------------------
+
+NIGHT = DAY + 4 * H            # 04Z on 1 Dec: night over the Americas
+EAST_US = (38.0, -80.0)        # the sun ~150 deg from overhead at 04Z
+
+
+def _meridian(d_km, at):
+    """Two ends d_km apart along at's meridian, the midpoint at `at`."""
+    half = d_km / ic.R_E * 180 / math.pi / 2
+    return (at[0] - half, at[1]), (at[0] + half, at[1])
+
+
+def _miss(d_km, f_khz=14097, at=EAST_US, tx=1, rx=2, n_hit=0, n_noise=1, n_spot=0):
+    a, b = _meridian(d_km, at)
+    return (a[0], a[1], b[0], b[1], f_khz, n_hit, n_noise, n_spot, tx, rx)
+
+
+def _marr(*rows):
+    return np.array(list(rows), dtype=ic.MISS_DTYPE)
+
+
+def _kept(*rows, hour=NIGHT, h=300.0):
+    pts, counts = ic.miss_points(_marr(*rows), np.full(ic.N_CELLS, h), hour)
+    return pts, counts
+
+
+def test_the_sun_s_zenith_and_the_band_rule():
+    # 21 Dec 2026, 12:00Z: the sun stands over about 23.4 S, near the Greenwich meridian
+    t = 1_797_854_400
+    assert datetime.fromtimestamp(t, timezone.utc).strftime("%m-%d %H") == "12-21 12"
+    z = ic.solar_zenith_v(np.array([t, t]), np.array([-23.43, 66.57]), np.array([-0.4, -0.4]))
+    assert z[0] < 0.5 and z[1] == pytest.approx(90.0, abs=0.6)
+    assert ic.ceil_min_mhz_v([0.0, 49.99, 50.0, 89.99, 90.0, 150.0]).tolist() == [
+        24.0, 24.0, 18.0, 18.0, 10.0, 10.0]
+
+
+def test_a_miss_without_proof_of_listening_never_makes_a_ceiling():
+    # mutation-style: every row passes every other rule; only the proof varies
+    good = dict(n_hit=0)
+    rows = [_miss(1500.0 + 10 * k, tx=k, rx=100 + k, n_noise=0, n_spot=sp, **good)
+            for k, sp in enumerate([0, 1, 2] * 10)]
+    pts, counts = _kept(*rows)
+    assert len(pts["cell"]) == 0 and counts == {"miss_pairs": 0, "miss_kept": 0}
+    acc = ic.HourCells()
+    acc.add_misses(pts, counts)
+    assert acc.ceilings() == {} and acc.rows(NIGHT, "wspr", NOW) == []
+    # the same rows with proof: one noise slot, or three spot slots, each make a miss count
+    for proof in (dict(n_noise=1, n_spot=0), dict(n_noise=0, n_spot=3),
+                  dict(n_noise=5, n_spot=5)):
+        rows = [_miss(1500.0 + 10 * k, tx=k, rx=100 + k, **proof) for k in range(30)]
+        pts, counts = _kept(*rows)
+        assert counts == {"miss_pairs": 30, "miss_kept": 30}
+    # thresholds lowered to nothing would let them through: the rule, not the data, held
+    rows = [_miss(1500.0 + 10 * k, tx=k, rx=100 + k, n_noise=0, n_spot=2) for k in range(30)]
+    assert _kept(*rows)[1]["miss_kept"] == 0
+    old = ic.MISS_MIN_SPOT_SLOTS
+    try:
+        ic.MISS_MIN_SPOT_SLOTS = 2
+        assert _kept(*rows)[1]["miss_kept"] == 30
+    finally:
+        ic.MISS_MIN_SPOT_SLOTS = old
+
+
+def test_a_pair_heard_in_any_slot_makes_no_ceiling():
+    rows = [_miss(1500.0, tx=k, rx=100 + k, n_hit=1, n_noise=9) for k in range(30)]
+    pts, counts = _kept(*rows)
+    assert len(pts["cell"]) == 0 and counts["miss_pairs"] == 0
+
+
+def test_misses_must_be_one_hop_above_the_horizon():
+    rows = [_miss(999.0), _miss(1001.0, tx=3, rx=4), _miss(3499.0, tx=5, rx=6),
+            _miss(3501.0, tx=7, rx=8), _miss(6000.0, tx=9, rx=10)]
+    pts, counts = _kept(*rows)
+    assert counts["miss_pairs"] == 2 and sorted(np.round(pts["hop"]).tolist()) == [1001, 3499]
+    # at 150 km a 3,400 km hop has no ray above the horizon: clamped, so no ceiling
+    pts, counts = _kept(_miss(3400.0), h=150.0)
+    assert counts == {"miss_pairs": 1, "miss_kept": 0}
+
+
+def test_the_skip_zone_a_miss_longer_than_a_heard_path_on_its_band_does_not_count():
+    heard = _miss(1800.0, tx=50, rx=51, n_hit=2, n_noise=0)
+    short, long_ = _miss(1500.0, tx=1, rx=2), _miss(2100.0, tx=3, rx=4)
+    pts, counts = _kept(heard, short, long_)
+    assert counts == {"miss_pairs": 2, "miss_kept": 1}
+    assert pts["hop"].round().tolist() == [1500.0]
+    # a path heard on another band does not shield the band's misses
+    other = _miss(1200.0, f_khz=10140, tx=50, rx=51, n_hit=2, n_noise=0)
+    assert _kept(other, short, long_)[1]["miss_kept"] == 2
+    # nor does one heard in another cell
+    far = _miss(1200.0, at=(20.0, -150.0), tx=50, rx=51, n_hit=2, n_noise=0)
+    assert _kept(far, short, long_)[1]["miss_kept"] == 2
+
+
+def test_the_band_rule_by_day_and_by_night():
+    noon = DAY + 17 * H          # 17Z: the sun ~60 deg from overhead over the eastern US
+    z = ic.solar_zenith_v(np.array([noon + 1800.0]), np.array([EAST_US[0]]),
+                          np.array([EAST_US[1]]))[0]
+    assert 50 < z < 90
+    rows = [_miss(1500.0, f_khz=f, tx=k, rx=100 + k)
+            for k, f in enumerate((7040, 10140, 14097, 18106, 21096, 28126))]
+    day = sorted(_kept(*rows, hour=noon)[0]["f"].tolist())
+    night = sorted(_kept(*rows, hour=NIGHT)[0]["f"].tolist())
+    assert day == [18.106, 21.096, 28.126]
+    assert night == [10.14, 14.097, 18.106, 21.096, 28.126]
+
+
+def test_ends_ceiling_walk_and_the_p10_threshold():
+    assert ic.ends_ceiling([1.0, 2.0, 3.0], [1, 1, 1], [1, 2, 3]) == (None, None)
+    assert ic.ends_ceiling([1.0, 2.0, 3.0, 4.0], [1, 2, 3, 3], [1, 1, 2, 3]) == (4.0, 3)
+    assert ic.ends_ceiling([1.0, 2.0, 3.0], [1, 2, 3], [4, 5, 6]) == (3.0, 2)
+    for n in (2, 19, 20, 31):
+        rows = [_miss(1100.0 + 60 * k, f_khz=21096, tx=k % 7, rx=100 + k % 5)
+                for k in range(n)]
+        pts, counts = _kept(*rows)
+        assert counts["miss_kept"] == n
+        acc = ic.HourCells()
+        acc.add_misses(pts, counts)
+        (row,) = acc.rows(NIGHT, "wspr", NOW)
+        c = np.sort(pts["ceiling"])
+        assert row["misses"] == n and row["paths"] == 0 and row["floor_mhz"] is None
+        assert row["ceiling_min_mhz"] == round(float(c[0]), 4)
+        if n < 3:
+            assert row["ceiling_mhz"] is None
+        else:
+            assert row["ceiling_mhz"] == round(float(c[2]), 4)
+            assert row["ceil_hop_km"] == pytest.approx(1100.0 + 60 * (n - 1) - 60 * 2, abs=0.2)
+        if n < 20:
+            assert row["ceiling_p10_mhz"] is None
+        else:
+            # the 10th percentile, raised to the strict ceiling where that sits higher
+            assert row["ceiling_p10_mhz"] == pytest.approx(
+                max(float(np.percentile(c, 10)), float(c[2])), abs=1e-4)
+        # the row sits at the misses' bounces, in the eastern US cell
+        assert ic.cell_of(row["lat"], row["lon"]) == ic.cell_of(*EAST_US)
+
+
+def test_a_cell_with_floors_and_ceilings_and_psk_without():
+    hours = np.full(ic.N_CELLS, 300.0)
+    floors = []
+    for k in range(6):
+        a, b = _meridian(1500.0, (37.0, -88.0))
+        floors.append((a[0], a[1], b[0], b[1], 7040, 1, k, 10 + k))
+    acc = ic.cells_for_hour([_arr(*floors)], hours)
+    rows = [_miss(1200.0 + 10 * k, f_khz=14097, at=(38.0, -88.0), tx=20 + k, rx=40 + k)
+            for k in range(25)]
+    acc.add_misses(*ic.miss_points(_marr(*rows), hours, NIGHT))
+    (row,) = acc.rows(NIGHT, "wspr", NOW)
+    assert row["paths"] == 6 and row["misses"] == 25
+    assert row["floor_p90_mhz"] < min(row["ceiling_p10_mhz"], row["ceiling_mhz"])
+    srow = ic.source_row(NIGHT, "wspr", (6, 0), dict(acc.counts, **acc.miss_counts), NOW)
+    assert (srow["miss_pairs"], srow["miss_kept"]) == (25, 25)
+    psk = ic.cells_for_hour([_arr(floors[0])], hours)
+    (prow,) = psk.rows(NIGHT, "psk", NOW)
+    assert prow["ceiling_mhz"] is None and prow["ceiling_p10_mhz"] is None
+    assert prow["misses"] == 0 and prow["ceil_f_mhz"] == 0.0
+    assert ic.source_row(NIGHT, "psk", (1, 0), psk.counts, NOW)["miss_pairs"] == 0
+
+
+def _wd_spot(t, tx, rx, freq=14097050):
+    return "('%s', 14, '%s', 'XX00', '%s', 'XX00', %d, -10, 'KIWI_0')" % (_ts(t), rx, tx, freq)
+
+
+def _noise(t, site, band="20"):
+    return "('%s', '%s', 'KIWI_0', 'XX00', '%s', -120, -70, 0, 0)" % (_ts(t), site, band)
+
+
+def test_chdb_miss_query_proof_of_listening_and_the_heard_slots():
+    s = _chdb()
+    h = NIGHT
+    t1, t2, t3 = h + 120, h + 240, h + 360
+    TXP, NEAR1, NEAR2 = (38.0, -90.0), (38.0, -88.0), (38.0, -89.0)
+    A, B, C, D, E, F = (40.0, -75.0), (40.0, -74.0), (41.0, -75.0), (39.0, -75.0), \
+        (42.0, -76.0), (39.0, -76.0)
+    rows = []
+    # the transmitter K0TX: on the air in slots 1-3 (two receivers each)
+    for t in (t1, t2, t3):
+        rows += [_wspr(t, tx="K0TX", rx="W9NEAR", tx_ll=TXP, rx_ll=NEAR1, tx_loc="EM18",
+                       rx_loc="EM28"),
+                 _wspr(t, tx="K0TX", rx="W9NEAR2", tx_ll=TXP, rx_ll=NEAR2, tx_loc="EM18",
+                       rx_loc="EM28")]
+    # RXA heard others in slots 1-3: spot proof, 3 slots
+    # RXB heard others in slots 1-2 only: 2 slots, not enough alone
+    # RXC decoded nothing but logged noise on 20 m in slot 2: noise proof
+    # RXD logged noise on 40 m only: no proof on 20 m
+    # RXE logged noise in slots 1-3 and heard K0TX in slot 3 (on wsprdaemon.spots only):
+    # heard, so never a miss
+    # RXF heard others in slots 4-6, when K0TX was silent: no overlap
+    for t in (t1, t2, t3):
+        rows.append(_wspr(t, tx="G0OTH", rx="RXA", tx_ll=(51.0, 0.0), rx_ll=A, tx_loc="IO91",
+                          rx_loc="FN20"))
+    for t in (t1, t2):
+        rows.append(_wspr(t, tx="G0OTH", rx="RXB", tx_ll=(51.0, 0.0), rx_ll=B, tx_loc="IO91",
+                          rx_loc="FN20"))
+    for rx, ll in (("RXC", C), ("RXD", D), ("RXE", E)):   # positions from a spot on 30 m
+        rows.append(_wspr(h + 1200, tx="G0OTH", rx=rx, tx_ll=(51.0, 0.0), rx_ll=ll,
+                          tx_loc="IO91", rx_loc="FN21", freq=10140100, band=10))
+    for t in (h + 480, h + 600, h + 720):
+        rows.append(_wspr(t, tx="G0OTH", rx="RXF", tx_ll=(51.0, 0.0), rx_ll=F, tx_loc="IO91",
+                          rx_loc="FN29"))
+    s.query("INSERT INTO wspr.rx VALUES " + ", ".join(rows))
+    s.query("INSERT INTO wsprdaemon.noise VALUES " + ", ".join([
+        _noise(t2, "rxc"), _noise(t1, "RXD", "40"), _noise(t2, "RXD", "40"),
+        _noise(h - 120, "RXC"), _noise(h + H, "RXC"),        # outside the hour: ignored
+        _noise(t1, "RXE"), _noise(t2, "RXE"), _noise(t3, "RXE")]))
+    s.query("INSERT INTO wsprdaemon.spots VALUES " + _wd_spot(t3, "K0TX", "RXE"))
+    got = ic.read_misses(_ChdbSrc(s), h)
+    rb = b"".join(s.query(f(h, h + H), "RowBinary").bytes()
+                  for f in (ic.miss_heard_sql, ic.miss_wd_sql, ic.miss_noise_sql))
+    by_rx = {}
+    for r in got:
+        d = ic.gc_dist_km(TXP, (float(r["rx_lat"]), float(r["rx_lon"])))
+        by_rx[round(float(r["rx_lat"]), 1), round(float(r["rx_lon"]), 1)] = (
+            int(r["n_hit"]), int(r["n_noise"]), int(r["n_spot"]), int(r["khz"]), round(d))
+    assert by_rx[A][:3] == (0, 0, 3) and by_rx[A][3] == 14097
+    assert by_rx[B][:3] == (0, 0, 2)
+    assert by_rx[C][:3] == (0, 1, 0)        # noise in slot 2 (site names compare in upper case)
+    assert by_rx[E][:3] == (1, 2, 0)        # heard in slot 3: missed in 1-2, but heard
+    assert D not in by_rx and F not in by_rx
+    assert NEAR1 not in by_rx and NEAR2 not in by_rx     # under 900 km
+    pts, counts = ic.miss_points(got, np.full(ic.N_CELLS, 300.0), h)
+    assert counts["miss_pairs"] == 2       # A (3 spot slots) and C (1 noise slot); B too few
+    # no callsign, locator or site in what the query returns
+    assert not any(c.encode() in rb for c in ("K0TX", "RXA", "RXC", "EM18", "FN20", "rxc"))
+
+
+def test_miss_pairs_matches_one_slow_reference():
+    # random hours of decodes, wsprdaemon decodes and noise; the vectorised pairing must equal a
+    # plain loop over every (band, transmitter, receiver) written from the rules
+    rng = random.Random(7)
+    txs = [(rng.uniform(30, 55), rng.uniform(-100, -70), k) for k in range(12)]
+    rxs = [(rng.uniform(30, 55), rng.uniform(-100, -70), 100 + k) for k in range(14)]
+    heard, wd, noise = [], [], []
+    for band, khz in ((7, 7040), (14, 14097)):
+        for t in txs:
+            for r in rxs:
+                if rng.random() < 0.3:
+                    heard.append((t[0], t[1], r[0], r[1], khz, band, rng.getrandbits(30),
+                                  t[2], r[2], 1000 + t[2], 2000 + r[2]))
+                elif rng.random() < 0.05:
+                    wd.append((band, rng.getrandbits(30), t[2], r[2]))
+        for r in rxs[:5]:
+            noise.append((band, rng.getrandbits(30), r[2]))
+    noise.append((14, 0b111, 999))        # a site with no position: dropped
+    H_ = np.array(heard, dtype=ic.MISS_HEARD_DTYPE)
+    got = ic.miss_pairs(H_, np.array(wd, dtype=ic.MISS_WD_DTYPE),
+                        np.array(noise, dtype=ic.MISS_NOISE_DTYPE))
+    pos = {}
+    for r in heard:
+        pos.setdefault(("t", r[7]), (r[0], r[1]))
+        pos.setdefault(("r", r[8]), (r[2], r[3]))
+    want = set()
+    for band in (7, 14):
+        hm = {}
+        for r in heard:
+            if r[5] == band:
+                hm[(r[7], r[8])] = hm.get((r[7], r[8]), 0) | r[6]
+        for w in wd:
+            if w[0] == band:
+                hm[(w[2], w[3])] = hm.get((w[2], w[3]), 0) | w[1]
+        on = {}
+        for t in {r[7] for r in heard if r[5] == band}:
+            m = 0
+            for k in range(30):
+                if sum(1 for r in heard if r[5] == band and r[7] == t and (r[6] >> k) & 1) >= 2:
+                    m |= 1 << k
+            on[t] = m
+        dec = {}
+        for r in heard:
+            if r[5] == band:
+                dec[r[8]] = dec.get(r[8], 0) | r[6]
+        nz = {}
+        for n in noise:
+            if n[0] == band and ("r", n[2]) in pos:
+                nz[n[2]] = nz.get(n[2], 0) | n[1]
+        for t, tm in on.items():
+            if not tm:
+                continue
+            for r in set(dec) | set(nz):
+                d = ic.gc_dist_km(pos[("t", t)], pos[("r", r)])
+                if t == r or not (ic.MIN_PATH_KM <= d <= ic.SINGLE_HOP_MAX_KM):
+                    continue
+                h = hm.get((t, r), 0)
+                nh = bin(h).count("1")
+                nn = bin(tm & nz.get(r, 0) & ~h & 0xFFFFFFFF).count("1")
+                ns = bin(tm & dec.get(r, 0) & ~h & 0xFFFFFFFF).count("1")
+                if nh or nn or ns:
+                    want.add((round(pos[("t", t)][0], 3), round(pos[("r", r)][0], 3), nh, nn, ns))
+    have = {(round(float(r["tx_lat"]), 3), round(float(r["rx_lat"]), 3), int(r["n_hit"]),
+             int(r["n_noise"]), int(r["n_spot"])) for r in got}
+    assert len(want) > 50 and have == want
+
+
+def test_migrate_adds_the_columns_to_a_live_table_and_replace_days_still_swaps():
+    s = _chdb()
+    ch = _ChdbCh(s)
+    old_cells = [c for c in publish.SCHEMAS["iono_cell_hourly"]
+                 if c[0] not in ic.ADDED_COLUMNS["iono_cell_hourly"]]
+    old_src = [c for c in publish.SCHEMAS["iono_source_hourly"]
+               if c[0] not in ic.ADDED_COLUMNS["iono_source_hourly"]]
+    for t, sch in (("iono_cell_hourly", old_cells), ("iono_source_hourly", old_src)):
+        s.query(publish._history_create_sql(t, t, sch))
+    s.query("INSERT INTO sigmondb_public.iono_cell_hourly VALUES (%d, 'wspr', 37.5, -87.5, 3, "
+            "4, 3.5, 7.04, 1500, 6, 6, 0, 0, 37.6, -87.4, %d)" % (DAY, NOW))
+    s.query("INSERT INTO sigmondb_public.iono_source_hourly VALUES (%d, 'wspr', 6, 0, 6, 6, 0, "
+            "0, 0, %d)" % (DAY, NOW))
+    for _ in range(2):          # IF NOT EXISTS: a second run changes nothing
+        ic.migrate(ch)
+    q = lambda sql: str(s.query(sql, "TSV")).strip()   # noqa: E731
+    assert q("SELECT ceiling_mhz IS NULL, ceiling_p10_mhz IS NULL, ceil_f_mhz, misses FROM "
+             "sigmondb_public.iono_cell_hourly") == "1\t1\t0\t0"
+    assert q("SELECT miss_pairs, miss_kept FROM sigmondb_public.iono_source_hourly") == "0\t0"
+    cols = q("SELECT name FROM system.columns WHERE database = 'sigmondb_public' AND table = "
+             "'iono_cell_hourly' ORDER BY position").split("\n")
+    assert cols == [c for c, _ in publish.SCHEMAS["iono_cell_hourly"]]
+    # the swap from a stage made with the full schema works on the migrated table
+    row = {c: 0 for c, _ in publish.SCHEMAS["iono_cell_hourly"]}
+    row.update(hour_utc=DAY + H, source="wspr", ceiling_mhz=4.5, ceiling_p10_mhz=None,
+               ceiling_min_mhz=4.0, floor_mhz=None, floor_max_mhz=None, floor_p90_mhz=None,
+               misses=21)
+    kept = ic.read_stored(ch, "iono_cell_hourly", DAY, [DAY])
+    assert len(kept) == 1 and kept[0]["ceiling_mhz"] is None
+    publish.replace_days(ch, "iono_cell_hourly", kept + [row], [DAY], now=NOW)
+    assert q("SELECT toUInt32(hour_utc), ceiling_mhz, misses FROM "
+             "sigmondb_public.iono_cell_hourly ORDER BY 1") == "%d\t\\N\t0\n%d\t4.5\t21" % (
+        DAY, DAY + H)
+    # on a host where the tables do not exist yet, migrate does nothing
+    s.query("DROP TABLE sigmondb_public.iono_cell_hourly")
+    s.query("DROP TABLE sigmondb_public.iono_source_hourly")
+    ic.migrate(ch)
+    assert q("EXISTS TABLE sigmondb_public.iono_cell_hourly") == "0"
+
+
+def test_one_station_s_misses_cannot_pull_the_lead_ceiling_down():
+    # 30 misses: 25 low ones all from one transmitter to one receiver's neighbours, 5 higher ones
+    # from different stations; the 10th percentile alone would sit on the one transmitter's misses
+    low = [_miss(3300.0 - k, f_khz=14097, tx=1, rx=100 + k % 2) for k in range(25)]
+    high = [_miss(1500.0 + 10 * k, f_khz=14097, tx=10 + k, rx=200 + k) for k in range(5)]
+    pts, counts = _kept(*(low + high))
+    acc = ic.HourCells()
+    acc.add_misses(pts, counts)
+    (row,) = acc.rows(NIGHT, "wspr", NOW)
+    c = np.sort(pts["ceiling"])
+    assert row["ceiling_p10_mhz"] > float(np.percentile(c, 10)) + 0.5
+    assert row["ceiling_p10_mhz"] == row["ceiling_mhz"]
