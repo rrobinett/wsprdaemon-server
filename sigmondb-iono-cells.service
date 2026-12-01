@@ -1,0 +1,28 @@
+[Unit]
+Description=Hourly foF2 floors per 5-degree cell from WSPRnet and PSK Reporter spots, into sigmondb_public.iono_cell_hourly and iono_source_hourly
+# Independent of sigmondb-publish: its own tables, lock and stage tables.  It reads IRI's hmF2
+# from iono_model_hourly, which sigmondb-iono-model.timer writes at :20.
+After=clickhouse-server.service network-online.target sigmondb-iono-model.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# The publisher's credentials: CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS (mode 600).
+EnvironmentFile=/home/wsprdaemon/.config/sigmondb-public.env
+# The floors need numpy, which the iri-venv carries (the publisher's venv need not).  The
+# spots are read with /etc/wsprdaemon/clickhouse.conf (root:wsprdaemon, mode 640).
+ExecStart=/opt/wsprdaemon-server/iri-venv/bin/python -m sigmondb iono-cells
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# The run lock lives in ~/.local/state/sigmondb (cli.chirp_state_lock_dir).
+ReadWritePaths=/home/wsprdaemon/.local/state/sigmondb
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-iono-cells

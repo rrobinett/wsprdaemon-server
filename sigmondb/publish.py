@@ -149,6 +149,12 @@ meteor_spot: PSK Reporter's meteor-scatter spots, one row per spot.  Built by
   replace_days with its own layout: column `time`, PARTITION BY toDate(time), ORDER BY (time)
   (HISTORY_TIME_COLUMN, HISTORY_PARTITION_BY, HISTORY_ORDER).
 
+iono_cell_hourly, iono_source_hourly: hourly foF2 floors per 5-degree cell from WSPRnet and
+  PSK Reporter spots, and per hour and source what was kept and dropped.  History tables built
+  by their own job (sigmondb/iono_cells.py, cli iono-cells), not by publish().  They reuse
+  replace_days with PARTITION BY toDate(hour_utc), ORDER BY (source, hour_utc, ...)
+  (HISTORY_PARTITION_BY, HISTORY_ORDER).
+
 The publisher's credentials come from the environment (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed from
 every message this module prints or returns.
@@ -277,6 +283,20 @@ SCHEMAS = {
         ("time", "DateTime('UTC')"), ("measure", "LowCardinality(String)"),
         ("value", "Float64"), ("label", "String"), ("provisional", "UInt8"),
         ("source", "LowCardinality(String)"), ("built_at_utc", "DateTime('UTC')")],
+    # Built by sigmondb/iono_cells.py (cli iono-cells, its own venv and timer), never by
+    # publish(); they share replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.
+    # source: 'wspr' | 'psk' (later 'codar', 'hfdl').  No callsign, locator or end position.
+    "iono_cell_hourly": [
+        ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
+        ("cell_lat", "Float32"), ("cell_lon", "Float32"), ("floor_mhz", "Float32"),
+        ("f_mhz", "Float32"), ("hop_km", "Float32"), ("paths", "UInt32"), ("spots", "UInt32"),
+        ("clamped", "UInt32"), ("lat", "Float32"), ("lon", "Float32"),
+        ("built_at_utc", "DateTime('UTC')")],
+    "iono_source_hourly": [
+        ("hour_utc", "DateTime('UTC')"), ("source", "LowCardinality(String)"),
+        ("spots", "UInt32"), ("paths", "UInt32"), ("kept", "UInt32"),
+        ("dropped_short", "UInt32"), ("dropped_long", "UInt32"), ("dropped_bad", "UInt32"),
+        ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).
@@ -290,7 +310,9 @@ SCHEMAS = {
 # must give the partition id partition_id() computes from its time column: YYYYMMDD of the
 # UTC day (toDate(time) on a DateTime('UTC') column does).
 HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
-HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)", "meteor_spot": "toDate(time)"}
+HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)", "meteor_spot": "toDate(time)",
+                        "iono_cell_hourly": "toDate(hour_utc)",
+                        "iono_source_hourly": "toDate(hour_utc)"}
 HISTORY_TIME_COLUMN = {"iono_driver": "time", "meteor_spot": "time"}
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
@@ -299,6 +321,8 @@ HISTORY_ORDER = {
     "iono_model_hourly": "hour_utc, cell_lat, cell_lon",
     "iono_driver": "measure, time",
     "meteor_spot": "time",
+    "iono_cell_hourly": "source, hour_utc, cell_lat, cell_lon",
+    "iono_source_hourly": "source, hour_utc",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.

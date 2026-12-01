@@ -1,10 +1,11 @@
 """python -m sigmondb: ddl, seed, backfill-codar, backfill-hfdl, load, attribute, receiver-positions, solve,
-chirp-seed, chirp-state, chirp, menu, publish, iono-model, iono-driver, export, set-aside.
+chirp-seed, chirp-state, chirp, menu, publish, iono-model, iono-driver, iono-cells, export,
+set-aside.
 
 Credentials come from /etc/wsprdaemon/clickhouse.conf (--conf overrides the path in tests).
 No verb takes a password.  publish reads the public servers' credentials from the
 environment (CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS), which its unit's
-EnvironmentFile= sets; iono-model and iono-driver read the same three.  clickhouse_connect is imported only where a verb needs it.
+EnvironmentFile= sets; iono-model, iono-driver and iono-cells read the same three.  clickhouse_connect is imported only where a verb needs it.
 """
 import argparse
 import re
@@ -792,6 +793,56 @@ def cmd_iono_driver(a):
     return 0
 
 
+# One iono-cells run at a time: two would share the two tables' __stage tables.  Its own lock;
+# a run that finds it held skips with one line, and the next hourly run covers it.
+IONO_CELLS_LOCK_NAME = "iono-cells.lock"
+
+
+def cmd_iono_cells(a):
+    """WSPRnet and PSK Reporter spots into hourly foF2 floors per 5-degree cell:
+    sigmondb_public.iono_cell_hourly and iono_source_hourly on every host in CH_PUB_HOSTS
+    (sigmondb/iono_cells.py).  Reads wd30's spots with the credentials in --conf.  Exit 1
+    when a day's source read or any host+table failed, 2 when the environment lacks
+    credentials, 0 with one line when another run holds the lock."""
+    import os
+    from sigmondb import iono_cells
+    user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
+    hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
+    if not (user and password and hosts):
+        print("iono-cells: CH_PUB_USER, CH_PUB_PASSWORD and CH_PUB_HOSTS must all be set",
+              file=sys.stderr)
+        return 2
+    if a.source and not a.dry_run:
+        # a day goes in whole: a run over one source would drop the other's rows that day
+        print("iono-cells: --source works only with --dry-run", file=sys.stderr)
+        return 2
+    c = read_conf(a.conf)
+    src = iono_cells.SourceCh("http://%s:%s" % (c["CLICKHOUSE_HOST"], c["CLICKHOUSE_PORT"]),
+                              c["CLICKHOUSE_ROOT_ADMIN_USER"],
+                              c["CLICKHOUSE_ROOT_ADMIN_PASSWORD"], timeout=a.timeout)
+    try:
+        lock = _try_lock(chirp_state_lock_dir(), IONO_CELLS_LOCK_NAME)
+    except LockRefused as e:
+        if "another run holds" in str(e):
+            print("iono-cells: %s; this run skipped, the next one covers it" % e, flush=True)
+            return 0
+        print("iono-cells: %s; nothing written" % e, file=sys.stderr)
+        return 1
+    try:
+        since = None if a.day_from is None else int(a.day_from)
+        fails = iono_cells.run(src, hosts, user, password, since=since,
+                               sources=tuple(a.source) if a.source else iono_cells.SOURCES,
+                               retention_days=a.retention_days, dry_run=a.dry_run,
+                               timeout=a.timeout, out=lambda s: print(s, flush=True))
+    finally:
+        os.close(lock)
+    if fails:
+        print("iono-cells: %d failure(s): %s" % (len(fails), "; ".join(
+            "%s %s" % f[:2] for f in fails)), file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_export(a):
     """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
     read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
@@ -1242,6 +1293,23 @@ def build_parser():
                    help="fetch, parse and read state; write nothing (without CH_PUB_*: fetch "
                         "and parse only)")
     s.set_defaults(fn=cmd_iono_driver)
+    s = sub.add_parser("iono-cells",
+                       help="WSPRnet and PSK Reporter spots into hourly foF2 floors per "
+                            "5-degree cell: sigmondb_public.iono_cell_hourly and "
+                            "iono_source_hourly on every host in CH_PUB_HOSTS")
+    s.add_argument("--conf", default=DEFAULT_CONF, help="this host's ClickHouse credentials "
+                   "(the spots' source)")
+    s.add_argument("--timeout", type=float, default=600.0, help="seconds per HTTP request")
+    s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="backfill: rebuild every completed hour from this UTC day on (days "
+                        "before 2026-11-29, where IRI has no grid, reflect at 300 km)")
+    s.add_argument("--source", action="append", choices=("wspr", "psk"),
+                   help="with --dry-run: only this source (repeatable; default both)")
+    s.add_argument("--retention-days", type=int, default=365,
+                   help="drop days older than this (default 365)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="read and compute every hour; write nothing")
+    s.set_defaults(fn=cmd_iono_cells)
     s = sub.add_parser("export",
                        help="write one Parquet file per sigmondb_public table per UTC day, "
                             "and index.json (sigmondb/export.py)")

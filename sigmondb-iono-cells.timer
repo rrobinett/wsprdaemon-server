@@ -1,0 +1,10 @@
+[Unit]
+Description=Rebuild the hourly foF2 floors from WSPRnet and PSK Reporter spots, hourly at :25
+
+[Timer]
+OnCalendar=*-*-* *:25:00 UTC
+Persistent=true
+Unit=sigmondb-iono-cells.service
+
+[Install]
+WantedBy=timers.target
