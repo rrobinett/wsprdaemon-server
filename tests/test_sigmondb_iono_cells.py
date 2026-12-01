@@ -501,6 +501,161 @@ def test_chunks_of_cut_whole_rows_and_refuse_a_torn_one():
         list(ic.chunks_of([b[:-3]], chunk_paths=4))
 
 
+# --- codar: radars our stations hear ---------------------------------------------------------
+
+G = "4.4630 -25.73"
+ST = {"ST-A": (40.013, -95.031), "ST-A2": (40.012, -95.029),    # co-sited: one grid6
+      "ST-B": (41.021, -95.044), "ST-C": (40.5, -100.0)}
+RADARS = {"hfrnet:R1": (40.0, -80.0), "hfrnet:R2": (41.0, -80.0),
+          "hfrnet:NEAR": (40.0, -88.0)}                            # ~600 km from ST-A
+
+
+def _registry(attribution=(), stations=ST, radars=RADARS, extra_tx=()):
+    vf = "2026-11-01 00:00:00"
+    source = {
+        "receiver": [{"reporter_id": r, "lat": p[0], "lon": p[1], "a_level": "A1",
+                      "valid_from": vf, "version": 1} for r, p in stations.items()]
+        + [{"reporter_id": "ST-NOPOS", "lat": None, "lon": None, "valid_from": vf,
+            "version": 1}],
+        "transmitter": [{"tx_id": t, "kind": "codar", "network": "hfrnet", "lat": p[0],
+                         "lon": p[1], "source": "hfrnet", "valid_from": vf, "version": 1}
+                        for t, p in radars.items()] + list(extra_tx),
+        "waveform": [{"tx_id": t, "centre_hz": 4463000.0, "rate_hz_per_s": -25733.913,
+                      "valid_from": vf} for t in radars]}
+    return {"index": publish.build_index(source), "attribution": list(attribution)}
+
+
+def _named(tx_id, reporters, run_at=NOW - 600, p_null=0.01, status="named", alias=(),
+           window_from=DAY - 20 * D, group_key=G, policy="default"):
+    return {"group_key": group_key, "tx_id": tx_id, "alias_tx_ids": list(alias),
+            "status": status, "mode_policy": policy, "reporter_ids": list(reporters),
+            "p_null": p_null, "run_at": run_at, "window_from": window_from}
+
+
+def _arow(rid, n=10, tx_id="", hour=DAY + 4 * H, centre=4463000.0, group_key=G):
+    return {"hour": hour, "reporter_id": rid, "tx_id": tx_id, "group_key": group_key,
+            "centre": centre, "n": n}
+
+
+def _g6(p):
+    return publish.grid_to_latlon(publish.latlon_to_grid6(*p))
+
+
+def test_codar_a_path_from_an_attributed_group_and_from_a_named_row():
+    reg = _registry([_named("hfrnet:R1", ["ST-A", "ST-X"])])
+    rows = [_arow("ST-A", n=7), _arow("ST-A", n=3, group_key="4.4630 -25.73 b"),
+            _arow("ST-B", n=5, tx_id="hfrnet:R2", centre=4463400.0)]
+    paths, summ, skips, pairs = ic.codar_paths(rows, reg, NOW)
+    h = DAY + 4 * H
+    # the second group_key has no name: skipped and counted, not guessed from the first
+    assert summ == {h: (15, 3)} and skips == {h: {"unattributed": 3}}
+    assert pairs == {h: {("hfrnet:R1", "ST-A"): 7, ("hfrnet:R2", "ST-B"): 5}}
+    arr = paths[h]
+    assert arr.dtype == np.dtype(ic.PATH_DTYPE) and len(arr) == 2
+    a = arr[0]                                   # sorted by (tx_id, reporter): R1 <- ST-A
+    assert (float(a["tx_lat"]), float(a["tx_lon"])) == (40.0, -80.0)
+    assert int(a["khz"]) == 4463 and int(a["n"]) == 7 and int(arr[1]["khz"]) == 4463
+    acc = ic.cells_for_hour([arr], np.full(ic.N_CELLS, 300.0))
+    assert acc.counts == {"paths": 2, "short": 0, "long": 0, "es": 0}
+    rows = acc.rows(h, "codar", NOW)
+    assert sum(r["paths"] for r in rows) == 2 and sum(r["spots"] for r in rows) == 12
+    # both midpoints share a cell: its maximum is the higher of the two paths' floors
+    (r,) = rows
+    fl = [ic.curved_floor(4.463, ic.gc_dist_km(RADARS[t], _g6(ST[s])), 300.0)[0]
+          for t, s in (("hfrnet:R1", "ST-A"), ("hfrnet:R2", "ST-B"))]
+    assert r["floor_max_mhz"] == pytest.approx(max(fl), abs=1e-4)
+    assert r["floor_mhz"] == pytest.approx(min(fl), abs=1e-4)     # distinct tx and rx
+    assert ic.source_row(h, "codar", summ[h], acc.counts, NOW)["spots_bad"] == 3
+
+
+def test_codar_a_radar_600_km_away_gives_nothing():
+    reg = _registry([_named("hfrnet:NEAR", ["ST-A"])])
+    assert 550 < ic.gc_dist_km(RADARS["hfrnet:NEAR"], _g6(ST["ST-A"])) < 650
+    paths, summ, _s, _p = ic.codar_paths([_arow("ST-A", n=40)], reg, NOW)
+    acc = ic.cells_for_hour([paths[DAY + 4 * H]], np.full(ic.N_CELLS, 300.0))
+    # ground wave and short skip alike: counted as short, no cell, no floor
+    assert acc.counts == {"paths": 1, "short": 1, "long": 0, "es": 0}
+    assert acc.rows(DAY + 4 * H, "codar", NOW) == []
+    assert summ == {DAY + 4 * H: (40, 0)}
+
+
+def test_codar_unattributed_groups_are_skipped_and_counted():
+    h = DAY + 4 * H
+    stale = _named("hfrnet:R1", ["ST-A"], run_at=NOW - 4 * H)       # older than 3 h
+    weak = _named("hfrnet:R1", ["ST-B"], p_null=0.2)                  # null test failed
+    amb = _named("hfrnet:R1", ["ST-C"], status="ambiguous")
+    cos = _named("hfrnet:R1", ["ST-A2"], alias=["hfrnet:R1b"])        # co-sited alias
+    gw = _named("hfrnet:R1", ["ST-A"], policy="gw_only_900km", status="named")
+    late = _named("hfrnet:R2", ["ST-A"], window_from=h + H, group_key="late")
+    two = [_named("hfrnet:R1", ["ST-B"], group_key="two"),
+           _named("hfrnet:R2", ["ST-B"], group_key="two")]
+    reg = _registry([stale, weak, amb, cos, gw, late] + two + [
+        _named("hfrnet:GONE", ["ST-A"], group_key="gone"),
+        _named("hfrnet:NOPOS", ["ST-A"], group_key="nopos"),
+        _named("hfrnet:R1", ["ST-NOPOS"], group_key="nost")],
+        extra_tx=[{"tx_id": "hfrnet:NOPOS", "kind": "codar", "lat": None, "lon": None,
+                   "valid_from": "2026-11-01 00:00:00", "version": 1}])
+    rows = [_arow("ST-A", n=1), _arow("ST-B", n=2), _arow("ST-C", n=4), _arow("ST-A2", n=8),
+            _arow("ST-A", n=16, group_key="late"), _arow("ST-B", n=32, group_key="two"),
+            _arow("ST-A", n=64, group_key="gone"), _arow("ST-A", n=128, group_key="nopos"),
+            _arow("ST-NOPOS", n=256, group_key="nost"),
+            _arow("ST-A", n=512, tx_id="hfdl:7")]                  # not a codar transmitter
+    paths, summ, skips, pairs = ic.codar_paths(rows, reg, NOW)
+    assert paths == {} and pairs == {}
+    assert summ == {h: (1023, 1023)}
+    assert skips == {h: {"unattributed": 1 + 2 + 4 + 8 + 16 + 64 + 512, "ambiguous": 32,
+                         "no_tx_position": 128, "no_station_position": 256}}
+    acc = ic.cells_for_hour([np.zeros(0, dtype=ic.PATH_DTYPE)], np.full(ic.N_CELLS, 300.0))
+    assert ic.source_row(h, "codar", summ[h], acc.counts, NOW) == {
+        "hour_utc": h, "source": "codar", "spots": 1023, "spots_bad": 1023, "paths": 0,
+        "paths_kept": 0, "paths_short": 0, "paths_long": 0, "paths_es": 0,
+        "built_at_utc": NOW}
+
+
+def test_codar_the_station_sits_at_its_grid6_centre_only():
+    reg = _registry([_named("hfrnet:R1", ["ST-A", "ST-A2"])])
+    paths, _summ, _s, _p = ic.codar_paths([_arow("ST-A"), _arow("ST-A2")], reg, NOW)
+    arr = paths[DAY + 4 * H]
+    g = _g6(ST["ST-A"])
+    for r in arr:
+        assert (float(r["rx_lat"]), float(r["rx_lon"])) == (
+            float(np.float32(g[0])), float(np.float32(g[1])))
+        assert (float(r["rx_lat"]), float(r["rx_lon"])) != (
+            float(np.float32(ST["ST-A"][0])), float(np.float32(ST["ST-A"][1])))
+    # co-sited reporters: two paths, one receiver for INDEPENDENT PATHS
+    assert len(arr) == 2 and arr[0]["rxh"] == arr[1]["rxh"]
+    assert arr[0]["txh"] == arr[1]["txh"]
+
+
+def test_codar_two_radars_at_one_station_make_no_two_path_floor():
+    h = DAY + 4 * H
+
+    def cell(rows, names):
+        paths, _summ, _s, _p = ic.codar_paths(rows, _registry(names), NOW)
+        acc = ic.cells_for_hour([paths[h]], np.full(ic.N_CELLS, 300.0))
+        (r,) = acc.rows(h, "codar", NOW)        # every midpoint in one 5-degree cell
+        return r
+    g2 = "4.4630 -25.73 two"
+    one_rx = cell([_arow("ST-A"), _arow("ST-A", group_key=g2)],
+                  [_named("hfrnet:R1", ["ST-A"]), _named("hfrnet:R2", ["ST-A"], group_key=g2)])
+    assert one_rx["paths"] == 2 and one_rx["floor_mhz"] is None
+    # one radar heard by two stations: distinct receivers, one transmitter
+    one_tx = cell([_arow("ST-A"), _arow("ST-B")], [_named("hfrnet:R1", ["ST-A", "ST-B"])])
+    assert one_tx["paths"] == 2 and one_tx["floor_mhz"] is None
+    # co-sited stations count as one receiver, even under two reporter_ids
+    cosited = cell([_arow("ST-A"), _arow("ST-A2", group_key=g2)],
+                   [_named("hfrnet:R1", ["ST-A"]), _named("hfrnet:R2", ["ST-A2"], group_key=g2)])
+    assert cosited["paths"] == 2 and cosited["floor_mhz"] is None
+    # distinct radar AND distinct station: the strict bound stands, the lower path's floor
+    both = cell([_arow("ST-A"), _arow("ST-B", group_key=g2)],
+                [_named("hfrnet:R1", ["ST-A"]), _named("hfrnet:R2", ["ST-B"], group_key=g2)])
+    fa = ic.curved_floor(4.463, ic.gc_dist_km(RADARS["hfrnet:R1"], _g6(ST["ST-A"])), 300)[0]
+    fb = ic.curved_floor(4.463, ic.gc_dist_km(RADARS["hfrnet:R2"], _g6(ST["ST-B"])), 300)[0]
+    assert both["paths"] == 2 and both["floor_mhz"] == pytest.approx(min(fa, fb), abs=1e-4)
+    assert both["floor_max_mhz"] == pytest.approx(max(fa, fb), abs=1e-4)
+    assert both["floor_p90_mhz"] is None
+
+
 # --- the contract ---------------------------------------------------------------------------
 
 def test_the_tables_carry_the_contract_and_nothing_that_identifies():
@@ -534,6 +689,8 @@ def test_the_tables_carry_the_contract_and_nothing_that_identifies():
     srow = ic.source_row(DAY, "wspr", (5, 1), acc.counts, NOW)
     assert list(srow) == [c for c, _ in publish.SCHEMAS["iono_source_hourly"]]
     # the path query returns positions, kHz, counts and locator hashes: no sign, no locator
+    srow = ic.source_row(DAY, "codar", (5, 1), acc.counts, NOW)
+    assert list(srow) == [c for c, _ in publish.SCHEMAS["iono_source_hourly"]]
     sel = ic.path_sql("psk", DAY, DAY + H).split(" FROM ")[0]
     bare = sel.replace("cityHash64(upper(tx_loc))", "").replace("cityHash64(upper(rx_loc))", "")
     assert "sign" not in sel and "_loc" not in bare and "AS txh" in sel
@@ -547,7 +704,8 @@ def test_the_tables_carry_the_contract_and_nothing_that_identifies():
 
 
 def test_queries_filter_on_time_first_modes_and_hf():
-    for source in ic.SOURCES:
+    assert ic.SOURCES == ("wspr", "psk", "codar")
+    for source in ic.SPOT_SOURCES:
         for sql in (ic.path_sql(source, DAY, DAY + H), ic.summary_sql(source, DAY, DAY + H)):
             where = sql.split(" WHERE ")[1]
             assert where.startswith("time >= toDateTime(%d) AND time < toDateTime(%d)"
@@ -568,6 +726,14 @@ def test_queries_filter_on_time_first_modes_and_hf():
         # one scan of each table: a single FROM, time first
         assert m.count(" FROM ") == 1 and ("FROM %s WHERE %s" % (table, t)) in m
         assert "FINAL" not in m
+    c = ic.codar_sql(DAY, DAY + H)
+    assert c.split(" WHERE ")[1].startswith("time >= toDateTime(%d) AND time < toDateTime(%d)"
+                                           % (DAY, DAY + H))
+    assert "FROM sigmondb.arrival FINAL" in c and "centre_hz >= 1800000 AND centre_hz <= " \
+        "30000000" in c and publish._CODAR_KEPT in c
+    # no arrival timing leaves the query: only hour, ids, centre and the row count
+    sel = c.split(" FROM ")[0]
+    assert not re.search(r"delay|u_epoch|doppler|level", sel)
 
 
 def test_public_web_may_read_the_tables():
@@ -625,6 +791,8 @@ def test_cli_wires_the_run_and_a_held_lock_skips(monkeypatch, tmp_path, capsys):
     assert cli.main(["iono-cells", "--conf", conf, "--from", "2026-11-20", "--dry-run",
                      "--source", "psk"]) == 0
     assert seen["since"] == DAY - 11 * D and seen["dry_run"] and seen["sources"] == ("psk",)
+    assert cli.main(["iono-cells", "--conf", conf, "--dry-run", "--source", "codar"]) == 0
+    assert seen["sources"] == ("codar",)
     seen.clear()
     assert cli.main(["iono-cells", "--conf", conf, "--source", "psk"]) == 2
     assert seen == {} and "--dry-run" in capsys.readouterr().err
@@ -746,6 +914,11 @@ def _chdb():
     s = chdb_session.Session()
     for db in ("pskreporter", "wspr", "sigmondb_public", "wsprdaemon"):
         s.query("CREATE DATABASE IF NOT EXISTS %s" % db)
+    s.query("DROP DATABASE IF EXISTS sigmondb")
+    s.query("CREATE DATABASE sigmondb")
+    sql = re.sub(r"--[^\n]*", "", open(os.path.join(ROOT, "schema", "sigmondb.sql")).read())
+    for stmt in [x.strip() for x in sql.split(";") if x.strip()]:
+        s.query(stmt)
     for t, ddl in (("pskreporter.rx", PSK_DDL), ("wspr.rx", WSPR_DDL),
                    ("wsprdaemon.spots", WD_SPOTS_DDL), ("wsprdaemon.noise", WD_NOISE_DDL)):
         s.query("DROP TABLE IF EXISTS %s" % t)
@@ -833,8 +1006,8 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
              "sigmondb_public.iono_cell_hourly GROUP BY d, source ORDER BY d, source") == (
         "2026-11-26\tpsk\t1\t1\t0\n2026-11-30\tpsk\t1\t1\t0\n"
         "2026-12-01\tpsk\t3\t4\t1\n2026-12-01\twspr\t1\t1\t0")
-    # one source row per hour per source: 5 days x 24 + 5 hours, x 2 sources
-    assert q("SELECT count() FROM sigmondb_public.iono_source_hourly") == str(2 * (5 * 24 + 5))
+    # one source row per hour per source: 5 days x 24 + 5 hours, x 3 sources (codar: zeros)
+    assert q("SELECT count() FROM sigmondb_public.iono_source_hourly") == str(3 * (5 * 24 + 5))
     assert q("SELECT spots, spots_bad, paths, paths_kept, paths_short, paths_long, paths_es "
              "FROM sigmondb_public.iono_source_hourly WHERE source = 'psk' AND hour_utc = %d"
              % h4) == "5\t0\t5\t3\t1\t0\t1"
@@ -870,9 +1043,9 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
         "%d\t%d\t2\n%d\t%d\t1" % (h4, NOW, DAY + 12 * H, now2))
     assert q("SELECT count(), countIf(built_at_utc = %d) FROM "
              "sigmondb_public.iono_source_hourly WHERE toDate(hour_utc) = '2026-12-01'"
-             % now2) == "30\t20"     # 05-08Z never stored (run 1 ended at 05Z): rebuilt
+             % now2) == "45\t30"     # 05-08Z never stored (run 1 ended at 05Z): rebuilt
     assert q("SELECT count() FROM sigmondb_public.iono_source_hourly WHERE hour_utc < %d"
-             % DAY) == str(2 * 5 * 24)
+             % DAY) == str(3 * 5 * 24)
     # a host that lost an earlier hour gets it rebuilt; the other earlier hours stay kept
     s.query("ALTER TABLE sigmondb_public.iono_source_hourly DELETE WHERE hour_utc = %d "
             "SETTINGS mutations_sync = 2" % (DAY + 2 * H))
@@ -880,7 +1053,7 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
     assert ic.run(src, ["h"], "u", "p", now=now2 + 60, out=lines.append) == []
     assert any("lacks 1 earlier hour" in ln for ln in lines)
     assert q("SELECT countIf(built_at_utc = %d) FROM sigmondb_public.iono_source_hourly WHERE "
-             "toDate(hour_utc) = '2026-12-01'" % (now2 + 60)) == str(2 * 7)
+             "toDate(hour_utc) = '2026-12-01'" % (now2 + 60)) == str(3 * 7)
     assert q("SELECT paths FROM sigmondb_public.iono_cell_hourly WHERE hour_utc = %d AND "
              "paths = 2" % h4) == "2"
     assert q("EXISTS TABLE sigmondb_public.iono_cell_hourly__stage") == "0"
@@ -910,7 +1083,7 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
     assert [m["name"] for m in data["meta"]] == ["hour", "source", "spots", "spots_bad",
                                                  "paths", "paths_kept", "paths_short",
                                                  "paths_long", "paths_es"]
-    assert len(data["data"]) == 2 * 15
+    assert len(data["data"]) == 3 * 15
     assert [h4, "psk", 5, 0, 5, 3, 1, 0, 1] in data["data"]
     assert [DAY + 12 * H, "psk", 1, 0, 1, 1, 0, 0, 0] in data["data"]
     # no callsign or locator anywhere in what was written
@@ -924,6 +1097,81 @@ def test_chdb_run_floors_merge_kept_hours_and_the_pages_queries_run(monkeypatch)
                          schema=publish.SCHEMAS["iono_cell_hourly"])
     assert q("SELECT count() FROM sigmondb_public.iono_cell_hourly WHERE hour_utc < %d"
              % (DAY - 30 * D)) == "0"
+
+
+def _ts3(sec):
+    return datetime.fromtimestamp(sec, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def test_chdb_codar_paths_from_sigmondb_into_both_tables(monkeypatch):
+    s = _chdb()
+    ch = _ChdbCh(s)
+    monkeypatch.setattr(publish, "ChHttp", lambda *a, **k: ch)
+    vf = "2026-11-01 00:00:00"
+    s.query("INSERT INTO sigmondb.receiver (reporter_id, lat, lon, a_level, valid_from, "
+            "version) VALUES " + ", ".join("('%s', %r, %r, 'A1', '%s', 1)" % (r, p[0], p[1], vf)
+                                           for r, p in ST.items()))
+    s.query("INSERT INTO sigmondb.transmitter (tx_id, kind, network, name, status, lat, lon, "
+            "valid_from, version, source) VALUES " + ", ".join(
+                "('%s', 'codar', 'hfrnet', '', 'active', %r, %r, '%s', 1, 'hfrnet')"
+                % (t, p[0], p[1], vf) for t, p in RADARS.items()))
+    s.query("INSERT INTO sigmondb.waveform (tx_id, valid_from, centre_hz, rate_hz_per_s) "
+            "VALUES " + ", ".join("('%s', '%s', 4463000, -25733.913)" % (t, vf) for t in RADARS))
+    g2, near, un = "4.4630 -25.73 two", "4.4630 -25.73 near", "4.4505 -25.73"
+    att = [("hfrnet:R1", G, ["ST-A"]), ("hfrnet:R2", g2, ["ST-B"]),
+           ("hfrnet:NEAR", near, ["ST-A"])]
+    s.query("INSERT INTO sigmondb.attribution (run_at, run_id, window_from, window_to, "
+            "group_key, mode_policy, tx_id, status, n_stations, reporter_ids, p_null) VALUES "
+            + ", ".join("('%s', 'r1', '%s', '%s', '%s', 'default', '%s', 'named', 2, %s, 0.01)"
+                        % (_ts(NOW - 600), _ts3(DAY - 20 * D), _ts3(NOW - 600), g, t, rids)
+                        for t, g, rids in att))
+    h4 = DAY + 4 * H
+    arr = []
+
+    def add(rid, group_key, n, centre=4463000, tx_id="", t0=None):
+        # distinct times: FINAL merges rows that share the arrival's sort key
+        t0 = h4 + 60 * (1 + len(arr)) if t0 is None else t0
+        for k in range(n):
+            arr.append("('%s', '%s', '%s', '%s', %d, -25733.913, %d, -90)" % (
+                _ts3(t0 + 2 * k), rid, tx_id, group_key, centre, 1000 * k))
+    add("ST-A", G, 6)                            # R1 <- ST-A, ~1,280 km
+    add("ST-B", g2, 4)                           # R2 <- ST-B: distinct radar and station
+    add("ST-A", near, 3)                         # ~600 km: short
+    add("ST-A", un, 5)                           # unattributed: skipped and counted
+    add("ST-C", G, 7)                            # inside a set-aside window: not read
+    add("ST-A", "hfdl 8977", 2, centre=8977000, tx_id="hfdl:1")     # HFDL: not read
+    add("ST-A", G, 9, centre=41340000)           # off HF: not read
+    add("ST-A", G, 1, t0=h4 + H + 60)            # 05Z: not a completed hour at 05:25
+    s.query("INSERT INTO sigmondb.arrival (time, reporter_id, tx_id, group_key, centre_hz, "
+            "rate_hz_per_s, delay_ns, level_db) VALUES " + ", ".join(arr))
+    s.query("INSERT INTO sigmondb.set_aside (scope, reporter_id, from_time, to_time, reason, "
+            "set_by, set_at) VALUES ('codar', 'ST-C', '%s', '%s', 'test', 't', '%s')"
+            % (_ts3(DAY), _ts3(DAY + D), _ts(DAY)))
+    lines = []
+    assert ic.run(_ChdbSrc(s), ["h"], "u", "p", now=NOW, since=DAY, out=lines.append) == []
+    assert any("codar: skipped arrival rows: unattributed 5" in ln for ln in lines)
+    q = lambda sql: str(s.query(sql, "TSV")).strip()   # noqa: E731
+    assert q("SELECT spots, spots_bad, paths, paths_kept, paths_short, paths_long, paths_es "
+             "FROM sigmondb_public.iono_source_hourly WHERE source = 'codar' AND hour_utc = %d"
+             % h4) == "18\t5\t3\t2\t1\t0\t0"
+    assert q("SELECT count(), sum(spots) FROM sigmondb_public.iono_source_hourly WHERE "
+             "source = 'codar'") == "5\t18"        # 00-04Z, a row for every hour
+    fa = ic.curved_floor(4.463, ic.gc_dist_km(RADARS["hfrnet:R1"], _g6(ST["ST-A"])), 300)[0]
+    fb = ic.curved_floor(4.463, ic.gc_dist_km(RADARS["hfrnet:R2"], _g6(ST["ST-B"])), 300)[0]
+    (row,) = [ln.split("\t") for ln in q(
+        "SELECT round(floor_mhz, 4), round(floor_max_mhz, 4), floor_p90_mhz IS NULL, f_mhz, "
+        "paths, spots, es_paths FROM sigmondb_public.iono_cell_hourly WHERE source = 'codar'"
+    ).splitlines()]
+    assert float(row[0]) == pytest.approx(min(fa, fb), abs=1e-4)
+    assert float(row[1]) == pytest.approx(max(fa, fb), abs=1e-4)
+    assert row[2:] == ["1", "4.463", "2", "10", "0"]
+    # the page's cell query reads wspr and psk only, unchanged: no codar row reaches it
+    assert q("SELECT count() FROM sigmondb_public.iono_cell_hourly WHERE hour_utc >= %d AND "
+             "hour_utc < %d AND source IN ('wspr', 'psk')" % (DAY, DAY + D)) == "0"
+    # nothing names a station, a radar or a square
+    dump = q("SELECT * FROM sigmondb_public.iono_cell_hourly FORMAT TSV") + \
+        q("SELECT * FROM sigmondb_public.iono_source_hourly FORMAT TSV")
+    assert not any(x in dump for x in list(ST) + list(RADARS) + ["hfrnet", "EN", "EM"])
 
 
 def test_a_failed_source_read_writes_nothing_for_that_day(monkeypatch):

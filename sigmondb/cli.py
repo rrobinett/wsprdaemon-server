@@ -873,10 +873,11 @@ IONO_CELLS_LOCK_NAME = "iono-cells.lock"
 
 
 def cmd_iono_cells(a):
-    """WSPRnet and PSK Reporter spots into hourly foF2 floors per 5-degree cell:
-    sigmondb_public.iono_cell_hourly and iono_source_hourly on every host in CH_PUB_HOSTS
-    (sigmondb/iono_cells.py), and the band clocks, iono_bandclock_hourly
-    (sigmondb/iono_bandclock.py).  Reads wd30's spots with the credentials in --conf.  Exit 1
+    """WSPRnet and PSK Reporter spots and the CODAR radars our stations hear into hourly
+    foF2 floors per 5-degree cell: sigmondb_public.iono_cell_hourly and iono_source_hourly
+    on every host in CH_PUB_HOSTS (sigmondb/iono_cells.py), and the band clocks,
+    iono_bandclock_hourly (sigmondb/iono_bandclock.py).  Reads wd30's spots and sigmondb with
+    the credentials in --conf.  Exit 1
     when a day's source read or any host+table failed, 2 when the environment lacks
     credentials, 0 with one line when another run holds the lock."""
     import os
@@ -1489,8 +1490,9 @@ def build_parser():
                         "and parse only)")
     s.set_defaults(fn=cmd_iono_driver)
     s = sub.add_parser("iono-cells",
-                       help="WSPRnet and PSK Reporter spots into hourly foF2 floors per "
-                            "5-degree cell: sigmondb_public.iono_cell_hourly and "
+                       help="WSPRnet and PSK Reporter spots and CODAR radars heard into "
+                            "hourly foF2 floors per 5-degree cell: "
+                            "sigmondb_public.iono_cell_hourly and "
                             "iono_source_hourly on every host in CH_PUB_HOSTS")
     s.add_argument("--conf", default=DEFAULT_CONF, help="this host's ClickHouse credentials "
                    "(the spots' source)")
@@ -1498,8 +1500,8 @@ def build_parser():
     s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="backfill: rebuild every completed hour from this UTC day on (days "
                         "before 2026-11-29, where IRI has no grid, reflect at 300 km)")
-    s.add_argument("--source", action="append", choices=("wspr", "psk"),
-                   help="with --dry-run: only this source (repeatable; default both)")
+    s.add_argument("--source", action="append", choices=("wspr", "psk", "codar"),
+                   help="with --dry-run: only this source (repeatable; default all three)")
     s.add_argument("--retention-days", type=int, default=365,
                    help="drop days older than this (default 365)")
     s.add_argument("--dry-run", action="store_true",

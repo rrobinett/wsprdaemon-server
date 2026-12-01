@@ -170,8 +170,8 @@ meteor_spot: PSK Reporter's meteor-scatter spots, one row per spot.  Built by
   (HISTORY_TIME_COLUMN, HISTORY_PARTITION_BY, HISTORY_ORDER).
 
 iono_cell_hourly, iono_source_hourly: hourly foF2 floors per 5-degree cell from WSPRnet and
-  PSK Reporter spots, ceilings from WSPR misses, and per hour and source what was kept and
-  dropped.  History tables built
+  PSK Reporter spots and from the CODAR radars our stations hear (sigmondb.arrival), ceilings
+  from WSPR misses, and per hour and source what was kept and dropped.  History tables built
   by their own job (sigmondb/iono_cells.py, cli iono-cells), not by publish().  They reuse
   replace_days with PARTITION BY toDate(hour_utc), ORDER BY (source, hour_utc, ...)
   (HISTORY_PARTITION_BY, HISTORY_ORDER).
@@ -320,7 +320,8 @@ SCHEMAS = {
         ("source", "LowCardinality(String)"), ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/iono_cells.py (cli iono-cells, its own venv and timer), never by
     # publish(); they share replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.
-    # source: 'wspr' | 'psk' (later 'codar', 'hfdl').  No callsign, locator or end position.
+    # source: 'wspr' | 'psk' | 'codar' (later 'hfdl').  No callsign, locator, station or end
+    # position.
     # floor_mhz: the two-independent-path floor, NULL without such a pair; floor_max_mhz
     # NULL only where every path is held back as sporadic E (paths = 0); floor_p90_mhz, the
     # page's lead value, NULL under 5 kept paths.

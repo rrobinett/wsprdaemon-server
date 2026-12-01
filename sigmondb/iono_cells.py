@@ -1,6 +1,6 @@
 """sigmondb_public.iono_cell_hourly and iono_source_hourly: hourly foF2 floors per 5-degree
-square from worldwide WSPR and PSK Reporter spots, and ceilings from WSPR misses (CEILINGS), for
-the public Ionosphere page.
+square from worldwide WSPR and PSK Reporter spots and from CODAR ocean radars our stations
+hear, and ceilings from WSPR misses (CEILINGS), for the public Ionosphere page.
 
 WHAT A FLOOR IS.  A path from transmitter to receiver that was heard proves that the F2 layer
   carried its frequency f.  Where the path met the layer (its control points), the
@@ -37,7 +37,46 @@ SOURCES (wd30's ClickHouse, read with the credentials in /etc/wsprdaemon/clickho
   HF ONLY: frequency from 1.8 to 30 MHz (HF_MIN_HZ, HF_MAX_HZ).  6 m and up stay out:
   there sporadic E carries most paths, and an Es path would set a floor that does not
   belong to F2.  The cut goes on the frequency, not the band column (PSK Reporter files
-  1.74 MHz under band 1).
+  1.74 MHz under band 1).  For codar it goes on the group's centre: the 41-44 MHz radars
+  stay out, uncounted, as off-HF spots do.
+  codar  sigmondb.arrival, the CODAR (ocean radar) sweeps our stations hear: a path is one
+        radar heard by one station in the hour (see CODAR below).
+
+CODAR.  The question is only "did station S hear radar R by sky wave in this hour", so the
+  job reads sigmondb.arrival (FINAL, as the publisher does), grouped by (hour, reporter,
+  tx_id, group_key): every arrival row is one detection of one sweep, and an hour with any
+  row means the station heard that group in that hour.  heard_state holds only the latest
+  time per (reporter, tx_id, group_key), not the hours, so it cannot say this.  No arrival
+  timing (delay_ns) is read: the absolute CODAR timing stays withheld and the floor does not
+  need it.  HFDL rows and rows inside an active 'codar' or 'all' set-aside window stay out
+  (publish._CODAR_KEPT, as for the public heard and ionosphere_hourly tables).
+  - WHICH RADAR.  A path needs the radar's position, so only rows the registry attributes to
+    one known radar count (codar_target):
+      1. the row's own tx_id, when the registry holds that transmitter with kind 'codar' and
+         a position; else
+      2. sigmondb.attribution: in the latest default-policy run for the row's group_key, the
+         rows that may name (attribution.row_names: a named status, a passed null test, a run
+         no older than ATTRIB_MAX_AGE_H at this run's time) and list the row's reporter among
+         their stations, with no co-sited alias, and whose window began before the hour
+         ended.  Exactly one such radar names the pair; two or more leave it ambiguous.
+    An unattributed group (the arrival's group_key alone; publish.match_group can narrow it
+    to the sites sharing its centre and sweep, never to one) has no transmitter position, so
+    it gives no path: its rows are skipped and counted, in spots_bad and in the run's log
+    (unattributed, ambiguous, no position).  On 2026-12-01 no CODAR arrival carried a tx_id
+    and no attribution run had ever named a radar, so codar writes source rows with every
+    arrival in spots_bad, and no cells, until the registry names one.
+  - ENDS.  The radar at its published position (publish.public_position: full precision, or
+    a discovered row's grid4 centre), the station at its grid6 centre (publish.build_index,
+    as receivers, heard and ionosphere_hourly place it); never the stored station position.
+  - FREQUENCY.  The arrival's centre_hz, the group's centre, within 3 kHz of the radar's
+    (publish.match_group); most radars sit at 4.4-5.3 MHz, some near 13, 16 and 25 MHz.
+  - ONE PATH, ONE COUNT.  One path per (radar, station) and hour; spots = its arrival rows;
+    a pair heard under several group_keys keeps the highest centre.  For INDEPENDENT PATHS
+    each end counts by its grid6 square: co-sited stations (one coherence group, several
+    reporter_ids) count as one receiver, as a shared locator does for spots.
+  - GROUND WAVE.  CODAR ground wave reaches at most 150-250 km (paths.ground_range_km); the
+    1,000 km cut (MIN_PATH_KM) drops every such path, as paths_short, so no ground-wave path
+    reaches a floor.  The sporadic-E hold-back applies as for spots (the 25 MHz radars).
 
 ONE PATH, ONE COUNT.  Within an hour, a path (transmitter locator, receiver locator,
   frequency rounded to 1 kHz) counts once whatever its number of spots; it keeps the spot
@@ -122,10 +161,12 @@ CEILINGS, WSPR ONLY.  A floor says the layer did at least this much; a ceiling s
 
 DROPPED, and counted per hour and source in iono_source_hourly.  spots and spots_bad count
   spots; every paths_* column counts deduplicated paths:
-  spots        every spot of the source's modes in the hour on HF or at frequency 0.
+  spots        every spot of the source's modes in the hour on HF or at frequency 0; for
+               codar, every CODAR arrival row of the hour.
   spots_bad    of those, spots with an empty or invalid locator at either end (LOC_RE), a
                position out of range or exactly (0, 0), or frequency 0 (PSK Reporter's band
-               -1: its band is unknown).
+               -1: its band is unknown); for codar, the arrival rows that name no one radar
+               with a position, or whose station has none (CODAR).
   paths        the distinct paths among the good spots, = paths_kept + paths_short +
                paths_long + paths_es.
   paths_short  under MIN_PATH_KM (1,000).  paths_long  over TWO_HOP_MAX_KM.
@@ -169,6 +210,7 @@ CH_PUB_HOSTS; the unit's EnvironmentFile); passwords go only into Basic auth hea
 scrubbed from every message (publish.ChHttp).  public_web reads both tables through its grant
 on sigmondb_public.* (sigmondb/sql/public_web_grants.sql).
 """
+import hashlib
 import json
 import math
 from datetime import date, datetime, timezone
@@ -181,7 +223,8 @@ CLOCK_TABLE = "iono_bandclock_hourly"     # sigmondb/iono_bandclock.py
 DATABASE = publish.DATABASE
 CELL_SCHEMA = publish.SCHEMAS[CELL_TABLE]
 SOURCE_SCHEMA = publish.SCHEMAS[SOURCE_TABLE]
-SOURCES = ("wspr", "psk")
+SPOT_SOURCES = ("wspr", "psk")
+SOURCES = SPOT_SOURCES + ("codar",)
 LOOKBACK_H = 6
 NIGHTLY_HOUR = 3
 IRI_FIRST_DAY = date(2026, 11, 29)
@@ -1026,6 +1069,143 @@ def read_heights(chs, a, b, out=print):
     return {}
 
 
+# --- codar: radars our stations hear (module docstring, CODAR) ------------------------------
+
+CODAR_KIND = "codar"
+# Why a CODAR arrival row gives no path; each counts in spots_bad and in the run's log.
+CODAR_SKIPS = ("unattributed", "ambiguous", "no_tx_position", "no_station_position")
+
+
+def codar_sql(a, b):
+    """Per (hour, reporter, tx_id, group_key) of [a, b): the CODAR arrival rows and the
+    group's centre.  Time first; then the HF cut on the centre and publish._CODAR_KEPT (no
+    HFDL, no set-aside window)."""
+    return ("/* iono_cells:codar */ SELECT toUInt32(toStartOfHour(time)) AS hour, reporter_id, "
+            "tx_id, group_key, max(centre_hz) AS centre, count() AS n FROM sigmondb.arrival "
+            "FINAL WHERE time >= toDateTime(%d) AND time < toDateTime(%d) AND centre_hz >= %d "
+            "AND centre_hz <= %d AND %s GROUP BY hour, reporter_id, tx_id, group_key "
+            "FORMAT JSONEachRow" % (int(a), int(b), HF_MIN_HZ, HF_MAX_HZ, publish._CODAR_KEPT))
+
+
+def _registry_sql(table):
+    return ("/* iono_cells:registry */ SELECT %s FROM sigmondb.%s FINAL FORMAT JSONEachRow"
+            % (", ".join(publish.SOURCE_COLUMNS[table]), table))
+
+
+# The latest default-policy run per group_key; row_names then checks status, null and age.
+ATTRIBUTION_SQL = (
+    "/* iono_cells:attribution */ SELECT group_key, tx_id, alias_tx_ids, status, mode_policy, "
+    "reporter_ids, p_null, toUInt32(run_at) AS run_at, toUInt32(window_from) AS window_from "
+    "FROM sigmondb.attribution WHERE mode_policy = 'default' AND (group_key, run_at) IN ("
+    "SELECT group_key, max(run_at) FROM sigmondb.attribution WHERE mode_policy = 'default' "
+    "GROUP BY group_key) FORMAT JSONEachRow")
+
+
+def _json_rows(text):
+    return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+
+
+def read_codar_registry(src):
+    """{"index": publish.build_index (stations at their grid6 centre, transmitters at their
+    published position), "attribution": the latest default-policy run's rows per group}."""
+    source = {t: _json_rows(src.run(_registry_sql(t)))
+              for t in ("transmitter", "receiver", "waveform")}
+    return {"index": publish.build_index(source),
+            "attribution": _json_rows(src.run(ATTRIBUTION_SQL))}
+
+
+def _naive(unix):
+    return datetime.fromtimestamp(int(unix), timezone.utc).replace(tzinfo=None)
+
+
+def attributed_names(attribution, now):
+    """{(group_key, reporter_id): [(tx_id, window_from)]} from the rows that may name
+    (attribution.row_names at `now`, unix) and carry no co-sited alias."""
+    from sigmondb.attribution import row_names
+    t = _naive(now)
+    out = {}
+    for r in attribution or ():
+        if not r.get("tx_id") or r.get("alias_tx_ids"):
+            continue
+        if not row_names(dict(r, run_at=_naive(r["run_at"])), t):
+            continue
+        for rid in r.get("reporter_ids") or ():
+            out.setdefault((r["group_key"], rid), []).append(
+                (r["tx_id"], int(r.get("window_from") or 0)))
+    return out
+
+
+def codar_target(row, index, names):
+    """(tx_id, None) for an arrival aggregate row (hour, reporter_id, tx_id, group_key) the
+    registry attributes to one radar with a position, else (None, why), why in CODAR_SKIPS."""
+    tx_id = row.get("tx_id") or ""
+    if not tx_id:
+        cand = {t for t, wf in names.get((row.get("group_key"), row.get("reporter_id")), ())
+                if wf < int(row["hour"]) + 3600}
+        if not cand:
+            return None, "unattributed"
+        if len(cand) > 1:
+            return None, "ambiguous"
+        tx_id = cand.pop()
+    t = index["txs"].get(tx_id)
+    if t is None or t.get("kind") != CODAR_KIND:
+        return None, "unattributed"
+    if t.get("lat") is None or t.get("lon") is None:
+        return None, "no_tx_position"
+    if row.get("reporter_id") not in index["stations"]:
+        return None, "no_station_position"
+    return tx_id, None
+
+
+def _h64(text):
+    return int.from_bytes(hashlib.blake2b(text.encode(), digest_size=8).digest(), "little")
+
+
+def codar_paths(rows, registry, now):
+    """Arrival aggregate rows -> ({hour: PATH_DTYPE array}, {hour: (spots, bad)},
+    {hour: {why: rows}}, {hour: {(tx_id, reporter_id): n}}).  One path per (radar, station)
+    and hour; its ends at the radar's published position and the station's grid6 centre; the
+    independence keys hash each end's grid6 square."""
+    np = _np()
+    index = registry["index"]
+    names = attributed_names(registry.get("attribution"), now)
+    paths, summary, skips = {}, {}, {}
+    for r in rows:
+        h, n = int(r["hour"]), int(r["n"])
+        spots, bad = summary.get(h, (0, 0))
+        tx_id, why = codar_target(r, index, names)
+        if tx_id is None:
+            summary[h] = (spots + n, bad + n)
+            s = skips.setdefault(h, {})
+            s[why] = s.get(why, 0) + n
+            continue
+        summary[h] = (spots + n, bad)
+        key = (tx_id, r["reporter_id"])
+        p = paths.setdefault(h, {}).get(key)
+        khz = int(round(float(r["centre"]) / 1000.0))
+        if p is None:
+            paths[h][key] = [khz, n]
+        else:
+            p[0], p[1] = max(p[0], khz), p[1] + n
+    out = {}
+    for h, pp in paths.items():
+        arr = np.zeros(len(pp), dtype=PATH_DTYPE)
+        for k, ((tx_id, rid), (khz, n)) in enumerate(sorted(pp.items())):
+            t, st = index["txs"][tx_id], index["stations"][rid]
+            arr[k] = (t["lat"], t["lon"], st[0], st[1], khz, n,
+                      _h64(publish.latlon_to_grid6(t["lat"], t["lon"])),
+                      _h64(publish.latlon_to_grid6(st[0], st[1])))
+        out[h] = arr
+    pairs = {h: {k: v[1] for k, v in pp.items()} for h, pp in paths.items()}
+    return out, summary, skips, pairs
+
+
+def read_codar(src, a, b, now):
+    """codar_paths over [a, b), read from wd30's sigmondb."""
+    rows = _json_rows(src.run(codar_sql(a, b)))
+    return codar_paths(rows, read_codar_registry(src), now)
+
+
 # --- the run --------------------------------------------------------------------------------
 
 def _day_of(t):
@@ -1162,11 +1342,25 @@ def build_hours(src, hours, heights, built_at, sources=SOURCES, out=print, clock
     cells, srows = [], []
     for source in sources:
         t0 = clock()
-        summary = read_summary(src, source, hours[0], hours[-1] + 3600)
+        if source == "codar":
+            cpaths, summary, skips, _pairs = read_codar(src, hours[0], hours[-1] + 3600,
+                                                        built_at)
+            skipped = {}
+            for h in hours:
+                for why, n in skips.get(h, {}).items():
+                    skipped[why] = skipped.get(why, 0) + n
+            if skipped:
+                out("%s codar: skipped arrival rows: %s" % (_day_of(hours[0]), ", ".join(
+                    "%s %d" % (w, skipped[w]) for w in CODAR_SKIPS if w in skipped)))
+        else:
+            summary = read_summary(src, source, hours[0], hours[-1] + 3600)
         n_cells = n_paths = 0
         for h in hours:
-            acc = build_hour(src, source, h, heights.get(h, np.full(N_CELLS, H_ASSUMED_KM)),
-                             chunk_paths)
+            hm = heights.get(h, np.full(N_CELLS, H_ASSUMED_KM))
+            if source == "codar":
+                acc = cells_for_hour([cpaths.get(h, np.zeros(0, dtype=PATH_DTYPE))], hm)
+            else:
+                acc = build_hour(src, source, h, hm, chunk_paths)
             rows = acc.rows(h, source, built_at)
             if listen is not None and acc.listen is not None:
                 listen[h] = acc.listen
