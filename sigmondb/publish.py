@@ -1238,9 +1238,10 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
 
 
 def _stage_partitions(ch, database, stage):
-    """The partition ids the active parts of database.stage hold."""
-    text = ch.run("SELECT DISTINCT partition_id FROM system.parts WHERE database = '%s' AND "
-                  "table = '%s' AND active FORMAT TSV" % (database, stage))
+    """The partition ids database.stage holds rows in.  Reads the table's own _partition_id,
+    as the retention step does: the publisher holds SELECT on its database but not on
+    system.parts (wd30, 2026-12-01: ACCESS_DENIED on the first run)."""
+    text = ch.run("SELECT DISTINCT _partition_id FROM %s.%s FORMAT TSV" % (database, stage))
     return {p.strip() for p in text.splitlines() if p.strip()}
 
 

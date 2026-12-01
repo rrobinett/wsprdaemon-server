@@ -265,8 +265,7 @@ class FakeHistHost:
             if self.after_insert is not None:
                 self.after_insert(self, m.group(1))
             return ""
-        m = re.match(r"SELECT DISTINCT partition_id FROM system.parts WHERE database = "
-                     r"'sigmondb_public' AND table = '(\w+)' AND active FORMAT TSV$", s)
+        m = re.match(r"SELECT DISTINCT _partition_id FROM %s(\w+) FORMAT TSV$" % db, s)
         if m:
             return "".join(p + "\n" for p, rows in self.tables.get(m.group(1), {}).items()
                            if rows)
