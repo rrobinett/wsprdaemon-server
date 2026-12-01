@@ -538,9 +538,9 @@ def chirp_state_lock_dir():
     return os.path.join(base, "sigmondb")
 
 
-def _try_lock(directory):
+def _try_lock(directory, name=CHIRP_STATE_LOCK_NAME):
     """An open file descriptor holding an exclusive non-blocking flock on
-    <directory>/chirp-state.lock; the lock lasts until it closes (or the process exits).
+    <directory>/<name> (default chirp-state.lock); the lock lasts until it closes (or the process exits).
     Creates directory with mode 0700 when missing.  Raises LockRefused when the directory is
     not a real directory owned by this user and closed to group and others, when the lock
     file is a symlink or another user's, on any OSError, or when another run holds it."""
@@ -557,7 +557,7 @@ def _try_lock(directory):
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
         raise LockRefused("lock directory %s must be a directory owned by uid %d and not "
                           "group- or world-writable" % (directory, uid))
-    path = os.path.join(directory, CHIRP_STATE_LOCK_NAME)
+    path = os.path.join(directory, name)
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError as e:
@@ -609,17 +609,65 @@ def cmd_chirp_state(a):
             os.close(lock)
 
 
+# One publish at a time.  Two runs share the history tables' <t>__stage tables (one may drop
+# the stage the other is filling) and swap the same tables, so publish holds
+# <lock dir>/publish.lock (same directory and checks as chirp-state) for its whole run.
+# A run that finds the lock held retries for PUBLISH_LOCK_WAIT_S, then exits 0 with one line:
+# the timer's runs take about 30 s, so a short wait lets a by-hand run follow a timer run,
+# and a timer run that meets a long by-hand backfill skips cleanly; every history table
+# rebuilds a lookback of 6 h or more, so the next hourly run covers a skipped one.
+PUBLISH_LOCK_NAME = "publish.lock"
+PUBLISH_LOCK_WAIT_S = 90.0
+PUBLISH_LOCK_POLL_S = 5.0
+
+
+def _publish_lock(wait_s=None, sleep=None):
+    """The publish lock's fd, or None when another run held it for the whole wait.
+    Raises LockRefused when the lock cannot be taken safely."""
+    import time
+    wait_s = PUBLISH_LOCK_WAIT_S if wait_s is None else wait_s
+    sleep = time.sleep if sleep is None else sleep
+    waited = 0.0
+    while True:
+        try:
+            return _try_lock(chirp_state_lock_dir(), PUBLISH_LOCK_NAME)
+        except LockRefused as e:
+            if "another run holds" not in str(e):
+                raise
+            if waited >= wait_s:
+                return None
+        sleep(PUBLISH_LOCK_POLL_S)
+        waited += PUBLISH_LOCK_POLL_S
+
+
 def cmd_publish(a):
     """Build sigmondb_public from this host's sigmondb and replace it on every public host.
-    Exit 1 when any host+table failed, 2 when the environment lacks credentials."""
+    Exit 1 when any host+table failed, 2 when the environment lacks credentials, 0 with one
+    line when another publish held the lock throughout PUBLISH_LOCK_WAIT_S."""
     import os
-    from sigmondb import publish
     user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
     hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
     if not (user and password and hosts):
         print("publish: CH_PUB_USER, CH_PUB_PASSWORD and CH_PUB_HOSTS must all be set",
               file=sys.stderr)
         return 2
+    try:
+        lock = _publish_lock()
+    except LockRefused as e:
+        print("publish: %s; nothing published" % e, file=sys.stderr)
+        return 1
+    if lock is None:
+        print("publish: another publish held %s for %g s; this run skipped, the next one "
+              "covers it" % (PUBLISH_LOCK_NAME, PUBLISH_LOCK_WAIT_S), flush=True)
+        return 0
+    try:
+        return _publish_locked(a, user, password, hosts)
+    finally:
+        os.close(lock)
+
+
+def _publish_locked(a, user, password, hosts):
+    from sigmondb import publish
     built_at = publish.now_utc()
     window = publish.history_window(built_at, a.history_lookback_h, a.history_from)
     iono = publish.history_window(built_at, a.ionosphere_lookback_h, a.history_from)
@@ -629,8 +677,7 @@ def cmd_publish(a):
                                                    iono_window=iono), built_at)
     fails = publish.publish(tables, hosts, user, password, timeout=a.timeout,
                             out=lambda s: print(s, flush=True), history_days=days,
-                            retention_days=a.history_retention_days, now=built_at,
-                            migrate=a.migrate_history)
+                            retention_days=a.history_retention_days, now=built_at)
     if fails:
         print("publish: %d of %d host+table replacements FAILED"
               % (len(fails), len(hosts) * len(publish.ALL_TABLES)), file=sys.stderr)
@@ -1048,10 +1095,6 @@ def build_parser():
                    help="the same for ionosphere_hourly (default 24: arrivals land late)")
     s.add_argument("--history-from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="backfill: rebuild every history table from this UTC day on")
-    s.add_argument("--migrate-history", action="store_true",
-                   help="first rename a history table that a host still holds as a "
-                        "replace-whole table to <table>__pre_history (once, for "
-                        "ionosphere_hourly; idempotent)")
     s.add_argument("--history-retention-days", type=int, default=365,
                    help="drop history days older than this (default 365)")
     s.set_defaults(fn=cmd_publish)

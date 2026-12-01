@@ -98,10 +98,19 @@ HISTORY TABLES.  heard_path_hourly, heard_listen_hourly and ionosphere_hourly di
   the CODAR arrivals out of their hour for good; 24 h leaves 0.001 %.  The export (export.py)
   calls a day final at lookback + 1 h after its end, per table.
   MIGRATION.  A table that exists on a host as a replace-whole table (no partition key; so
-  ionosphere_hourly before 2026-12-01) cannot take REPLACE PARTITION.  publish
-  --migrate-history renames it to <t>__pre_history (migrate_history) before the run builds the
-  history table; with --history-from it backfills in the same run.  Idempotent: a later run
-  finds the partitioned table and leaves it.
+  ionosphere_hourly before 2026-12-01) cannot take REPLACE PARTITION.  Every run checks first
+  and renames such a table to <t>__pre_history (migrate_history), then builds the history
+  table; it refuses when <t>__pre_history already exists.  So the deploy is a fast-forward:
+  the first hourly run migrates, and a later run finds the partitioned table and leaves it.
+  The backfill stays a separate by-hand run (cli publish --history-from).
+  TODAY'S TARGETS.  A rebuild or backfill resolves every hour's rows against the registry as it
+  stands at the run (receivers, transmitters, waveforms, groups, set-aside windows), not as it
+  stood in that hour.  A backfilled day can therefore differ from what the hourly runs of that
+  day published: a station without a position today, or a transmitter since renamed, drops or
+  moves its rows.
+  ONE RUN AT A TIME.  cli publish holds a lock for the whole run (cli.PUBLISH_LOCK_NAME): two
+  runs would share each <t>__stage.  replace_days also checks that the stage holds every day it
+  swaps in, and refuses a day whose stage partition is missing rather than empty it.
 
 heard_path_hourly: HFDL paths heard, one row per (hour, kind, transmitter end, receiver end,
   frequency); n counts the paths that hour.  Three kinds:
@@ -1194,12 +1203,20 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
     ch.run(_history_create_sql(table + "__stage", table, schema, database))
     if rows:
         ch.run("INSERT INTO %s FORMAT JSONEachRow" % stage, data)
+    staged = _stage_partitions(ch, database, table + "__stage") if have else set()
+    lost = sorted(have - staged)
     for pid in ids:
+        if pid in lost:   # a REPLACE from a stage without the day would empty it
+            continue
         if pid in have:
             ch.run("ALTER TABLE %s REPLACE PARTITION ID '%s' FROM %s" % (live, pid, stage))
         else:
             ch.run("ALTER TABLE %s DROP PARTITION ID '%s'" % (live, pid))
     ch.run("DROP TABLE %s" % stage)
+    if lost:
+        raise PublishError("%s: the stage lost day(s) %s before the swap; those days kept "
+                           "their last rows (another run on the same stage?)"
+                           % (table, " ".join(lost)))
     now = now_utc() if now is None else now
     cutoff = int(now) // 86400 * 86400 - int(retention_days) * 86400
     old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE hour_utc < %d FORMAT TSV"
@@ -1209,6 +1226,13 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
             raise PublishError("%s: unexpected partition id %r" % (table, pid[:40]))
         ch.run("ALTER TABLE %s DROP PARTITION ID '%s'" % (live, pid))
     return len(rows)
+
+
+def _stage_partitions(ch, database, stage):
+    """The partition ids the active parts of database.stage hold."""
+    text = ch.run("SELECT DISTINCT partition_id FROM system.parts WHERE database = '%s' AND "
+                  "table = '%s' AND active FORMAT TSV" % (database, stage))
+    return {p.strip() for p in text.splitlines() if p.strip()}
 
 
 def migrate_history(ch, table, database=DATABASE):
@@ -1257,13 +1281,13 @@ def replace_table(ch, table, rows, schema=None, database=DATABASE):
 
 def publish(tables, hosts, user, password, urlopen=None, out=print, timeout=30.0,
             names=None, schemas=None, database=DATABASE, history_days=None,
-            retention_days=HISTORY_RETENTION_DAYS, now=None, migrate=False):
+            retention_days=HISTORY_RETENTION_DAYS, now=None, migrate=True):
     """Replace every table on every host.  One line per host+table.  Returns the failures
     as (host, table, message); a failure never stops the next table or host.
     names, schemas and database default to this module's own; fleetboard passes its.
     A HISTORY_TABLES table goes through replace_days() over history_days (its window's
     "days": one list for every history table, or {table: days}); without them it is not
-    published.  migrate=True runs migrate_history() on each history table first."""
+    published.  migrate (default True) runs migrate_history() on each history table first."""
     names = ALL_TABLES if names is None else names
     fails = []
     for host in hosts:

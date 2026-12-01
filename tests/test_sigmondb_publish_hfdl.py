@@ -233,6 +233,7 @@ class FakeHistHost:
     def __init__(self):
         self.tables, self.log = {}, []
         self.flat = set()   # tables held as replace-whole (no partition key)
+        self.after_insert = None   # called after each INSERT: lets a test act as a second run
 
     def run(self, sql, data=None):
         s = " ".join(sql.split())
@@ -261,7 +262,14 @@ class FakeHistHost:
                 r = json.loads(ln)
                 self.tables[m.group(1)].setdefault(publish.partition_id(r["hour_utc"]),
                                                    []).append(r)
+            if self.after_insert is not None:
+                self.after_insert(self, m.group(1))
             return ""
+        m = re.match(r"SELECT DISTINCT partition_id FROM system.parts WHERE database = "
+                     r"'sigmondb_public' AND table = '(\w+)' AND active FORMAT TSV$", s)
+        if m:
+            return "".join(p + "\n" for p, rows in self.tables.get(m.group(1), {}).items()
+                           if rows)
         m = re.match(r"ALTER TABLE %s(\w+) REPLACE PARTITION ID '(\d{8})' FROM %s(\w+)$"
                      % (db, db), s)
         if m:
@@ -370,7 +378,8 @@ def test_publish_sends_history_tables_by_day_and_skips_them_without_a_window():
 
 # --- the CLI verb -------------------------------------------------------------------------
 
-def test_cli_publish_passes_the_history_window_and_flags(monkeypatch):
+def test_cli_publish_passes_the_history_window_and_flags(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     seen = {}
     monkeypatch.setattr(cli, "connect", lambda conf: "client")
     monkeypatch.setattr(publish, "now_utc", lambda: DAY + 3 * H + 10.0)
@@ -394,14 +403,13 @@ def test_cli_publish_passes_the_history_window_and_flags(monkeypatch):
     assert seen["iono"]["since"] == DAY - 86400 and seen["iono"]["until"] == DAY + 3 * H
     assert seen["history_days"] == {t: [DAY - 86400, DAY] for t in publish.HISTORY_TABLES}
     assert seen["retention_days"] == 30 and seen["now"] == DAY + 3 * H + 10.0
-    assert seen["migrate"] is False
+    assert "migrate" not in seen         # every run migrates: publish()'s default
     assert cli.main(["publish"]) == 0
     assert seen["window"]["since"] == DAY - 86400   # 03Z minus 6 h falls on the day before
     monkeypatch.setattr(publish, "now_utc", lambda: DAY + 10 * H + 10.0)
-    assert cli.main(["publish", "--migrate-history"]) == 0
+    assert cli.main(["publish"]) == 0
     assert seen["history_days"]["heard_path_hourly"] == [DAY]           # 10Z - 6 h: today
     assert seen["history_days"]["ionosphere_hourly"] == [DAY - 86400, DAY]   # 10Z - 24 h
-    assert seen["migrate"] is True
     assert cli.main(["publish", "--ionosphere-lookback-h", "6"]) == 0
     assert seen["history_days"]["ionosphere_hourly"] == [DAY]
     with pytest.raises(SystemExit):
@@ -586,14 +594,65 @@ def test_publish_migrates_then_backfills_with_per_table_days():
                   "heard_listen_hourly": [_listen(DAY)]}
         days = {"ionosphere_hourly": [DAY - 86400, DAY], "heard_listen_hourly": [DAY]}
         fails = publish.publish(tables, ["h"], "u", "p", out=lines.append, history_days=days,
-                                now=DAY + 2 * H, migrate=True)
+                                now=DAY + 2 * H)
         assert fails == []
         assert "h ionosphere_hourly: migrated, the replace-whole table is now " \
                "ionosphere_hourly__pre_history" in lines
         assert [r["hour_utc"] for r in _iono_rows(host)] == [DAY - 86400 + H, DAY + H]
         lines = []
         assert publish.publish(tables, ["h"], "u", "p", out=lines.append, history_days=days,
-                               now=DAY + 2 * H, migrate=True) == []
+                               now=DAY + 2 * H) == []
         assert not any("migrated" in s for s in lines)
     finally:
         publish.ChHttp = real
+
+
+# --- one run at a time ---------------------------------------------------------------------
+
+def test_a_stage_that_lost_a_day_never_empties_that_day():
+    """A second run that drops and re-creates the shared stage between this run's INSERT and
+    its REPLACE PARTITION: the day keeps its last rows and the run fails loudly."""
+    host, t = FakeHistHost(), "heard_listen_hourly"
+    publish.replace_days(host, t, [_listen(DAY - 86400 + H), _listen(DAY + H)],
+                         [DAY - 86400, DAY], now=DAY + 2 * H)
+    before = host.rows(t)
+
+    def other_run(h, table):
+        h.tables[table] = {}          # the other run's DROP + CREATE of the same stage
+    host.after_insert = other_run
+    with pytest.raises(publish.PublishError, match="lost day"):
+        publish.replace_days(host, t, [_listen(DAY - 86400 + H, frames=7),
+                                       _listen(DAY + H, frames=7)],
+                             [DAY - 86400, DAY], now=DAY + 2 * H)
+    assert host.rows(t) == before
+    assert not any("REPLACE PARTITION" in s for s in host.log[-6:])
+
+
+def test_cli_publish_holds_a_lock_and_a_second_run_waits_then_skips(monkeypatch, tmp_path,
+                                                                    capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    for k, v in (("CH_PUB_USER", "u"), ("CH_PUB_PASSWORD", "p"), ("CH_PUB_HOSTS", "h")):
+        monkeypatch.setenv(k, v)
+    held = cli._try_lock(cli.chirp_state_lock_dir(), cli.PUBLISH_LOCK_NAME)
+    slept = []
+    monkeypatch.setattr(cli, "connect", lambda conf: pytest.fail("must not read"))
+    real = cli._publish_lock
+    monkeypatch.setattr(cli, "_publish_lock", lambda: real(sleep=slept.append))
+    assert cli.main(["publish"]) == 0
+    assert "another publish held publish.lock" in capsys.readouterr().out
+    assert sum(slept) >= cli.PUBLISH_LOCK_WAIT_S
+    os.close(held)
+    # the lock free again: the run goes on, and holds it while it publishes
+    seen = {}
+    monkeypatch.setattr(cli, "connect", lambda conf: "client")
+    monkeypatch.setattr(publish, "read_source", lambda *a, **k: {})
+    monkeypatch.setattr(publish, "build_all", lambda src, built_at, out=print: {})
+
+    def pub(*a, **kw):
+        with pytest.raises(cli.LockRefused):
+            cli._try_lock(cli.chirp_state_lock_dir(), cli.PUBLISH_LOCK_NAME)
+        seen["ran"] = True
+        return []
+    monkeypatch.setattr(publish, "publish", pub)
+    assert cli.main(["publish"]) == 0 and seen["ran"]
+    os.close(cli._try_lock(cli.chirp_state_lock_dir(), cli.PUBLISH_LOCK_NAME))   # released

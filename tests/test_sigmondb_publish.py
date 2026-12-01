@@ -580,7 +580,8 @@ def test_the_password_never_appears_in_urls_logs_or_errors():
 
 # --- the CLI verb -----------------------------------------------------------------------------
 
-def test_cli_publish_reads_env_and_exits_nonzero_on_any_failure(monkeypatch, capsys):
+def test_cli_publish_reads_env_and_exits_nonzero_on_any_failure(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     # FakeServer holds only replace-whole tables: the history tables' reads fail here
     # (test_sigmondb_publish_hfdl covers them).
     src = _AggFails(("ionosphere",), solution=[], transmitter=[], receiver=[_rx("W1AW")])
