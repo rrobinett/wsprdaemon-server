@@ -1,0 +1,10 @@
+[Unit]
+Description=Write IRI's hourly grid into sigmondb_public.iono_model_hourly, hourly at :20
+
+[Timer]
+OnCalendar=*-*-* *:20:00 UTC
+Persistent=true
+Unit=sigmondb-iono-model.service
+
+[Install]
+WantedBy=timers.target

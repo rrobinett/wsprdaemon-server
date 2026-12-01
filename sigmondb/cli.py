@@ -1,10 +1,10 @@
 """python -m sigmondb: ddl, seed, backfill-codar, backfill-hfdl, load, attribute, receiver-positions, solve,
-chirp-seed, chirp-state, chirp, menu, publish, export, set-aside.
+chirp-seed, chirp-state, chirp, menu, publish, iono-model, export, set-aside.
 
 Credentials come from /etc/wsprdaemon/clickhouse.conf (--conf overrides the path in tests).
 No verb takes a password.  publish reads the public servers' credentials from the
 environment (CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS), which its unit's
-EnvironmentFile= sets.  clickhouse_connect is imported only where a verb needs it.
+EnvironmentFile= sets; iono-model reads the same three.  clickhouse_connect is imported only where a verb needs it.
 """
 import argparse
 import re
@@ -685,6 +685,50 @@ def _publish_locked(a, user, password, hosts):
     return 0
 
 
+# One iono-model run at a time: two would share iono_model_hourly__stage.  Its own lock, not
+# publish's: the two jobs write different tables and run from different venvs.  A run that
+# finds the lock held skips with one line; the next hourly run covers it.
+IONO_MODEL_LOCK_NAME = "iono-model.lock"
+
+
+def cmd_iono_model(a):
+    """IRI on the 5-degree grid into sigmondb_public.iono_model_hourly on every host in
+    CH_PUB_HOSTS (sigmondb/iono_model.py).  Exit 1 when F10.7 or the model failed (nothing
+    written, existing rows kept) or any host failed, 2 when the environment lacks
+    credentials, 0 with one line when another run holds the lock."""
+    import os
+    from sigmondb import iono_model
+    user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
+    hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
+    if not (user and password and hosts):
+        print("iono-model: CH_PUB_USER, CH_PUB_PASSWORD and CH_PUB_HOSTS must all be set",
+              file=sys.stderr)
+        return 2
+    try:
+        lock = _try_lock(chirp_state_lock_dir(), IONO_MODEL_LOCK_NAME)
+    except LockRefused as e:
+        if "another run holds" in str(e):
+            print("iono-model: %s; this run skipped, the next one covers it" % e, flush=True)
+            return 0
+        print("iono-model: %s; nothing written" % e, file=sys.stderr)
+        return 1
+    try:
+        fails = iono_model.run(
+            hosts, user, password, fetch=lambda: iono_model.fetch_gfz(a.gfz_url or iono_model.GFZ_URL),
+            lookback_h=a.lookback_h, retention_days=a.retention_days, force=a.force,
+            dry_run=a.dry_run, timeout=a.timeout, out=lambda s: print(s, flush=True))
+    except iono_model.IonoModelError as e:
+        print("iono-model: %s; nothing written, existing rows kept" % e, file=sys.stderr)
+        return 1
+    finally:
+        os.close(lock)
+    if fails:
+        print("iono-model: %d of %d host(s) FAILED" % (len(fails), len(hosts)),
+              file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_export(a):
     """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
     read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
@@ -1098,6 +1142,23 @@ def build_parser():
     s.add_argument("--history-retention-days", type=int, default=365,
                    help="drop history days older than this (default 365)")
     s.set_defaults(fn=cmd_publish)
+    s = sub.add_parser("iono-model",
+                       help="IRI (PyIRI via hamsci-dsp[iri]) foF2/hmF2 on a 5-degree grid, "
+                            "hourly, into sigmondb_public.iono_model_hourly on every host in "
+                            "CH_PUB_HOSTS")
+    s.add_argument("--timeout", type=float, default=120.0, help="seconds per HTTP request")
+    s.add_argument("--lookback-h", type=float, default=48.0,
+                   help="cover the completed hours this far back, and the current hour; "
+                        "whole UTC days are rewritten (default 48)")
+    s.add_argument("--retention-days", type=int, default=365,
+                   help="drop days older than this (default 365)")
+    s.add_argument("--gfz-url", help="GFZ's Kp/ap/F10.7 file (default iono_model.GFZ_URL, "
+                   "the nowcast file)")
+    s.add_argument("--force", action="store_true",
+                   help="rebuild every day of the window, even those already current")
+    s.add_argument("--dry-run", action="store_true",
+                   help="fetch, read state, compute and check; write nothing")
+    s.set_defaults(fn=cmd_iono_model)
     s = sub.add_parser("export",
                        help="write one Parquet file per sigmondb_public table per UTC day, "
                             "and index.json (sigmondb/export.py)")

@@ -40,7 +40,8 @@ REVOKE SELECT ON sigmondb.waveform FROM public_web;
 REVOKE SELECT ON fleet.station_map FROM public_web;
 
 -- What stays: the public sigmondb tables, and WD's public data the pages and wspr.live
--- users read.  Re-granting an existing grant is a no-op.
+-- users read.  Re-granting an existing grant is a no-op.  sigmondb_public.* covers every table
+-- there, those a later job adds included (iono_model_hourly, sigmondb/iono_model.py).
 GRANT SELECT ON sigmondb_public.* TO public_web;
 GRANT SELECT ON web.* TO public_web;
 GRANT SELECT ON wspr.* TO public_web;

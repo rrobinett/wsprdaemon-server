@@ -134,6 +134,10 @@ heard_listen_hourly: per reporter (grid6), HFDL band and hour, from hfdl_listen:
   seconds and frame counts, so a reader can tell "not listening" from "listened, heard
   nothing".  Join it to heard_path_hourly on (rx_id, band, hour_utc).
 
+iono_model_hourly: IRI's foF2 and hmF2 per 5-degree cell and UTC hour.  A history table built
+  by its own job (sigmondb/iono_model.py, cli iono-model), not by this module's publish(); it
+  reuses replace_days and the HISTORY layout (hour_utc there is DateTime('UTC')).
+
 The publisher's credentials come from the environment (CH_PUB_USER, CH_PUB_PASSWORD,
 CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed from
 every message this module prints or returns.
@@ -249,6 +253,13 @@ SCHEMAS = {
         ("band", "String"), ("spans", "UInt32"), ("span_s", "UInt32"),
         ("covered_s", "Float64"), ("frames", "UInt32"), ("squitters", "UInt32"),
         ("aircraft_frames", "UInt32"), ("built_at_utc", "Float64")],
+    # Built by sigmondb/iono_model.py (cli iono-model, its own venv and timer), never by
+    # publish(); it shares replace_days and this layout.  Not in ALL_TABLES.
+    "iono_model_hourly": [
+        ("hour_utc", "DateTime('UTC')"), ("cell_lat", "Float32"), ("cell_lon", "Float32"),
+        ("fof2_mhz", "Float32"), ("hmf2_km", "Float32"), ("f107", "Float32"),
+        ("f107_date", "Date"), ("model", "LowCardinality(String)"),
+        ("built_at_utc", "Float64")],
 }
 # The history tables' layout on the public hosts (replace_days).
 HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
@@ -256,6 +267,7 @@ HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
     "heard_listen_hourly": "hour_utc, rx_id, band",
     "ionosphere_hourly": "hour_utc, reporter_id, target_id",
+    "iono_model_hourly": "hour_utc, cell_lat, cell_lon",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
