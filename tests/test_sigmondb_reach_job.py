@@ -55,6 +55,7 @@ def test_station_rows_name_the_sources():
 class FakeCh:
     log = []
     model_hours = ()
+    fail_model = ()          # hosts whose model read raises
 
     def __init__(self, base, user, password, timeout=0, urlopen=None):
         self.base = base
@@ -67,6 +68,8 @@ class FakeCh:
         if sql.startswith("EXISTS"):
             return "1\n"
         if "reach:model" in sql:
+            if self.base in FakeCh.fail_model:
+                raise RuntimeError("boom")
             return "".join("%d\t%s\t%s\t8.0\t300\n" % (h, la, lo) for h in FakeCh.model_hours
                            for la in (42.5, 47.5) for lo in (-92.5, -72.5, -97.5))
         return ""
@@ -76,12 +79,12 @@ class FakeCh:
 def fake(monkeypatch):
     FakeCh.log = []
     FakeCh.model_hours = ()
+    FakeCh.fail_model = ()
     monkeypatch.setattr(publish, "ChHttp", FakeCh)
     monkeypatch.setattr(publish, "replace_days", lambda ch, t, rows, days, **k: (
         FakeCh.log.append("replace_days %s %d" % (t, len(rows))) or len(rows)))
     monkeypatch.setattr(publish, "replace_table", lambda ch, t, rows, **k: (
         FakeCh.log.append("replace_table %s %d" % (t, len(rows))) or len(rows)))
-    monkeypatch.setattr(ev, "read_gs_positions", lambda src: {})
     far = reach.Station("x", "EN34aa", 0, 0, "", "", ())  # noqa: F841
     P = ev.Path
     monkeypatch.setattr(ev, "wspr_paths", lambda src, h, roster, out=print: [
@@ -122,3 +125,56 @@ def test_cli_verb_registered_and_needs_credentials(monkeypatch, capsys):
         monkeypatch.delenv(k, raising=False)
     assert cli.main(["view-from-here", "--dry-run"]) == 2
     assert "CH_PUB_USER" in capsys.readouterr().err
+
+
+def test_failed_iri_read_leaves_stored_model_rows_and_is_not_no_iri(fake):
+    fake.fail_model = ("h1",)
+    lines = []
+    fails = rj.run(object(), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
+    assert not [x for x in fake.log if x.startswith("replace_days reach_model_hourly")]
+    assert [x for x in fake.log if x.startswith("replace_days reach_evidence_hourly")]
+    assert not [ln for ln in lines if ln.startswith("no IRI")]
+    assert any("iono_model_hourly: read FAILED" in ln for ln in lines)
+    assert not any("reach_model_hourly" in x and "SELECT" in x and "FROM" in x
+                   for x in fake.log if "stored" in x)
+    assert [f[:2] for f in fails] == [("source", "iono_model_hourly")]
+
+
+def test_second_host_answers_when_the_first_fails_and_the_run_is_clean(fake):
+    fake.fail_model = ("h1",)
+    fake.model_hours = tuple(DAY + k * H for k in range(-1, 5))
+    lines = []
+    fails = rj.run(object(), ["h1", "h2"], "u", "p", now=NOW, out=lines.append, roster=[STN])
+    assert fails == []
+    assert any("h1 iono_model_hourly: read FAILED" in ln for ln in lines)
+    assert not [ln for ln in lines if ln.startswith("no IRI")]
+    # both hosts get the day's model rows: yesterday's 23:00, today's 00-04 (5 h)
+    assert fake.log.count("replace_days reach_model_hourly 2304") == 2
+    assert fake.log.count("replace_days reach_model_hourly %d" % (5 * 2304)) == 2
+
+
+def test_skip_line_prints_once_per_station_and_source_per_run(fake, monkeypatch):
+    monkeypatch.setattr(ev, "psk_paths", lambda src, h, roster, out=print: (
+        ev._on_source(roster, "psk_rx", "psk", out) and []))
+    lines = []
+    rj.run(object(), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
+    assert len([ln for ln in lines if "T1 has no psk_rx" in ln]) == 1
+
+
+def test_hfdl_positions_come_from_a_host_that_answers(fake, monkeypatch):
+    orig = FakeCh.run
+
+    def run(self, sql, data=None):
+        if "reach:gs_positions" in sql and self.base == "h1":
+            raise RuntimeError("down")
+        return orig(self, sql, data)
+    monkeypatch.setattr(FakeCh, "run", run)
+    assert rj.run(object(), ["h1", "h2"], "u", "p", now=NOW, out=lambda s: None,
+                  roster=[STN]) == []
+    lines = []
+    fake.log.clear()
+    monkeypatch.setattr(FakeCh, "run", lambda self, sql, data=None: (_ for _ in ()).throw(
+        RuntimeError("down")) if "reach:gs_positions" in sql else orig(self, sql, data))
+    fails = rj.run(object(), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
+    assert [f[:2] for f in fails] == [("source", "gs_positions")]
+    assert not [x for x in fake.log if x.startswith("replace")]

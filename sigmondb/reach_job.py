@@ -18,6 +18,13 @@ HOURS.  iono_cells.plan_hours: the last 6 completed hours; the 03 UTC run rebuil
 too; `since` rebuilds every hour from its UTC day on.  Each touched UTC day goes in whole
 (publish.replace_days), its other hours read back as stored.  A failed source read for a day
 writes nothing for that day.
+
+FAILED READS.  The HFDL ground-station positions come from sigmondb_public.transmitters, tried
+on each public host in turn; when none answers, the run aborts with nothing written, because
+evidence written without HFDL would replace the day whole and wipe the HFDL rows already there.
+IRI is read the same way, host by host; one host failing while another answers is no failure.
+When none answers, reach_model_hourly is left alone (its stored rows stay) and the run records
+one failure; that differs from an hour the model simply lacks, which logs "no IRI for <hour>".
 """
 import time
 
@@ -70,6 +77,23 @@ def evidence_rows(src, hour, roster, gs_pos, built_at, out=print):
     return rows
 
 
+class ReadError(Exception):
+    """A host could not give the model or the positions."""
+
+
+def read_gs_positions(ch):
+    """{gs_id: (lat, lon)} of the HFDL ground stations, from one public host."""
+    text = ch.run("/* reach:gs_positions */ SELECT toUInt32OrZero(substring(tx_id, 6)), lat, lon "
+                  "FROM %s.transmitters WHERE startsWith(tx_id, 'hfdl:') AND lat IS NOT NULL "
+                  "AND lon IS NOT NULL FORMAT TSV" % DATABASE)
+    out = {}
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 3:
+            out[int(f[0])] = (float(f[1]), float(f[2]))
+    return out
+
+
 def _num(x):
     return None if x == "\\N" or x == "" else float(x)
 
@@ -78,15 +102,16 @@ def read_iri(ch, a, b):
     """({hour: {cell: (foF2, hmF2)}}, {hour: [{cell, floor_p90_mhz, ceiling_p10_mhz}]}) of the
     hours of [a, b), from one public host; empty dicts where a table is absent."""
     grids, cells = {}, {}
-    if ch.run("EXISTS TABLE %s.iono_model_hourly" % DATABASE).strip() == "1":
-        text = ch.run("/* reach:model */ SELECT toUInt32(hour_utc), cell_lat, cell_lon, fof2_mhz, "
-                      "hmf2_km FROM %s.iono_model_hourly WHERE hour_utc >= %d AND hour_utc < %d "
-                      "FORMAT TSV" % (DATABASE, int(a), int(b)))
-        for line in text.splitlines():
-            f = line.split("\t")
-            if len(f) == 5:
-                grids.setdefault(int(f[0]), {})[ic.cell_of(float(f[1]), float(f[2]))] = (
-                    _num(f[3]), _num(f[4]))
+    if ch.run("EXISTS TABLE %s.iono_model_hourly" % DATABASE).strip() != "1":
+        raise ReadError("iono_model_hourly does not exist on this host")
+    text = ch.run("/* reach:model */ SELECT toUInt32(hour_utc), cell_lat, cell_lon, fof2_mhz, "
+                  "hmf2_km FROM %s.iono_model_hourly WHERE hour_utc >= %d AND hour_utc < %d "
+                  "FORMAT TSV" % (DATABASE, int(a), int(b)))
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 5:
+            grids.setdefault(int(f[0]), {})[ic.cell_of(float(f[1]), float(f[2]))] = (
+                _num(f[3]), _num(f[4]))
     if ch.run("EXISTS TABLE %s.iono_cell_hourly" % DATABASE).strip() == "1":
         text = ch.run("/* reach:cells */ SELECT toUInt32(hour_utc), cell_lat, cell_lon, "
                       "floor_p90_mhz, ceiling_p10_mhz FROM %s.iono_cell_hourly WHERE "
@@ -145,20 +170,34 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
         fails.append((host, what, msg))
         out("%s %s: FAILED: %s" % (host, what, msg))
 
-    try:
-        gs_pos = ev.read_gs_positions(src)
-    except Exception as e:
-        msg = src.scrub(str(e) if isinstance(e, publish.PublishError)
-                        else "%s: %s" % (type(e).__name__, e))
-        out("HFDL ground stations: read FAILED, nothing written: %s" % msg)
+    def first_answer(what, fn):
+        """fn(ch) on each public host in turn; (result, True) from the first that answers.  A
+        host that fails is logged, not counted: the run fails only when none answers."""
+        for host, ch in chs:
+            try:
+                return fn(ch), True
+            except Exception as e:
+                out("%s %s: read FAILED: %s" % (host, what, ch.scrub(
+                    str(e) if isinstance(e, (publish.PublishError, ReadError))
+                    else "%s: %s" % (type(e).__name__, e))))
+        return None, False
+
+    gs_pos, ok = first_answer("transmitters (HFDL ground stations)", read_gs_positions)
+    if not ok:
+        msg = "no public host answered"
+        out("HFDL ground stations: read FAILED on every host, nothing written")
         return [("source", "gs_positions", msg)]
-    grids, cells = {}, {}
-    for host, ch in chs:
-        try:
-            grids, cells = read_iri(ch, min(hours), until)
-            break
-        except Exception as e:
-            host_failed(host, ch, "iono_model_hourly read", e)
+    iri, iri_ok = first_answer("iono_model_hourly", lambda ch: read_iri(ch, min(hours), until))
+    grids, cells = iri if iri_ok else ({}, {})
+    if not iri_ok:
+        out("IRI read FAILED on every host: %s not written, its stored rows stay" % MODEL_TABLE)
+        fails.append(("source", "iono_model_hourly", "no public host answered"))
+    seen_lines = set()
+
+    def ev_out(line):     # "<station> has no <field>" repeats every hour: once per run
+        if line not in seen_lines:
+            seen_lines.add(line)
+            out(line)
     if not dry_run:
         srows = station_rows(roster, built_at)
         for host, ch in chs:
@@ -175,13 +214,13 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
         ev_rows, md_rows = [], []
         try:
             for h in todo:
-                rows = evidence_rows(src, h, roster, gs_pos, built_at, out)
+                rows = evidence_rows(src, h, roster, gs_pos, built_at, ev_out)
                 by_st = {}
                 for r in rows:
                     by_st.setdefault(r["station"], []).append(r)
                 mod = model_rows_for_hour(roster, grids.get(h, {}), cells.get(h, []), h,
                                           built_at)
-                if not any(mod.values()):
+                if iri_ok and not any(mod.values()):
                     out("no IRI for %s" % _stamp(h))
                 for s in roster:
                     e, m = by_st.get(s.station, []), mod[s.station]
@@ -199,13 +238,16 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
             continue
         if dry_run:
             continue
+        tables = (EVIDENCE_TABLE, MODEL_TABLE) if iri_ok else (EVIDENCE_TABLE,)
         for host, ch in chs:
             try:
-                kept = {t: ic.read_stored(ch, t, day, keep) for t in (EVIDENCE_TABLE, MODEL_TABLE)}
+                kept = {t: ic.read_stored(ch, t, day, keep) for t in tables}
             except Exception as e:
                 host_failed(host, ch, "stored rows %s" % _day_of(day), e)
                 continue
             for table, rows in ((EVIDENCE_TABLE, ev_rows), (MODEL_TABLE, md_rows)):
+                if table not in tables:
+                    continue
                 try:
                     n = publish.replace_days(ch, table, kept[table] + rows, [day],
                                              retention_days=retention_days, now=now,
