@@ -7,8 +7,9 @@ A FAR END.  The other end of a path, by position.  WSPR and PSK Reporter place a
   transmitter locator on one band.  An HFDL ground station sits at its published position in
   sigmondb_public.transmitters (tx_id 'hfdl:<gs_id>'); an aircraft, by its ICAO address, at the
   earliest position any of the station's reporters decoded from it in the hour, per band (a
-  frame without an ICAO address stays out: it names no distinct aircraft).  bin_paths counts distinct far ends per bin, by position: two Paths at
-  one position count once, and a far end both heard and missed counts as heard.
+  frame without an ICAO address stays out: it names no distinct aircraft).  bin_paths counts
+  distinct far ends per bin, by position: two Paths at one position count once, and a far end
+  both heard and missed counts as heard.
 
 A MISS NEEDS PROOF.  The station missed a far end only when the far end provably sent and the
   station provably listened, on that band, in the same stretch of time, and the station decoded
@@ -18,11 +19,17 @@ A MISS NEEDS PROOF.  The station missed a far end only when the far end provably
           and at least MISS_MIN_NOISE_SLOTS slot with noise proof or MISS_MIN_SPOT_SLOTS slots
           with spot proof.  Heard: wspr.rx and wsprdaemon.spots rows under the station's
           wspr_rx, best SNR per transmitter locator and band.
-  FT8/FT4 pskreporter.rx, in 2-minute buckets (a WSPR slot).  A transmitter sent in a bucket
-          when MISS_TX_MIN_RX (2) distinct receivers decoded it there on the band.  The station
-          listened in a bucket when it decoded any FT8/FT4 spot there on the band.  A miss needs
-          MISS_MIN_SPOT_SLOTS (3) buckets with both and no decode of that transmitter by the
-          station in the whole hour.  PSK Reporter records no noise, so spots are the only proof.
+  FT8/FT4 pskreporter.rx, in 2-minute buckets (a WSPR slot), each mode apart: listening,
+          sending and hearing all count per (station, band, mode).  A transmitter sent in a
+          bucket when MISS_TX_MIN_RX (2) distinct receivers decoded it there on the band and
+          mode.  The station listened in a bucket when it decoded any spot there on the band
+          and mode.  The station listened for the transmitter only when the transmitter's
+          frequency lies within the span the station itself decoded on that band and mode in
+          the hour (its lowest to its highest decode frequency, widened by PSK_SPAN_MARGIN_HZ,
+          1.5 kHz, each side): a decoder hears its own passband, not the whole band.  A miss
+          needs MISS_MIN_SPOT_SLOTS (3) buckets with both and no decode of that transmitter by
+          the station on that mode in the whole hour.  PSK Reporter records no noise, so spots
+          are the only proof.
   HFDL    sigmondb.hfdl_frame.  Heard: ground stations (squitter, ground_to_air) and aircraft
           (air_to_ground with a position, kept only from AIR_MIN_KM, 800 km); SNR is signal
           minus noise level.  Missed, ground stations only: two or more reporters other than
@@ -54,6 +61,7 @@ from sigmondb.set_aside import not_set_aside
 EVIDENCE_COLUMNS = ("station", "source", "band", "bearing_bin", "dist_bin", "heard",
                     "missed", "heard_scored", "missed_scored", "snr_best", "snr_med")
 PSK_MODES = ("FT8", "FT4")
+PSK_SPAN_MARGIN_HZ = 1500
 AIR_MIN_KM = 800.0
 HFDL_LISTEN_MIN_S = 1800.0
 HFDL_GS_MIN_OTHERS = 2
@@ -74,12 +82,14 @@ class Path(NamedTuple):
 
 WSPR_HEARD_DTYPE = [("st", "<u2"), ("b", "u1"), ("tx_lat", "<f4"), ("tx_lon", "<f4"),
                     ("khz", "<u4"), ("snr", "<f4")]
-# kind 1: a heard transmitter locator (snr its best); kind 0: a candidate miss, with the
-# buckets the station decoded the transmitter in (hmask), the buckets MISS_TX_MIN_RX receivers
-# did (onair) and the buckets the station decoded anything on the band (lmask).
-PSK_DTYPE = [("kind", "u1"), ("st", "<u2"), ("b", "u1"), ("tx_lat", "<f4"), ("tx_lon", "<f4"),
-             ("khz", "<u4"), ("hmask", "<u4"), ("onair", "<u4"), ("lmask", "<u4"),
-             ("snr", "<f4")]
+# m: the mode, 1-based in PSK_MODES; hz: a transmitter's median frequency in the hour.
+# kind 1: a heard transmitter locator (snr its best).  kind 2: the station's listening on a
+# band and mode: the buckets it decoded anything in (lmask) and the span of its decode
+# frequencies (lo_hz..hi_hz).  kind 0: a candidate miss, with the buckets the station decoded
+# the transmitter in (hmask) and the buckets MISS_TX_MIN_RX receivers did (onair).
+PSK_DTYPE = [("kind", "u1"), ("st", "<u2"), ("b", "u1"), ("m", "u1"), ("tx_lat", "<f4"),
+             ("tx_lon", "<f4"), ("hz", "<u4"), ("lo_hz", "<u4"), ("hi_hz", "<u4"),
+             ("hmask", "<u4"), ("onair", "<u4"), ("lmask", "<u4"), ("snr", "<f4")]
 # kind 0: a ground station on a frequency, per reporter (rep, 1-based in the query's reporter
 # list; 0 = every reporter off the roster, n their distinct count); kind 1: an aircraft (by its
 # ICAO address) heard by a station, rep then 1-based in the stations, at the earliest fix any of
@@ -141,41 +151,53 @@ def wspr_heard_sql(a, b, names):
 
 
 def psk_sql(a, b, names):
-    """pskreporter.rx FT8/FT4 over [a, b): the heard rows and the candidate misses of the
-    stations under the given rx_signs, PSK_DTYPE.  A candidate already has MISS_MIN_SPOT_SLOTS
-    buckets with the transmitter on the air and the station listening; psk_paths_of applies the
-    whole rule."""
+    """pskreporter.rx FT8/FT4 over [a, b), PSK_DTYPE: the heard rows, the listening rows and
+    the candidate misses of the stations under the given rx_signs, each per (station, band,
+    mode).  A candidate already has the station's band and mode, a frequency inside its decoded
+    span and MISS_MIN_SPOT_SLOTS buckets with the transmitter on the air and the station
+    listening; psk_paths_of applies the whole rule again from the listening rows."""
     up = [n.upper() for n in names]
     arr, inn = _arr(up), _in(up)
     bit = "bitShiftLeft(toUInt32(1), k)"
     base = ("(SELECT time, frequency, snr, tx_sign, rx_sign, tx_loc, tx_lat, tx_lon, "
-            "toUInt8(%s) AS b, toUInt8(intDiv(toUInt32(time) - %d, %d)) AS k FROM pskreporter.rx "
+            "toUInt8(%s) AS b, toUInt8(indexOf(%s, toString(mode))) AS m, "
+            "toUInt8(intDiv(toUInt32(time) - %d, %d)) AS k FROM pskreporter.rx "
             "WHERE %s AND mode IN (%s) AND frequency >= %d AND frequency <= %d)"
-            % (_bands_sql("frequency", reach.AMATEUR_BANDS), int(a), ic.SLOT_S, _window(a, b),
-               ", ".join(_q(m) for m in PSK_MODES), AMATEUR_MIN_HZ, AMATEUR_MAX_HZ))
+            % (_bands_sql("frequency", reach.AMATEUR_BANDS), _arr(PSK_MODES), int(a), ic.SLOT_S,
+               _window(a, b), ", ".join(_q(m) for m in PSK_MODES), AMATEUR_MIN_HZ,
+               AMATEUR_MAX_HZ))
     st = "toUInt16(indexOf(%s, upper(toString(rx_sign))))" % arr
-    heard = ("SELECT toUInt8(1) AS kind, %s AS st, b AS bb, toFloat32(any(tx_lat)) AS tla, "
-             "toFloat32(any(tx_lon)) AS tlo, toUInt32(round(median(frequency) / 1000)) AS khz, "
-             "toUInt32(0) AS hmask, toUInt32(0) AS onair, toUInt32(0) AS lmask, "
+    z = "toUInt32(0)"
+    heard = ("SELECT toUInt8(1) AS kind, %s AS st, b AS bb, m AS mm, "
+             "toFloat32(any(tx_lat)) AS tla, toFloat32(any(tx_lon)) AS tlo, "
+             "toUInt32(round(median(frequency))) AS hz, "
+             "%s AS lo, %s AS hi, %s AS hmask, %s AS onair, %s AS lmask, "
              "toFloat32(max(snr)) AS snr FROM %s WHERE b > 0 AND upper(rx_sign) IN %s AND %s "
-             "GROUP BY st, upper(tx_loc), bb" % (st, base, inn, TX_GOOD))
-    lis = ("SELECT %s AS st, b, groupBitOr(%s) AS lmask FROM %s WHERE b > 0 AND upper(rx_sign) IN %s "
-           "GROUP BY st, b" % (st, bit, base, inn))
-    air = ("SELECT tx, b, groupBitOr(if(on2, %s, toUInt32(0))) AS onair, any(la) AS tla, "
-           "any(lo) AS tlo, toUInt32(round(median(fq) / 1000)) AS khz FROM (SELECT "
-           "upper(toString(tx_sign)) AS tx, b, k, uniqExact(upper(rx_sign)) >= %d AS on2, "
+             "GROUP BY st, upper(tx_loc), bb, mm" % (st, z, z, z, z, z, base, inn, TX_GOOD))
+    lis = ("SELECT %s AS st, b, m, groupBitOr(%s) AS lmask, toUInt32(min(frequency)) AS lo, "
+           "toUInt32(max(frequency)) AS hi FROM %s WHERE b > 0 AND upper(rx_sign) IN %s "
+           "GROUP BY st, b, m" % (st, bit, base, inn))
+    listening = ("SELECT toUInt8(2), st, b, m, toFloat32(0), toFloat32(0), %s, lo, hi, %s, %s, "
+                 "lmask, toFloat32(0) FROM (%s)" % (z, z, z, lis))
+    air = ("SELECT tx, b, m, groupBitOr(if(on2, %s, toUInt32(0))) AS onair, any(la) AS tla, "
+           "any(lo) AS tlo, toUInt32(round(median(fq))) AS hz FROM (SELECT "
+           "upper(toString(tx_sign)) AS tx, b, m, k, uniqExact(upper(rx_sign)) >= %d AS on2, "
            "any(tx_lat) AS la, any(tx_lon) AS lo, median(frequency) AS fq FROM %s WHERE b > 0 "
-           "AND %s GROUP BY tx, b, k) GROUP BY tx, b HAVING onair != 0"
+           "AND %s GROUP BY tx, b, m, k) GROUP BY tx, b, m HAVING onair != 0"
            % (bit, ic.MISS_TX_MIN_RX, base, TX_GOOD))
-    hrd = ("SELECT %s AS st, upper(toString(tx_sign)) AS tx, b, groupBitOr(%s) AS hmask FROM %s "
-           "WHERE b > 0 AND upper(rx_sign) IN %s GROUP BY st, tx, b" % (st, bit, base, inn))
-    missed = ("SELECT toUInt8(0), l.st, l.b, toFloat32(o.tla), toFloat32(o.tlo), "
-              "toUInt32(o.khz), toUInt32(ifNull(h.hmask, 0)), toUInt32(o.onair), "
-              "toUInt32(l.lmask), toFloat32(0) FROM (%s) AS l INNER JOIN (%s) AS o ON o.b = l.b "
-              "LEFT JOIN (%s) AS h ON h.st = l.st AND h.tx = o.tx AND h.b = l.b "
-              "WHERE bitCount(bitAnd(o.onair, l.lmask)) >= %d"
-              % (lis, air, hrd, ic.MISS_MIN_SPOT_SLOTS))
-    return "/* reach:psk */ %s UNION ALL %s FORMAT RowBinary" % (heard, missed)
+    hrd = ("SELECT %s AS st, upper(toString(tx_sign)) AS tx, b, m, groupBitOr(%s) AS hmask "
+           "FROM %s WHERE b > 0 AND upper(rx_sign) IN %s GROUP BY st, tx, b, m"
+           % (st, bit, base, inn))
+    missed = ("SELECT toUInt8(0), l.st, l.b, l.m, toFloat32(o.tla), toFloat32(o.tlo), "
+              "toUInt32(o.hz), %s, %s, toUInt32(ifNull(h.hmask, 0)), toUInt32(o.onair), %s, "
+              "toFloat32(0) FROM (%s) AS l INNER JOIN (%s) AS o ON o.b = l.b AND o.m = l.m "
+              "LEFT JOIN (%s) AS h ON h.st = l.st AND h.tx = o.tx AND h.b = l.b AND h.m = l.m "
+              "WHERE o.hz + %d >= l.lo AND o.hz <= l.hi + %d "
+              "AND bitCount(bitAnd(o.onair, l.lmask)) >= %d"
+              % (z, z, z, lis, air, hrd, PSK_SPAN_MARGIN_HZ, PSK_SPAN_MARGIN_HZ,
+                 ic.MISS_MIN_SPOT_SLOTS))
+    return "/* reach:psk */ %s UNION ALL %s UNION ALL %s FORMAT RowBinary" % (
+        heard, listening, missed)
 
 
 def hfdl_frame_sql(a, b, names, station_of=None):
@@ -323,25 +345,37 @@ def wspr_paths(src, hour, roster, out=print):
 
 # --- FT8/FT4 --------------------------------------------------------------------------------
 
+def psk_listened(f_hz, lo_hz, hi_hz):
+    """True when a transmitter at f_hz lies in the station's decoded span, widened by
+    PSK_SPAN_MARGIN_HZ each side."""
+    return lo_hz - PSK_SPAN_MARGIN_HZ <= f_hz <= hi_hz + PSK_SPAN_MARGIN_HZ
+
+
 def psk_paths_of(rows, on, names):
-    """PSK_DTYPE rows -> Paths: heard rows as they come; a candidate becomes a miss only with
-    no decode in the hour and MISS_MIN_SPOT_SLOTS buckets on the air and listened."""
+    """PSK_DTYPE rows -> Paths: heard rows as they come; a candidate becomes a miss only when
+    the station listened on its band and mode (a kind 2 row), its frequency lies in the
+    station's decoded span there (psk_listened), the station never decoded it on that mode in
+    the hour, and MISS_MIN_SPOT_SLOTS buckets had it on the air and the station listening."""
+    listening = {(int(r["st"]), int(r["b"]), int(r["m"])): r for r in rows if int(r["kind"]) == 2}
     out = []
     for r in rows:
-        i = int(r["st"])
-        if not 0 < i <= len(names):
+        i, kind = int(r["st"]), int(r["kind"])
+        if kind == 2 or not 0 < i <= len(names):
             continue
-        f = int(r["khz"]) / 1000.0
-        heard = int(r["kind"]) == 1
+        f = int(r["hz"]) / 1e6
+        heard = kind == 1
         if not heard:
+            li = listening.get((i, int(r["b"]), int(r["m"])))
+            if li is None or not psk_listened(int(r["hz"]), int(li["lo_hz"]), int(li["hi_hz"])):
+                continue
             hm = int(r["hmask"])
-            both = int(r["onair"]) & int(r["lmask"]) & ~hm & 0xFFFFFFFF
+            both = int(r["onair"]) & int(li["lmask"]) & ~hm & 0xFFFFFFFF
             if hm != 0 or bin(both).count("1") < ic.MISS_MIN_SPOT_SLOTS:
                 continue
         for st, ns in on:
             if names[i - 1] in {n.upper() for n in ns}:
-                out.append(Path(st.station, "psk", f, _f(r["tx_lat"]), _f(r["tx_lon"]), heard,
-                                float(r["snr"]) if heard else None))
+                out.append(Path(st.station, "psk", _f(f), _f(r["tx_lat"]), _f(r["tx_lon"]),
+                                heard, float(r["snr"]) if heard else None))
     return out
 
 

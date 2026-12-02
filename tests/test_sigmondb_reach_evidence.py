@@ -185,23 +185,33 @@ def test_wspr_heard_sql_shape():
 
 # --- FT8/FT4 --------------------------------------------------------------------------------
 
+FT8, FT4 = 1, 2           # rev.PSK_MODES, 1-based
+
+
+def _psk_listen(lmask, lo_hz, hi_hz, b=14, m=FT8, st=1):
+    return (2, st, b, m, 0.0, 0.0, 0, lo_hz, hi_hz, 0, 0, lmask, 0.0)
+
+
+def _psk_cand(far, hmask, onair, hz=14_075_500, b=14, m=FT8, st=1):
+    return (0, st, b, m, far[0], far[1], hz, 0, 0, hmask, onair, 0, 0.0)
+
+
 def test_psk_missed_needs_two_other_receivers_and_listening():
     st = _station()
     far = [_dest(st.lat, st.lon, 30 * k, 1500 + 100 * k) for k in range(5)]
-
-    def cand(i, hmask, onair, lmask):
-        return (0, 1, 14, far[i][0], far[i][1], 14074, hmask, onair, lmask, 0.0)
     rows = np.array([
-        cand(0, 0, 0b0111, 0b0111),        # 3 buckets on the air and listened: missed
-        cand(1, 0, 0b0111, 0b0011),        # listened in 2 of them only
-        cand(2, 0, 0b0011, 0b1111),        # two other receivers in 2 buckets only
-        cand(3, 0b1000, 0b0111, 0b1111),   # decoded once in the hour: never missed
-        (1, 1, 14, far[4][0], far[4][1], 14074, 0, 0, 0, -7.0),       # heard
+        _psk_listen(0b0111, 14_074_300, 14_076_900),
+        _psk_cand(far[0], 0, 0b0111),        # 3 buckets on the air and listened: missed
+        _psk_cand(far[1], 0, 0b1110),        # listened in 2 of them only
+        _psk_cand(far[2], 0, 0b0011),        # two other receivers in 2 buckets only
+        _psk_cand(far[3], 0b1000, 0b0111),   # decoded once in the hour: never missed
+        (1, 1, 14, FT8, far[4][0], far[4][1], 14_074_000, 0, 0, 0, 0, 0, -7.0),   # heard
     ], dtype=rev.PSK_DTYPE)
     src = FakeSrc({"reach:psk": rows})
     paths = rev.psk_paths(src, HOUR, [st], out=Lines())
     mis = [p for p in paths if not p.heard]
     assert len(mis) == 1 and mis[0].lat == pytest.approx(far[0][0], abs=1e-4)
+    assert mis[0].f_mhz == pytest.approx(14.0755)
     assert [(p.heard, p.snr, p.f_mhz) for p in paths if p.heard] == [(True, -7.0, 14.074)]
     sql = src.sql[0]
     assert "FROM pskreporter.rx WHERE time >= toDateTime(%d) AND time < toDateTime(%d)" % (
@@ -211,6 +221,56 @@ def test_psk_missed_needs_two_other_receivers_and_listening():
     assert "intDiv(toUInt32(time) - %d, %d)" % (HOUR, ic.SLOT_S) in sql
     assert sql.count("FROM pskreporter.rx") >= 3 and sql.endswith("FORMAT RowBinary")
     assert sql.count("/* reach:psk */") == 1
+
+
+def test_psk_ft4_transmitter_where_the_station_decoded_only_ft8_is_no_miss():
+    st = _station()
+    far = _dest(st.lat, st.lon, 60, 2500)
+    rows = np.array([
+        _psk_listen(0b1111, 14_074_200, 14_076_800, m=FT8),
+        _psk_cand(far, 0, 0b1111, hz=14_081_000, m=FT4),       # FT4: the station never listened
+        _psk_cand(far, 0, 0b1111, hz=14_075_000, m=FT4),       # same, inside the FT8 span
+    ], dtype=rev.PSK_DTYPE)
+    assert rev.psk_paths(FakeSrc({"reach:psk": rows}), HOUR, [st], out=Lines()) == []
+    # the query keeps the modes apart in every part of the rule
+    sql = rev.psk_sql(HOUR, HOUR + 3600, ["W0AAA"])
+    assert "toUInt8(indexOf(['FT8', 'FT4'], toString(mode))) AS m" in sql
+    assert "GROUP BY st, b, m" in sql and "GROUP BY tx, b, m" in sql
+    assert "GROUP BY st, tx, b, m" in sql and "GROUP BY st, upper(tx_loc), bb, mm" in sql
+    assert "ON o.b = l.b AND o.m = l.m" in sql and "h.b = l.b AND h.m = l.m" in sql
+
+
+def test_psk_transmitter_outside_the_decoded_span_is_no_miss():
+    st = _station()
+    far = [_dest(st.lat, st.lon, 100 + 20 * k, 3000) for k in range(4)]
+    lo, hi = 14_074_200, 14_076_800
+    rows = np.array([
+        _psk_listen(0b1111, lo, hi),
+        _psk_cand(far[0], 0, 0b1111, hz=hi + 10_000),                 # 10 kHz above: no miss
+        _psk_cand(far[1], 0, 0b1111, hz=lo - 10_000),                 # 10 kHz below: no miss
+        _psk_cand(far[2], 0, 0b1111, hz=hi + rev.PSK_SPAN_MARGIN_HZ), # on the margin: missed
+        _psk_cand(far[3], 0, 0b1111, hz=(lo + hi) // 2),              # inside: missed
+    ], dtype=rev.PSK_DTYPE)
+    mis = rev.psk_paths(FakeSrc({"reach:psk": rows}), HOUR, [st], out=Lines())
+    assert sorted(round(p.lat, 3) for p in mis) == sorted(round(f[0], 3) for f in far[2:])
+    assert all(not p.heard and p.snr is None for p in mis)
+    sql = rev.psk_sql(HOUR, HOUR + 3600, ["W0AAA"])
+    assert "min(frequency)" in sql and "max(frequency)" in sql
+    assert "o.hz + %d >= l.lo AND o.hz <= l.hi + %d" % (
+        rev.PSK_SPAN_MARGIN_HZ, rev.PSK_SPAN_MARGIN_HZ) in sql
+    assert rev.psk_listened(lo - 1500, lo, hi) and not rev.psk_listened(lo - 1501, lo, hi)
+
+
+def test_psk_listening_rows_make_no_paths_and_join_per_station():
+    a, b = _station("TEST-A", psk_rx="W0AAA"), _station("TEST-B", psk_rx="W0BBB")
+    far = _dest(a.lat, a.lon, 200, 4000)
+    rows = np.array([
+        _psk_listen(0b1111, 7_074_000, 7_076_000, b=7, st=2),    # only B listened on 40 m
+        _psk_cand(far, 0, 0b1111, hz=7_075_000, b=7, st=1),       # A: no listening row
+        _psk_cand(far, 0, 0b1111, hz=7_075_000, b=7, st=2),
+    ], dtype=rev.PSK_DTYPE)
+    paths = rev.psk_paths(FakeSrc({"reach:psk": rows}), HOUR, [a, b], out=Lines())
+    assert [(p.station, p.heard) for p in paths] == [("TEST-B", False)]
 
 
 # --- HFDL -----------------------------------------------------------------------------------
@@ -407,7 +467,8 @@ def test_station_match_is_case_folded():
     # a lower-case roster name still finds its rows and its receiver key
     st = _station(wspr_rx="w0aaa", psk_rx="w0aaa")
     t = _dest(st.lat, st.lon, 45, 2000)
-    rows = np.array([(1, 1, 14, t[0], t[1], 14074, 0, 0, 0, -3.0)], dtype=rev.PSK_DTYPE)
+    rows = np.array([(1, 1, 14, FT8, t[0], t[1], 14_074_000, 0, 0, 0, 0, 0, -3.0)],
+                    dtype=rev.PSK_DTYPE)
     assert [p.station for p in rev.psk_paths(FakeSrc({"reach:psk": rows}), HOUR, [st],
                                              out=Lines())] == ["TEST-A"]
     src = FakeSrc({"reach:wspr_heard": np.array([(1, 14, t[0], t[1], 14097, -1.0)],
