@@ -15,10 +15,8 @@
 # separate AI6VN-1 row.  Rename the entry if an AI6VN-1 row appears.
 # STATUS 2026-12-02: wspr_rx and psk_rx filled from the 24 h reads above (publisher account).
 # Empty = no rows in 24 h under any candidate name: K3LR-D, UACNJ, KFS-MAIN, AI6VN, AI6VN-2
-# (both sources); psk also KFS-NW, KFS-OMNI, KFS-SE, KFS-SW, KPH1.  Unmatched psk names left out:
-# KFS, KFS/A (CM87tj, no fleet name), KA9Q (DM12ju), N8URE (FM19OH).  KPH2 psk_rx = "KPH" is the
-# fleet alias (its grid CM87mc differs from CM88mc by one square).  AB4EJ (11 rows) is an old
-# alias; AB4EJ-RX888 is the name in use.
+# (both sources); psk also KFS-NW, KFS-OMNI, KFS-SE, KFS-SW, KPH1.  Five unmatched PSK names
+# were left out.  KPH2 psk_rx = "KPH" is the fleet alias.
 
 [[station]]
 station = "AB4EJ-RX888"
