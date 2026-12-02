@@ -9,6 +9,7 @@
 #     AND rx_sign IN (...) GROUP BY rx_sign        (same on pskreporter.rx)
 # hfdl_reporters: every station_names reporter_id of the station.
 #
+# AI6VN-1 (CM87vi) has no station_names row yet; add it when one appears.
 # STATUS 2026-12-02: wspr_rx and psk_rx are NOT YET FILLED.  The sigmondb_publisher user cannot
 # read the spot tables and the read-only fill was not authorised in the session.  Fill them
 # with the queries above before plan 2 relies on them.
@@ -159,3 +160,17 @@ grid6 = "CN88ll"
 wspr_rx = ""
 psk_rx = ""
 hfdl_reporters = ["WB6CXC/7"]
+
+[[station]]
+station = "AI6VN"
+grid6 = "CM87vi"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AI6VN"]
+
+[[station]]
+station = "AI6VN-2"
+grid6 = "CM87tj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AI6VN/2"]
