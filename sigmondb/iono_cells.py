@@ -495,6 +495,7 @@ def ceil_min_mhz_v(zenith):
 MISS_DTYPE = [("tx_lat", "<f4"), ("tx_lon", "<f4"), ("rx_lat", "<f4"), ("rx_lon", "<f4"),
               ("khz", "<u4"), ("n_hit", "u1"), ("n_noise", "u1"), ("n_spot", "u1"),
               ("txh", "<u8"), ("rxh", "<u8")]
+MISS_TXK_DTYPE = MISS_DTYPE + [("txk", "<u8")]
 
 
 def miss_points(rows, heights, hour):
@@ -831,7 +832,8 @@ def _groups(*keys):
     return order, np.nonzero(new)[0]
 
 
-def miss_pairs(heard, wd, noise, min_km=MIN_PATH_KM, max_km=SINGLE_HOP_MAX_KM, rx_keys=None):
+def miss_pairs(heard, wd, noise, min_km=MIN_PATH_KM, max_km=SINGLE_HOP_MAX_KM, rx_keys=None,
+               with_txk=False):
     """The three reads of one hour -> MISS_DTYPE rows: every pair of a transmitter on the air
     (MISS_TX_MIN_RX receivers decoded it in a slot, on that band) and a receiver proven to listen
     on that band (it decoded something there, or logged noise there), min_km (MIN_PATH_KM) to
@@ -840,9 +842,12 @@ def miss_pairs(heard, wd, noise, min_km=MIN_PATH_KM, max_km=SINGLE_HOP_MAX_KM, r
     neither stay out.  A receiver needs a position, so one that decoded nothing on any band that
     hour drops out, noise or not.  rx_keys, a set of receiver keys (cityHash64 of the upper-cased
     sign), keeps only those receivers' pairs; every receiver still counts towards a
-    transmitter being on the air (the view from here, sigmondb/reach_evidence.py)."""
+    transmitter being on the air (the view from here, sigmondb/reach_evidence.py).  with_txk
+    returns MISS_TXK_DTYPE rows: MISS_DTYPE's plus txk, the transmitter's key (cityHash64 of the
+    upper-cased sign), which names the transmitter whatever locator it sent."""
     np = _np()
-    out = np.zeros(0, dtype=MISS_DTYPE)
+    dtype = MISS_TXK_DTYPE if with_txk else MISS_DTYPE
+    out = np.zeros(0, dtype=dtype)
     if len(heard) == 0:
         return out
     keep_rx = None if rx_keys is None else {int(k) for k in rx_keys}
@@ -907,7 +912,7 @@ def miss_pairs(heard, wd, noise, min_km=MIN_PATH_KM, max_km=SINGLE_HOP_MAX_KM, r
         n_noise = np.bitwise_count(tm & rn[R] & ~h)
         n_spot = np.bitwise_count(tm & rs[R] & ~h)
         sel = (n_hit > 0) | (n_noise > 0) | (n_spot > 0)
-        rows = np.zeros(int(sel.sum()), dtype=MISS_DTYPE)
+        rows = np.zeros(int(sel.sum()), dtype=dtype)
         T, R = T[sel], R[sel]
         rows["tx_lat"], rows["tx_lon"] = tx_lat[T], tx_lon[T]
         rows["rx_lat"], rows["rx_lon"] = rla[R], rlo[R]
@@ -915,6 +920,8 @@ def miss_pairs(heard, wd, noise, min_km=MIN_PATH_KM, max_km=SINGLE_HOP_MAX_KM, r
         rows["n_hit"], rows["n_noise"], rows["n_spot"] = n_hit[sel], n_noise[sel], n_spot[sel]
         rows["txh"] = tx_h[T]
         rows["rxh"] = heard["rxh"][ri[R]]
+        if with_txk:
+            rows["txk"] = tx_k[T]
         parts.append(rows)
     return np.concatenate(parts) if parts else out
 

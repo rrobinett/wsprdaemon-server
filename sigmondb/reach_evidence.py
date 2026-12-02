@@ -2,14 +2,23 @@
 it provably missed, from WSPR, FT8/FT4 (PSK Reporter) and HFDL, binned by bearing, distance and
 band from the station's grid6 centre (sigmondb/reach.py).
 
-A FAR END.  The other end of a path, by position.  WSPR and PSK Reporter place a transmitter at
-  its locator's position (tx_lat, tx_lon, as iono_cells reads them), and one Path stands for one
-  transmitter locator on one band.  An HFDL ground station sits at its published position in
-  sigmondb_public.transmitters (tx_id 'hfdl:<gs_id>'); an aircraft, by its ICAO address, at the
-  earliest position any of the station's reporters decoded from it in the hour, per band (a
-  frame without an ICAO address stays out: it names no distinct aircraft).  bin_paths counts
-  distinct far ends per bin, by position: two Paths at one position count once, and a far end
-  both heard and missed counts as heard.
+A FAR END.  The other end of a path.  For WSPR and PSK Reporter it is a TRANSMITTER, named by
+  its callsign, never by its locator string: one station reports a transmitter's 4-character
+  locator and another its 6-character one (2026-12-02 13Z, AC0G/B4 on 20 m: wsprdaemon.spots
+  mostly 4-character, wspr.rx mostly 6-character), and grouping by locator made one transmitter
+  two far ends.  So the queries group by upper(tx_sign) and place the transmitter at the
+  longest locator reported for it in the hour (6 characters over 4; ties broken by the
+  locator, then the position: max((length(tx_loc), upper(tx_loc), tx_lat, tx_lon))), at that
+  row's tx_lat, tx_lon as iono_cells reads them.  The callsign stays inside the query as a
+  grouping key; what comes back is far = cityHash64(upper(tx_sign)), an opaque id that
+  iono_cells' miss reads use for the same transmitter (txk), held in memory and never written.
+  Two transmitters at one locator are two far ends.  An HFDL ground station sits at its
+  published position in sigmondb_public.transmitters (tx_id 'hfdl:<gs_id>'); an aircraft, by its
+  ICAO address, at the earliest position any of the station's reporters decoded from it in the
+  hour, per band (a frame without an ICAO address stays out: it names no distinct aircraft).
+  HFDL Paths carry far = 0 and count apart by position.  bin_paths merges a station's Paths per
+  (source, band, far end) BEFORE binning: a far end heard at all that hour on that band counts
+  as heard, once, and never as missed, whatever bin a miss of it would fall in.
 
 A MISS NEEDS PROOF.  The station missed a far end only when the far end provably sent and the
   station provably listened, on that band, in the same stretch of time, and the station decoded
@@ -40,7 +49,8 @@ A MISS NEEDS PROOF.  The station missed a far end only when the far end provably
           an active 'hfdl' or 'all' set-aside window stay out, as for every HFDL reader.
 
 PRIVACY.  Far-end callsigns, locators and ICAO addresses stay inside the queries; the reads
-  return positions, frequencies, bit masks and SNR only, and the rows carry only counts and SNR.
+  return positions, frequencies, bit masks, SNR and the opaque far id (a hash, used in memory to
+  tell transmitters apart and never written), and the rows carry only counts and SNR.
 
 A STATION ABSENT FROM A SOURCE (an empty wspr_rx or psk_rx, no hfdl_reporters) gets one printed
   line and no Paths from that source; its other sources go on.  An hour with no receptions gives
@@ -78,18 +88,21 @@ class Path(NamedTuple):
     lon: float
     heard: bool
     snr: object          # float, or None for a miss
+    far: int = 0         # opaque far-end id (cityHash64 of the upper-cased tx_sign); 0: by position
 
 
 WSPR_HEARD_DTYPE = [("st", "<u2"), ("b", "u1"), ("tx_lat", "<f4"), ("tx_lon", "<f4"),
-                    ("khz", "<u4"), ("snr", "<f4")]
+                    ("khz", "<u4"), ("snr", "<f4"), ("far", "<u8")]
 # m: the mode, 1-based in PSK_MODES; hz: a transmitter's median frequency in the hour.
-# kind 1: a heard transmitter locator (snr its best).  kind 2: the station's listening on a
+# far: the transmitter's opaque id (0 on listening rows).
+# kind 1: a heard transmitter (snr its best).  kind 2: the station's listening on a
 # band and mode: the buckets it decoded anything in (lmask) and the span of its decode
 # frequencies (lo_hz..hi_hz).  kind 0: a candidate miss, with the buckets the station decoded
 # the transmitter in (hmask) and the buckets MISS_TX_MIN_RX receivers did (onair).
 PSK_DTYPE = [("kind", "u1"), ("st", "<u2"), ("b", "u1"), ("m", "u1"), ("tx_lat", "<f4"),
              ("tx_lon", "<f4"), ("hz", "<u4"), ("lo_hz", "<u4"), ("hi_hz", "<u4"),
-             ("hmask", "<u4"), ("onair", "<u4"), ("lmask", "<u4"), ("snr", "<f4")]
+             ("hmask", "<u4"), ("onair", "<u4"), ("lmask", "<u4"), ("snr", "<f4"),
+             ("far", "<u8")]
 # kind 0: a ground station on a frequency, per reporter (rep, 1-based in the query's reporter
 # list; 0 = every reporter off the roster, n their distinct count); kind 1: an aircraft (by its
 # ICAO address) heard by a station, rep then 1-based in the stations, at the earliest fix any of
@@ -126,6 +139,12 @@ def _bands_sql(col, bands, half_open=False):
                                        b.id) for b in bands) + ", 0)"
 
 
+# The transmitter's position: the longest locator reported for it, ties broken by the locator
+# and then the position, so lat and lon come from one row.
+BEST_LOC = "max((length(tx_loc), upper(toString(tx_loc)), tx_lat, tx_lon))"
+TX = "upper(toString(tx_sign))"
+FAR = "cityHash64(%s)" % TX
+
 TX_GOOD = "match(tx_loc, '" + ic.LOC_RE + "') AND " + ic._range("tx")
 
 
@@ -136,18 +155,20 @@ def rx_keys_sql(names):
 
 
 def wspr_heard_sql(a, b, names):
-    """wspr.rx and wsprdaemon.spots over [a, b) under the given rx_signs, per (station, transmitter
-    locator, band): WSPR_HEARD_DTYPE, st 1-based in names."""
-    part = ("SELECT rx_sign, tx_loc, tx_lat, tx_lon, frequency, snr FROM %s WHERE %s AND "
+    """wspr.rx and wsprdaemon.spots over [a, b) under the given rx_signs, per (station,
+    transmitter, band): WSPR_HEARD_DTYPE, st 1-based in names, at the transmitter's longest
+    locator (BEST_LOC)."""
+    part = ("SELECT rx_sign, tx_sign, tx_loc, tx_lat, tx_lon, frequency, snr FROM %s WHERE %s AND "
             "upper(rx_sign) IN %s AND frequency >= %d AND frequency <= %d AND " + TX_GOOD)
     w, inn = _window(a, b), _in([n.upper() for n in names])
     return ("/* reach:wspr_heard */ SELECT toUInt16(indexOf(%s, upper(toString(rx_sign)))) AS st, "
-            "toUInt8(%s) AS b, toFloat32(any(tx_lat)), toFloat32(any(tx_lon)), "
-            "toUInt32(round(median(frequency) / 1000)), toFloat32(max(snr)) FROM (%s UNION ALL "
-            "%s) GROUP BY st, upper(tx_loc), b HAVING b > 0 FORMAT RowBinary"
+            "toUInt8(%s) AS b, toFloat32(tupleElement(%s, 3)), toFloat32(tupleElement(%s, 4)), "
+            "toUInt32(round(median(frequency) / 1000)), toFloat32(max(snr)), %s FROM (%s UNION ALL "
+            "%s) GROUP BY st, %s, b HAVING b > 0 FORMAT RowBinary"
             % (_arr([n.upper() for n in names]), _bands_sql("frequency", reach.AMATEUR_BANDS),
+               BEST_LOC, BEST_LOC, FAR,
                part % ("wspr.rx", w, inn, AMATEUR_MIN_HZ, AMATEUR_MAX_HZ),
-               part % ("wsprdaemon.spots", w, inn, AMATEUR_MIN_HZ, AMATEUR_MAX_HZ)))
+               part % ("wsprdaemon.spots", w, inn, AMATEUR_MIN_HZ, AMATEUR_MAX_HZ), TX))
 
 
 def psk_sql(a, b, names):
@@ -169,28 +190,30 @@ def psk_sql(a, b, names):
     st = "toUInt16(indexOf(%s, upper(toString(rx_sign))))" % arr
     z = "toUInt32(0)"
     heard = ("SELECT toUInt8(1) AS kind, %s AS st, b AS bb, m AS mm, "
-             "toFloat32(any(tx_lat)) AS tla, toFloat32(any(tx_lon)) AS tlo, "
+             "toFloat32(tupleElement(%s, 3)) AS tla, toFloat32(tupleElement(%s, 4)) AS tlo, "
              "toUInt32(round(median(frequency))) AS hz, "
              "%s AS lo, %s AS hi, %s AS hmask, %s AS onair, %s AS lmask, "
-             "toFloat32(max(snr)) AS snr FROM %s WHERE b > 0 AND upper(rx_sign) IN %s AND %s "
-             "GROUP BY st, upper(tx_loc), bb, mm" % (st, z, z, z, z, z, base, inn, TX_GOOD))
+             "toFloat32(max(snr)) AS snr, %s AS far FROM %s WHERE b > 0 AND upper(rx_sign) IN %s "
+             "AND %s GROUP BY st, %s, bb, mm"
+             % (st, BEST_LOC, BEST_LOC, z, z, z, z, z, FAR, base, inn, TX_GOOD, TX))
     lis = ("SELECT %s AS st, b, m, groupBitOr(%s) AS lmask, toUInt32(min(frequency)) AS lo, "
            "toUInt32(max(frequency)) AS hi FROM %s WHERE b > 0 AND upper(rx_sign) IN %s "
            "GROUP BY st, b, m" % (st, bit, base, inn))
     listening = ("SELECT toUInt8(2), st, b, m, toFloat32(0), toFloat32(0), %s, lo, hi, %s, %s, "
-                 "lmask, toFloat32(0) FROM (%s)" % (z, z, z, lis))
-    air = ("SELECT tx, b, m, groupBitOr(if(on2, %s, toUInt32(0))) AS onair, any(la) AS tla, "
-           "any(lo) AS tlo, toUInt32(round(median(fq))) AS hz FROM (SELECT "
-           "upper(toString(tx_sign)) AS tx, b, m, k, uniqExact(upper(rx_sign)) >= %d AS on2, "
-           "any(tx_lat) AS la, any(tx_lon) AS lo, median(frequency) AS fq FROM %s WHERE b > 0 "
+                 "lmask, toFloat32(0), toUInt64(0) FROM (%s)" % (z, z, z, lis))
+    air = ("SELECT tx, b, m, groupBitOr(if(on2, %s, toUInt32(0))) AS onair, "
+           "tupleElement(max(loc), 3) AS tla, tupleElement(max(loc), 4) AS tlo, "
+           "toUInt32(round(median(fq))) AS hz FROM (SELECT "
+           "%s AS tx, b, m, k, uniqExact(upper(rx_sign)) >= %d AS on2, "
+           "%s AS loc, median(frequency) AS fq FROM %s WHERE b > 0 "
            "AND %s GROUP BY tx, b, m, k) GROUP BY tx, b, m HAVING onair != 0"
-           % (bit, ic.MISS_TX_MIN_RX, base, TX_GOOD))
-    hrd = ("SELECT %s AS st, upper(toString(tx_sign)) AS tx, b, m, groupBitOr(%s) AS hmask "
+           % (bit, TX, ic.MISS_TX_MIN_RX, BEST_LOC, base, TX_GOOD))
+    hrd = ("SELECT %s AS st, %s AS tx, b, m, groupBitOr(%s) AS hmask "
            "FROM %s WHERE b > 0 AND upper(rx_sign) IN %s GROUP BY st, tx, b, m"
-           % (st, bit, base, inn))
+           % (st, TX, bit, base, inn))
     missed = ("SELECT toUInt8(0), l.st, l.b, l.m, toFloat32(o.tla), toFloat32(o.tlo), "
               "toUInt32(o.hz), %s, %s, toUInt32(ifNull(h.hmask, 0)), toUInt32(o.onair), %s, "
-              "toFloat32(0) FROM (%s) AS l INNER JOIN (%s) AS o ON o.b = l.b AND o.m = l.m "
+              "toFloat32(0), cityHash64(o.tx) FROM (%s) AS l INNER JOIN (%s) AS o ON o.b = l.b AND o.m = l.m "
               "LEFT JOIN (%s) AS h ON h.st = l.st AND h.tx = o.tx AND h.b = l.b AND h.m = l.m "
               "WHERE o.hz + %d >= l.lo AND o.hz <= l.hi + %d "
               "AND bitCount(bitAnd(o.onair, l.lmask)) >= %d"
@@ -303,17 +326,26 @@ def _f(x):
 
 # --- WSPR -----------------------------------------------------------------------------------
 
-def wspr_missed(rows, station):
-    """MISS_DTYPE rows of one station -> its provable misses: never decoded in the hour, and
-    missed with noise proof in MISS_MIN_NOISE_SLOTS slots or spot proof in MISS_MIN_SPOT_SLOTS."""
+def wspr_missed(rows, station, heard=frozenset()):
+    """MISS_DTYPE (or MISS_TXK_DTYPE) rows of one station -> its provable misses: never decoded
+    in the hour, and missed with noise proof in MISS_MIN_NOISE_SLOTS slots or spot proof in
+    MISS_MIN_SPOT_SLOTS.  heard: (band id, far) the station heard in the hour; a transmitter in
+    it is never missed on that band.  miss_pairs already keys transmitters by callsign (txk),
+    not locator, and counts the station's wspr.rx and wsprdaemon.spots decodes in n_hit; but its
+    wspr.rx read keeps only rows with valid locators at both ends, so a decode with a bad
+    locator could hide there.  This check closes that gap."""
+    keyed = "txk" in (rows.dtype.names or ())
     out = []
     for r in rows:
         if int(r["n_hit"]) != 0:
             continue
+        far = int(r["txk"]) if keyed else 0
+        if far and (reach.band_of("wspr", int(r["khz"]) / 1000.0), far) in heard:
+            continue
         if int(r["n_noise"]) >= ic.MISS_MIN_NOISE_SLOTS or \
                 int(r["n_spot"]) >= ic.MISS_MIN_SPOT_SLOTS:
             out.append(Path(station.station, "wspr", int(r["khz"]) / 1000.0, _f(r["tx_lat"]),
-                            _f(r["tx_lon"]), False, None))
+                            _f(r["tx_lon"]), False, None, far))
     return out
 
 
@@ -329,7 +361,7 @@ def wspr_paths(src, hour, roster, out=print):
         for st, ns in on:
             if name in {n.upper() for n in ns}:
                 paths.append(Path(st.station, "wspr", int(r["khz"]) / 1000.0, _f(r["tx_lat"]),
-                                  _f(r["tx_lon"]), True, float(r["snr"])))
+                                  _f(r["tx_lon"]), True, float(r["snr"]), int(r["far"])))
     heard = _read(src, ic.miss_heard_sql(a, b), ic.MISS_HEARD_DTYPE)
     if len(heard) == 0:
         return paths
@@ -338,8 +370,10 @@ def wspr_paths(src, hour, roster, out=print):
     keys = read_rx_keys(src, names)
     for st, ns in on:
         rows = ic.miss_pairs(heard, wd, noise, min_km=0.0, max_km=WSPR_MISS_MAX_KM,
-                             rx_keys={keys[n.upper()] for n in ns})
-        paths += wspr_missed(rows, st)
+                             rx_keys={keys[n.upper()] for n in ns}, with_txk=True)
+        got = {(reach.band_of("wspr", p.f_mhz), p.far) for p in paths
+               if p.station == st.station and p.heard}
+        paths += wspr_missed(rows, st, got)
     return paths
 
 
@@ -375,7 +409,7 @@ def psk_paths_of(rows, on, names):
         for st, ns in on:
             if names[i - 1] in {n.upper() for n in ns}:
                 out.append(Path(st.station, "psk", _f(f), _f(r["tx_lat"]), _f(r["tx_lon"]),
-                                heard, float(r["snr"]) if heard else None))
+                                heard, float(r["snr"]) if heard else None, int(r["far"])))
     return out
 
 
@@ -460,40 +494,42 @@ def hfdl_paths(src, hour, roster, out=print, gs_pos=None):
 
 def bin_paths(paths, roster):
     """Rows keyed by EVIDENCE_COLUMNS, one per (station, source, band, bearing bin, distance
-    bin) with evidence, counting distinct far ends (by position; heard wins over missed).  A
+    bin) with evidence, counting distinct far ends.  First each station's Paths merge per
+    (source, band, far end): the far end is Path.far when set, else its position.  A far end
+    heard at all counts as heard, at its first heard Path's position and frequency, with its
+    best SNR; one only missed sits at its first Path's.  Then each far end falls in one bin.  A
     far end is scored when reach.scorable passes for its frequency and its distance from the
     station's grid6 centre.  snr_best: the best SNR of the heard far ends; snr_med: the median
     of each heard far end's best; both None without one."""
     by_name = {s.station: s for s in roster}
-    acc = {}
+    ends = {}
     for p in paths:
-        st = by_name.get(p.station)
-        if st is None:
+        if p.station not in by_name:
             continue
         band = reach.band_of(p.source, p.f_mhz)
         if band is None:
             continue
+        who = ("far", p.far) if p.far else ("pos", round(p.lat, 4), round(p.lon, 4))
+        key = (p.station, p.source, band, who)
+        e = ends.get(key)
+        if e is None or (p.heard and not e["heard"]):
+            snr = e["snr"] if e is not None else None
+            e = ends[key] = {"heard": p.heard, "p": p, "snr": snr}
+        if p.heard and p.snr is not None and (e["snr"] is None or p.snr > e["snr"]):
+            e["snr"] = p.snr
+    acc = {}
+    for (station, source, band, _), e in ends.items():
+        st, p = by_name[station], e["p"]
         bins = reach.bin_of(st.lat, st.lon, p.lat, p.lon)
         if bins is None:
             continue
-        ends = acc.setdefault((p.station, p.source, band) + bins, {})
-        pos = (round(p.lat, 4), round(p.lon, 4))
-        e = ends.get(pos)
-        if e is None:
-            d = ic.gc_dist_km((st.lat, st.lon), (p.lat, p.lon))
-            e = ends[pos] = {"heard": False, "scored": reach.scorable(p.f_mhz, d, p.source),
-                             "snr": None, "d": d}
-        if p.heard:
-            if not e["heard"]:
-                e["heard"] = True
-                e["scored"] = reach.scorable(p.f_mhz, e["d"], p.source)
-            if p.snr is not None and (e["snr"] is None or p.snr > e["snr"]):
-                e["snr"] = p.snr
+        d = ic.gc_dist_km((st.lat, st.lon), (p.lat, p.lon))
+        e["scored"] = reach.scorable(p.f_mhz, d, source)
+        acc.setdefault((station, source, band) + bins, []).append(e)
     rows = []
     for key in sorted(acc):
-        ends = acc[key].values()
-        h = [e for e in ends if e["heard"]]
-        m = [e for e in ends if not e["heard"]]
+        h = [e for e in acc[key] if e["heard"]]
+        m = [e for e in acc[key] if not e["heard"]]
         snrs = [e["snr"] for e in h if e["snr"] is not None]
         rows.append(dict(zip(EVIDENCE_COLUMNS, key + (
             len(h), len(m), sum(e["scored"] for e in h), sum(e["scored"] for e in m),

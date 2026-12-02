@@ -160,7 +160,8 @@ def test_wspr_paths_heard_and_missed_through_the_queries():
         # another receiver that listened and missed T too: its miss is not the station's
         (tx_v[0], tx_v[1], o3[0], o3[1], 14097, 14, 0b1111, 8, 203, 5, 7),
     ], dtype=ic.MISS_HEARD_DTYPE)
-    wspr_heard = np.array([(1, 14, tx_v[0], tx_v[1], 14097, -12.0)], dtype=rev.WSPR_HEARD_DTYPE)
+    wspr_heard = np.array([(1, 14, tx_v[0], tx_v[1], 14097, -12.0, 8)],
+                          dtype=rev.WSPR_HEARD_DTYPE)
     src = FakeSrc({"reach:wspr_heard": wspr_heard, "iono_cells:miss_heard": heard},
                   keys={"W0AAA": 111})
     paths = rev.wspr_paths(src, HOUR, [st], out=Lines())
@@ -179,8 +180,10 @@ def test_wspr_heard_sql_shape():
         HOUR, HOUR + 3600) in sql
     assert "FROM wsprdaemon.spots WHERE time >= toDateTime(%d)" % HOUR in sql
     assert "upper(rx_sign) IN ('W0AAA', 'K9B\\'Q')" in sql
-    assert "GROUP BY st, upper(tx_loc), b" in sql and sql.endswith("FORMAT RowBinary")
-    assert "max(snr)" in sql and "tx_sign" not in sql    # no far-end callsign leaves the query
+    assert "GROUP BY st, upper(toString(tx_sign)), b" in sql and sql.endswith("FORMAT RowBinary")
+    assert "max(snr)" in sql
+    # no far-end callsign or locator leaves the query: every column read back is a number
+    assert all(np.dtype(t).kind in "uif" for _, t in rev.WSPR_HEARD_DTYPE)
 
 
 # --- FT8/FT4 --------------------------------------------------------------------------------
@@ -189,11 +192,11 @@ FT8, FT4 = 1, 2           # rev.PSK_MODES, 1-based
 
 
 def _psk_listen(lmask, lo_hz, hi_hz, b=14, m=FT8, st=1):
-    return (2, st, b, m, 0.0, 0.0, 0, lo_hz, hi_hz, 0, 0, lmask, 0.0)
+    return (2, st, b, m, 0.0, 0.0, 0, lo_hz, hi_hz, 0, 0, lmask, 0.0, 0)
 
 
-def _psk_cand(far, hmask, onair, hz=14_075_500, b=14, m=FT8, st=1):
-    return (0, st, b, m, far[0], far[1], hz, 0, 0, hmask, onair, 0, 0.0)
+def _psk_cand(far, hmask, onair, hz=14_075_500, b=14, m=FT8, st=1, fid=0):
+    return (0, st, b, m, far[0], far[1], hz, 0, 0, hmask, onair, 0, 0.0, fid)
 
 
 def test_psk_missed_needs_two_other_receivers_and_listening():
@@ -205,7 +208,7 @@ def test_psk_missed_needs_two_other_receivers_and_listening():
         _psk_cand(far[1], 0, 0b1110),        # listened in 2 of them only
         _psk_cand(far[2], 0, 0b0011),        # two other receivers in 2 buckets only
         _psk_cand(far[3], 0b1000, 0b0111),   # decoded once in the hour: never missed
-        (1, 1, 14, FT8, far[4][0], far[4][1], 14_074_000, 0, 0, 0, 0, 0, -7.0),   # heard
+        (1, 1, 14, FT8, far[4][0], far[4][1], 14_074_000, 0, 0, 0, 0, 0, -7.0, 0),   # heard
     ], dtype=rev.PSK_DTYPE)
     src = FakeSrc({"reach:psk": rows})
     paths = rev.psk_paths(src, HOUR, [st], out=Lines())
@@ -236,7 +239,7 @@ def test_psk_ft4_transmitter_where_the_station_decoded_only_ft8_is_no_miss():
     sql = rev.psk_sql(HOUR, HOUR + 3600, ["W0AAA"])
     assert "toUInt8(indexOf(['FT8', 'FT4'], toString(mode))) AS m" in sql
     assert "GROUP BY st, b, m" in sql and "GROUP BY tx, b, m" in sql
-    assert "GROUP BY st, tx, b, m" in sql and "GROUP BY st, upper(tx_loc), bb, mm" in sql
+    assert "GROUP BY st, tx, b, m" in sql and "GROUP BY st, upper(toString(tx_sign)), bb, mm" in sql
     assert "ON o.b = l.b AND o.m = l.m" in sql and "h.b = l.b AND h.m = l.m" in sql
 
 
@@ -467,10 +470,108 @@ def test_station_match_is_case_folded():
     # a lower-case roster name still finds its rows and its receiver key
     st = _station(wspr_rx="w0aaa", psk_rx="w0aaa")
     t = _dest(st.lat, st.lon, 45, 2000)
-    rows = np.array([(1, 1, 14, FT8, t[0], t[1], 14_074_000, 0, 0, 0, 0, 0, -3.0)],
+    rows = np.array([(1, 1, 14, FT8, t[0], t[1], 14_074_000, 0, 0, 0, 0, 0, -3.0, 0)],
                     dtype=rev.PSK_DTYPE)
     assert [p.station for p in rev.psk_paths(FakeSrc({"reach:psk": rows}), HOUR, [st],
                                              out=Lines())] == ["TEST-A"]
-    src = FakeSrc({"reach:wspr_heard": np.array([(1, 14, t[0], t[1], 14097, -1.0)],
+    src = FakeSrc({"reach:wspr_heard": np.array([(1, 14, t[0], t[1], 14097, -1.0, 5)],
                                                 dtype=rev.WSPR_HEARD_DTYPE)})
     assert [p.station for p in rev.wspr_paths(src, HOUR, [st], out=Lines())] == ["TEST-A"]
+
+
+
+# --- fix round 2: a far end is a transmitter, not a locator string --------------------------
+
+def test_wspr_and_psk_group_by_transmitter_at_its_longest_locator():
+    best = "max((length(tx_loc), upper(toString(tx_loc)), tx_lat, tx_lon))"
+    far = "cityHash64(upper(toString(tx_sign)))"
+    w = rev.wspr_heard_sql(HOUR, HOUR + 3600, ["W0AAA"])
+    assert "tupleElement(%s, 3)" % best in w and "tupleElement(%s, 4)" % best in w
+    assert far in w and "GROUP BY st, upper(toString(tx_sign)), b" in w
+    assert "upper(tx_loc)" not in w.split("GROUP BY")[-1]
+    p = rev.psk_sql(HOUR, HOUR + 3600, ["W0AAA"])
+    assert "GROUP BY st, upper(toString(tx_sign)), bb, mm" in p
+    assert "upper(tx_loc), bb" not in p and "any(tx_lat)" not in p and "any(la)" not in p
+    assert "%s AS loc" % best in p and "tupleElement(max(loc), 3)" in p
+    assert far + " AS far" in p and "cityHash64(o.tx)" in p
+    assert all(np.dtype(t).kind in "uif" for _, t in rev.PSK_DTYPE)
+    # the far id is iono_cells' transmitter key, so heard and missed name one transmitter alike
+    assert "cityHash64(upper(tx_sign)) AS txk" in ic.miss_heard_sql(HOUR, HOUR + 3600)
+    # the key orders 6 characters over 4, whatever the letters
+    rows = [(len(loc), loc.upper(), la, lo) for loc, la, lo in
+            (("EM38", 38.5, -93.0), ("em38ww", 38.9375, -92.125), ("EM39", 39.5, -93.0))]
+    assert max(rows)[2:] == (38.9375, -92.125)
+
+
+def test_one_transmitter_at_its_4_and_6_char_centres_is_one_far_end():
+    st = _station()
+    c4 = _dest(st.lat, st.lon, 45, 2120)                  # ring 8 (2000-2250 km)
+    c6 = _dest(st.lat, st.lon, 45.2, 2260)                 # ring 9: another bin
+    P = rev.Path
+    rows = rev.bin_paths([P("TEST-A", "wspr", 14.097, *c4, True, -20.0, 77),
+                          P("TEST-A", "wspr", 14.097, *c6, True, -8.0, 77)], [st])
+    assert [(r["dist_bin"], r["heard"], r["snr_best"]) for r in rows] == [(8, 1, -8.0)]
+
+
+def test_two_transmitters_at_one_locator_are_two_far_ends():
+    st = _station()
+    c6 = _dest(st.lat, st.lon, 45, 2100)
+    P = rev.Path
+    rows = rev.bin_paths([P("TEST-A", "wspr", 14.097, *c6, True, -20.0, 77),
+                          P("TEST-A", "wspr", 14.097, *c6, True, -8.0, 78)], [st])
+    assert [(r["heard"], r["heard_scored"], r["snr_med"]) for r in rows] == [(2, 2, -14.0)]
+
+
+def test_a_transmitter_heard_is_never_missed_in_another_bin():
+    st = _station()
+    heard_at, missed_at = _dest(st.lat, st.lon, 45, 2100), _dest(st.lat, st.lon, 200, 3000)
+    P = rev.Path
+    rows = rev.bin_paths([P("TEST-A", "psk", 14.075, *heard_at, True, -5.0, 9),
+                          P("TEST-A", "psk", 14.075, *missed_at, False, None, 9)], [st])
+    assert [(r["bearing_bin"], r["heard"], r["missed"]) for r in rows] == [(4, 1, 0)]
+    # the same with the miss first: the heard Path still wins, at its own position
+    rows = rev.bin_paths([P("TEST-A", "psk", 14.075, *missed_at, False, None, 9),
+                          P("TEST-A", "psk", 14.075, *heard_at, True, -5.0, 9)], [st])
+    assert [(r["bearing_bin"], r["heard"], r["missed"], r["snr_best"]) for r in rows] == \
+        [(4, 1, 0, -5.0)]
+    # on another band it may still be missed
+    rows = rev.bin_paths([P("TEST-A", "psk", 14.075, *heard_at, True, -5.0, 9),
+                          P("TEST-A", "psk", 7.075, *missed_at, False, None, 9)], [st])
+    assert sorted((r["band"], r["heard"], r["missed"]) for r in rows) == [(7, 0, 1), (14, 1, 0)]
+
+
+def test_wspr_miss_of_a_transmitter_the_station_heard_is_dropped():
+    st = _station()
+    t = _dest(st.lat, st.lon, 45, 2000)
+    o1, o2 = _dest(st.lat, st.lon, 300, 1800), _dest(st.lat, st.lon, 310, 1900)
+    v = _dest(st.lat, st.lon, 200, 1500)
+    me = (st.lat, st.lon)
+    # miss_pairs sees tx 7 on the air, the station listening, and no decode of 7 by it (its
+    # decode carried a locator the miss read drops) ...
+    heard = np.array([
+        (t[0], t[1], o1[0], o1[1], 14097, 14, 0b1111, 7, 201, 1, 2),
+        (t[0], t[1], o2[0], o2[1], 14097, 14, 0b1111, 7, 202, 1, 3),
+        (v[0], v[1], me[0], me[1], 14097, 14, 0b1111, 8, 111, 5, 6),
+    ], dtype=ic.MISS_HEARD_DTYPE)
+    lone = rev.wspr_paths(FakeSrc({"iono_cells:miss_heard": heard}, keys={"W0AAA": 111}),
+                          HOUR, [st], out=Lines())
+    assert [(p.heard, p.far) for p in lone] == [(False, 7)]
+    # ... but the heard query has the station's decode of 7: no miss, one heard far end
+    wh = np.array([(1, 14, t[0] + 0.3, t[1], 14097, -9.0, 7)], dtype=rev.WSPR_HEARD_DTYPE)
+    got = rev.wspr_paths(FakeSrc({"reach:wspr_heard": wh, "iono_cells:miss_heard": heard},
+                                 keys={"W0AAA": 111}), HOUR, [st], out=Lines())
+    assert [(p.heard, p.far) for p in got] == [(True, 7)]
+    assert rev.wspr_missed(ic.miss_pairs(heard, np.zeros(0, ic.MISS_WD_DTYPE),
+                                         np.zeros(0, ic.MISS_NOISE_DTYPE), min_km=0,
+                                         max_km=12000, rx_keys={111}, with_txk=True),
+                           st, {(14, 7)}) == []
+
+
+def test_miss_pairs_with_txk_adds_the_key_and_nothing_else():
+    h, w, n = _random_hour()
+    plain = ic.miss_pairs(h, w, n)
+    keyed = ic.miss_pairs(h, w, n, with_txk=True)
+    assert keyed.dtype.names == plain.dtype.names + ("txk",)
+    assert plain.tobytes() == keyed[list(plain.dtype.names)].astype(plain.dtype).tobytes()
+    pos = {int(r["txk"]): (float(r["tx_lat"]), float(r["tx_lon"])) for r in h}
+    assert all(pos[int(r["txk"])] == (float(r["tx_lat"]), float(r["tx_lon"])) for r in keyed)
