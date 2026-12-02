@@ -5,8 +5,9 @@ band from the station's grid6 centre (sigmondb/reach.py).
 A FAR END.  The other end of a path, by position.  WSPR and PSK Reporter place a transmitter at
   its locator's position (tx_lat, tx_lon, as iono_cells reads them), and one Path stands for one
   transmitter locator on one band.  An HFDL ground station sits at its published position in
-  sigmondb_public.transmitters (tx_id 'hfdl:<gs_id>'); an aircraft at the position it reported,
-  its first in the hour.  bin_paths counts distinct far ends per bin, by position: two Paths at
+  sigmondb_public.transmitters (tx_id 'hfdl:<gs_id>'); an aircraft, by its ICAO address, at the
+  earliest position any of the station's reporters decoded from it in the hour, per band (a
+  frame without an ICAO address stays out: it names no distinct aircraft).  bin_paths counts distinct far ends per bin, by position: two Paths at
   one position count once, and a far end both heard and missed counts as heard.
 
 A MISS NEEDS PROOF.  The station missed a far end only when the far end provably sent and the
@@ -80,8 +81,9 @@ PSK_DTYPE = [("kind", "u1"), ("st", "<u2"), ("b", "u1"), ("tx_lat", "<f4"), ("tx
              ("khz", "<u4"), ("hmask", "<u4"), ("onair", "<u4"), ("lmask", "<u4"),
              ("snr", "<f4")]
 # kind 0: a ground station on a frequency, per reporter (rep, 1-based in the query's reporter
-# list; 0 = every reporter off the roster, n their distinct count); kind 1: an aircraft heard by
-# a roster reporter, at its first position in the hour.
+# list; 0 = every reporter off the roster, n their distinct count); kind 1: an aircraft (by its
+# ICAO address) heard by a station, rep then 1-based in the stations, at the earliest fix any of
+# the station's reporters decoded in the hour.
 HFDL_FRAME_DTYPE = [("kind", "u1"), ("rep", "<u2"), ("b", "u1"), ("gs", "<u2"), ("khz", "<u4"),
                     ("n", "<u4"), ("lat", "<f4"), ("lon", "<f4"), ("snr", "<f4")]
 HFDL_LISTEN_DTYPE = [("rep", "<u2"), ("mhz", "<u2"), ("covered", "<f4")]
@@ -127,13 +129,13 @@ def wspr_heard_sql(a, b, names):
     """wspr.rx and wsprdaemon.spots over [a, b) under the given rx_signs, per (station, transmitter
     locator, band): WSPR_HEARD_DTYPE, st 1-based in names."""
     part = ("SELECT rx_sign, tx_loc, tx_lat, tx_lon, frequency, snr FROM %s WHERE %s AND "
-            "rx_sign IN %s AND frequency >= %d AND frequency <= %d AND " + TX_GOOD)
-    w, inn = _window(a, b), _in(names)
-    return ("/* reach:wspr_heard */ SELECT toUInt16(indexOf(%s, toString(rx_sign))) AS st, "
+            "upper(rx_sign) IN %s AND frequency >= %d AND frequency <= %d AND " + TX_GOOD)
+    w, inn = _window(a, b), _in([n.upper() for n in names])
+    return ("/* reach:wspr_heard */ SELECT toUInt16(indexOf(%s, upper(toString(rx_sign)))) AS st, "
             "toUInt8(%s) AS b, toFloat32(any(tx_lat)), toFloat32(any(tx_lon)), "
             "toUInt32(round(median(frequency) / 1000)), toFloat32(max(snr)) FROM (%s UNION ALL "
             "%s) GROUP BY st, upper(tx_loc), b HAVING b > 0 FORMAT RowBinary"
-            % (_arr(names), _bands_sql("frequency", reach.AMATEUR_BANDS),
+            % (_arr([n.upper() for n in names]), _bands_sql("frequency", reach.AMATEUR_BANDS),
                part % ("wspr.rx", w, inn, AMATEUR_MIN_HZ, AMATEUR_MAX_HZ),
                part % ("wsprdaemon.spots", w, inn, AMATEUR_MIN_HZ, AMATEUR_MAX_HZ)))
 
@@ -143,20 +145,21 @@ def psk_sql(a, b, names):
     stations under the given rx_signs, PSK_DTYPE.  A candidate already has MISS_MIN_SPOT_SLOTS
     buckets with the transmitter on the air and the station listening; psk_paths_of applies the
     whole rule."""
-    arr, inn = _arr(names), _in(names)
+    up = [n.upper() for n in names]
+    arr, inn = _arr(up), _in(up)
     bit = "bitShiftLeft(toUInt32(1), k)"
     base = ("(SELECT time, frequency, snr, tx_sign, rx_sign, tx_loc, tx_lat, tx_lon, "
             "toUInt8(%s) AS b, toUInt8(intDiv(toUInt32(time) - %d, %d)) AS k FROM pskreporter.rx "
             "WHERE %s AND mode IN (%s) AND frequency >= %d AND frequency <= %d)"
             % (_bands_sql("frequency", reach.AMATEUR_BANDS), int(a), ic.SLOT_S, _window(a, b),
                ", ".join(_q(m) for m in PSK_MODES), AMATEUR_MIN_HZ, AMATEUR_MAX_HZ))
-    st = "toUInt16(indexOf(%s, toString(rx_sign)))" % arr
+    st = "toUInt16(indexOf(%s, upper(toString(rx_sign))))" % arr
     heard = ("SELECT toUInt8(1) AS kind, %s AS st, b AS bb, toFloat32(any(tx_lat)) AS tla, "
              "toFloat32(any(tx_lon)) AS tlo, toUInt32(round(median(frequency) / 1000)) AS khz, "
              "toUInt32(0) AS hmask, toUInt32(0) AS onair, toUInt32(0) AS lmask, "
-             "toFloat32(max(snr)) AS snr FROM %s WHERE b > 0 AND rx_sign IN %s AND %s "
+             "toFloat32(max(snr)) AS snr FROM %s WHERE b > 0 AND upper(rx_sign) IN %s AND %s "
              "GROUP BY st, upper(tx_loc), bb" % (st, base, inn, TX_GOOD))
-    lis = ("SELECT %s AS st, b, groupBitOr(%s) AS lmask FROM %s WHERE b > 0 AND rx_sign IN %s "
+    lis = ("SELECT %s AS st, b, groupBitOr(%s) AS lmask FROM %s WHERE b > 0 AND upper(rx_sign) IN %s "
            "GROUP BY st, b" % (st, bit, base, inn))
     air = ("SELECT tx, b, groupBitOr(if(on2, %s, toUInt32(0))) AS onair, any(la) AS tla, "
            "any(lo) AS tlo, toUInt32(round(median(fq) / 1000)) AS khz FROM (SELECT "
@@ -165,7 +168,7 @@ def psk_sql(a, b, names):
            "AND %s GROUP BY tx, b, k) GROUP BY tx, b HAVING onair != 0"
            % (bit, ic.MISS_TX_MIN_RX, base, TX_GOOD))
     hrd = ("SELECT %s AS st, upper(toString(tx_sign)) AS tx, b, groupBitOr(%s) AS hmask FROM %s "
-           "WHERE b > 0 AND rx_sign IN %s GROUP BY st, tx, b" % (st, bit, base, inn))
+           "WHERE b > 0 AND upper(rx_sign) IN %s GROUP BY st, tx, b" % (st, bit, base, inn))
     missed = ("SELECT toUInt8(0), l.st, l.b, toFloat32(o.tla), toFloat32(o.tlo), "
               "toUInt32(o.khz), toUInt32(ifNull(h.hmask, 0)), toUInt32(o.onair), "
               "toUInt32(l.lmask), toFloat32(0) FROM (%s) AS l INNER JOIN (%s) AS o ON o.b = l.b "
@@ -175,10 +178,17 @@ def psk_sql(a, b, names):
     return "/* reach:psk */ %s UNION ALL %s FORMAT RowBinary" % (heard, missed)
 
 
-def hfdl_frame_sql(a, b, names):
-    """sigmondb.hfdl_frame over [a, b): HFDL_FRAME_DTYPE rows, rep 1-based in names."""
+def hfdl_frame_sql(a, b, names, station_of=None):
+    """sigmondb.hfdl_frame over [a, b): HFDL_FRAME_DTYPE rows.  Ground-station rows carry rep,
+    1-based in names.  Aircraft rows carry in rep the station (station_of[i], 1-based, for
+    names[i]; default one station per name): one row per (station, aircraft, band) at the
+    earliest fix any of the station's reporters decoded that hour.  A frame without an ICAO
+    address names no distinct aircraft and stays out."""
     w = _window(a, b) + " AND " + not_set_aside("hfdl")
     rep = "toUInt16(indexOf(%s, reporter_id))" % _arr(names)
+    station_of = list(station_of) if station_of is not None else list(range(1, len(names) + 1))
+    sta = "toUInt16(transform(reporter_id, %s, [%s], 0))" % (
+        _arr(names), ", ".join(str(int(i)) for i in station_of))
     band = "toUInt8(%s)" % _bands_sql("freq_hz", reach.HFDL_BANDS, half_open=True)
     snr = "toFloat32(max(sig_level_db - noise_level_db))"
     gs = ("SELECT toUInt8(0) AS kind, %s AS rep, %s AS b, toUInt16(gs_id) AS gs, "
@@ -186,14 +196,16 @@ def hfdl_frame_sql(a, b, names):
           "toFloat32(0) AS plat, toFloat32(0) AS plon, %s AS snr FROM sigmondb.hfdl_frame FINAL "
           "WHERE %s AND direction IN ('squitter', 'ground_to_air') GROUP BY rep, b, gs, khz"
           % (rep, band, snr, w))
-    anon = ("if(ac_icao = '', concat(toString(round(assumeNotNull(lat), 1)), '/', "
-            "toString(round(assumeNotNull(lon), 1))), ac_icao)")
-    air = ("SELECT toUInt8(1), %s AS rep, %s AS b, toUInt16(0), "
+    # the earliest fix; ties broken by position, so lat and lon come from one frame
+    fix = ("argMin((assumeNotNull(lat), assumeNotNull(lon)), (time, assumeNotNull(lat), "
+           "assumeNotNull(lon)))")
+    air = ("SELECT toUInt8(1), %s AS sta, %s AS b, toUInt16(0), "
            "toUInt32(round(any(freq_hz) / 1000)), toUInt32(count()), "
-           "toFloat32(argMin(assumeNotNull(lat), time)), "
-           "toFloat32(argMin(assumeNotNull(lon), time)), %s FROM sigmondb.hfdl_frame FINAL "
-           "WHERE %s AND direction = 'air_to_ground' AND lat IS NOT NULL AND lon IS NOT NULL AND "
-           "reporter_id IN %s GROUP BY rep, b, %s" % (rep, band, snr, w, _in(names), anon))
+           "toFloat32(tupleElement(%s, 1)), toFloat32(tupleElement(%s, 2)), "
+           "%s FROM sigmondb.hfdl_frame FINAL "
+           "WHERE %s AND direction = 'air_to_ground' AND ac_icao != '' AND lat IS NOT NULL AND "
+           "lon IS NOT NULL AND reporter_id IN %s GROUP BY sta, b, ac_icao"
+           % (sta, band, fix, fix, snr, w, _in(names)))
     return "/* reach:hfdl_frame */ %s UNION ALL %s FORMAT RowBinary" % (gs, air)
 
 
@@ -251,10 +263,13 @@ def _on_source(roster, field, source, out):
     return on
 
 
-def _names(on):
+def _names(on, fold=False):
+    """The distinct names of the stations on a source, in roster order; upper-cased with fold
+    (WSPR and PSK Reporter callsigns, matched as upper(rx_sign), as iono_cells hashes them)."""
     seen = []
     for _, names in on:
         for n in names:
+            n = n.upper() if fold else n
             if n not in seen:
                 seen.append(n)
     return seen
@@ -284,13 +299,13 @@ def wspr_paths(src, hour, roster, out=print):
     on = _on_source(roster, "wspr_rx", "wspr", out)
     if not on:
         return []
-    names = _names(on)
+    names = _names(on, fold=True)
     a, b = int(hour), int(hour) + 3600
     paths = []
     for r in _read(src, wspr_heard_sql(a, b, names), WSPR_HEARD_DTYPE):
         name = names[int(r["st"]) - 1] if 0 < int(r["st"]) <= len(names) else None
         for st, ns in on:
-            if name in ns:
+            if name in {n.upper() for n in ns}:
                 paths.append(Path(st.station, "wspr", int(r["khz"]) / 1000.0, _f(r["tx_lat"]),
                                   _f(r["tx_lon"]), True, float(r["snr"])))
     heard = _read(src, ic.miss_heard_sql(a, b), ic.MISS_HEARD_DTYPE)
@@ -301,7 +316,7 @@ def wspr_paths(src, hour, roster, out=print):
     keys = read_rx_keys(src, names)
     for st, ns in on:
         rows = ic.miss_pairs(heard, wd, noise, min_km=0.0, max_km=WSPR_MISS_MAX_KM,
-                             rx_keys={keys[n] for n in ns})
+                             rx_keys={keys[n.upper()] for n in ns})
         paths += wspr_missed(rows, st)
     return paths
 
@@ -324,7 +339,7 @@ def psk_paths_of(rows, on, names):
             if hm != 0 or bin(both).count("1") < ic.MISS_MIN_SPOT_SLOTS:
                 continue
         for st, ns in on:
-            if names[i - 1] in ns:
+            if names[i - 1] in {n.upper() for n in ns}:
                 out.append(Path(st.station, "psk", f, _f(r["tx_lat"]), _f(r["tx_lon"]), heard,
                                 float(r["snr"]) if heard else None))
     return out
@@ -334,7 +349,7 @@ def psk_paths(src, hour, roster, out=print):
     on = _on_source(roster, "psk_rx", "psk", out)
     if not on:
         return []
-    names = _names(on)
+    names = _names(on, fold=True)
     rows = _read(src, psk_sql(int(hour), int(hour) + 3600, names), PSK_DTYPE)
     return psk_paths_of(rows, on, names)
 
@@ -344,13 +359,13 @@ def psk_paths(src, hour, roster, out=print):
 def hfdl_paths_of(frames, listen, gs_pos, on, names, out=print):
     """HFDL_FRAME_DTYPE and HFDL_LISTEN_DTYPE rows -> Paths (module docstring, HFDL)."""
     paths = []
-    for st, ns in on:
+    for si, (st, ns) in enumerate(on, 1):
         mine = {names.index(n) + 1 for n in ns}
         heard, others, unplaced = {}, {}, set()
         for r in frames:
             rep, kind = int(r["rep"]), int(r["kind"])
-            if kind == 1:
-                if rep not in mine:
+            if kind == 1:            # rep holds the station here (hfdl_frame_sql)
+                if rep != si:
                     continue
                 lat, lon = float(r["lat"]), float(r["lon"])
                 if ic.gc_dist_km((st.lat, st.lon), (lat, lon)) < AIR_MIN_KM:
@@ -397,7 +412,8 @@ def hfdl_paths(src, hour, roster, out=print, gs_pos=None):
         return []
     names = _names(on)
     a, b = int(hour), int(hour) + 3600
-    frames = _read(src, hfdl_frame_sql(a, b, names), HFDL_FRAME_DTYPE)
+    station_of = [next(i for i, (_, ns) in enumerate(on, 1) if n in ns) for n in names]
+    frames = _read(src, hfdl_frame_sql(a, b, names, station_of), HFDL_FRAME_DTYPE)
     if len(frames) == 0:
         return []
     listen = _read(src, hfdl_listen_sql(a, b, names), HFDL_LISTEN_DTYPE)

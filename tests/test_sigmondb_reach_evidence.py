@@ -178,7 +178,7 @@ def test_wspr_heard_sql_shape():
     assert "FROM wspr.rx WHERE time >= toDateTime(%d) AND time < toDateTime(%d)" % (
         HOUR, HOUR + 3600) in sql
     assert "FROM wsprdaemon.spots WHERE time >= toDateTime(%d)" % HOUR in sql
-    assert "rx_sign IN ('W0AAA', 'K9B\\'Q')" in sql
+    assert "upper(rx_sign) IN ('W0AAA', 'K9B\\'Q')" in sql
     assert "GROUP BY st, upper(tx_loc), b" in sql and sql.endswith("FORMAT RowBinary")
     assert "max(snr)" in sql and "tx_sign" not in sql    # no far-end callsign leaves the query
 
@@ -206,7 +206,7 @@ def test_psk_missed_needs_two_other_receivers_and_listening():
     sql = src.sql[0]
     assert "FROM pskreporter.rx WHERE time >= toDateTime(%d) AND time < toDateTime(%d)" % (
         HOUR, HOUR + 3600) in sql
-    assert "mode IN ('FT8', 'FT4')" in sql and "rx_sign IN ('W0AAA')" in sql
+    assert "mode IN ('FT8', 'FT4')" in sql and "upper(rx_sign) IN ('W0AAA')" in sql
     assert "uniqExact(upper(rx_sign)) >= %d" % ic.MISS_TX_MIN_RX in sql
     assert "intDiv(toUInt32(time) - %d, %d)" % (HOUR, ic.SLOT_S) in sql
     assert sql.count("FROM pskreporter.rx") >= 3 and sql.endswith("FORMAT RowBinary")
@@ -370,3 +370,46 @@ def test_hfdl_reads_ground_station_positions_when_not_given():
     lines = Lines()
     assert rev.hfdl_paths(FakeSrc({"reach:hfdl_frame": frames}), HOUR, [st], out=lines) == []
     assert len(lines) == 1 and "position" in lines[0]
+
+
+# --- fix round 1: one far end per aircraft and station; case-folded station match ----------
+
+def test_hfdl_aircraft_heard_by_two_of_a_station_s_reporters_is_one_far_end():
+    a = _station(hfdl=("R1", "R2"))
+    b = _station("TEST-B", "EN16ov", "", "", ("R3",))
+    sql = rev.hfdl_frame_sql(HOUR, HOUR + 3600, ["R1", "R2", "R3"], [1, 1, 2])
+    air = sql.split("UNION ALL")[1]
+    # both of A's reporters fold into station 1, so the query returns one row per aircraft
+    assert "transform(reporter_id, ['R1', 'R2', 'R3'], [1, 1, 2], 0)" in air
+    assert "GROUP BY sta, b, ac_icao" in air and "rep" not in air.split("GROUP BY")[1]
+    assert "argMin((assumeNotNull(lat), assumeNotNull(lon)), (time, " in air
+    p = _dest(a.lat, a.lon, 90, 1500)
+    frames = np.array([(1, 1, 108, 0, 8927, 5, p[0], p[1], 9.0)], dtype=rev.HFDL_FRAME_DTYPE)
+    src = FakeSrc({"reach:hfdl_frame": frames})
+    paths = rev.hfdl_paths(src, HOUR, [a, b], out=Lines(), gs_pos={})
+    assert [(x.station, x.heard) for x in paths] == [("TEST-A", True)]
+    assert "[1, 1, 2]" in src.sql[0]            # hfdl_paths maps reporters to stations
+    assert len(rev.bin_paths(paths, [a, b])) == 1 and rev.bin_paths(paths, [a])[0]["heard"] == 1
+
+
+def test_hfdl_air_frame_without_icao_gives_no_path():
+    air = rev.hfdl_frame_sql(HOUR, HOUR + 3600, ["R1"]).split("UNION ALL")[1]
+    assert "ac_icao != ''" in air and "if(ac_icao = ''" not in air
+
+
+def test_station_match_is_case_folded():
+    for sql in (rev.psk_sql(HOUR, HOUR + 3600, ["w0aaa"]),
+                rev.wspr_heard_sql(HOUR, HOUR + 3600, ["w0aaa"])):
+        assert "upper(rx_sign) IN ('W0AAA')" in sql
+        assert "indexOf(['W0AAA'], upper(toString(rx_sign)))" in sql
+        assert len(re.findall(r"(?<!upper\()rx_sign IN", sql)) == 0
+        assert "w0aaa" not in sql
+    # a lower-case roster name still finds its rows and its receiver key
+    st = _station(wspr_rx="w0aaa", psk_rx="w0aaa")
+    t = _dest(st.lat, st.lon, 45, 2000)
+    rows = np.array([(1, 1, 14, t[0], t[1], 14074, 0, 0, 0, -3.0)], dtype=rev.PSK_DTYPE)
+    assert [p.station for p in rev.psk_paths(FakeSrc({"reach:psk": rows}), HOUR, [st],
+                                             out=Lines())] == ["TEST-A"]
+    src = FakeSrc({"reach:wspr_heard": np.array([(1, 14, t[0], t[1], 14097, -1.0)],
+                                                dtype=rev.WSPR_HEARD_DTYPE)})
+    assert [p.station for p in rev.wspr_paths(src, HOUR, [st], out=Lines())] == ["TEST-A"]
