@@ -1,0 +1,161 @@
+# SigMonD stations for "the view from here" (sigmondb/reach.py).  Grid squares are 6 characters
+# only; positions derive from their centres.  Station names are public.
+#
+# REFRESH.  Names and grids: sigmondb_public.station_names (SigMonD rows only; leave out G3ZIL,
+# VY0KTB, W0WWV, KJ6MKI) and ~/hamsci/ops/fleet.toml.  wspr_rx / psk_rx: the rx_sign the
+# station files under in wsprdaemon.spots / pskreporter.rx, kept only when it returned rows in
+# the last 24 h ("" when none):
+#   SELECT rx_sign, count() FROM wsprdaemon.spots WHERE time > now() - INTERVAL 1 DAY
+#     AND rx_sign IN (...) GROUP BY rx_sign        (same on pskreporter.rx)
+# hfdl_reporters: every station_names reporter_id of the station.
+#
+# STATUS 2026-12-02: wspr_rx and psk_rx are NOT YET FILLED.  The sigmondb_publisher user cannot
+# read the spot tables and the read-only fill was not authorised in the session.  Fill them
+# with the queries above before plan 2 relies on them.
+
+[[station]]
+station = "AB4EJ-RX888"
+grid6 = "EM63fj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AB4EJ", "AB4EJ-RX888"]
+
+[[station]]
+station = "AC0G-B1A"
+grid6 = "EM38ww"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AC0G/B1A"]
+
+[[station]]
+station = "AC0G-B1B"
+grid6 = "EM38ww"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AC0G/B1B"]
+
+[[station]]
+station = "AC0G-B4"
+grid6 = "EM38ww"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AC0G/B4"]
+
+[[station]]
+station = "AC0G-ND"
+grid6 = "EN16ov"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AC0G/ND"]
+
+[[station]]
+station = "AC0G-S"
+grid6 = "EM38ww"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AC0G/S"]
+
+[[station]]
+station = "AC1SN"
+grid6 = "FN42hn"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["AC1SN"]
+
+[[station]]
+station = "K3LR-D"
+grid6 = "EN91se"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["K3LR/D"]
+
+[[station]]
+station = "KFS-MAIN"
+grid6 = "CM87tj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KFS-MAIN", "KFS/MAIN"]
+
+[[station]]
+station = "KFS-NW"
+grid6 = "CM87tj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KFS/NW"]
+
+[[station]]
+station = "KFS-OMNI"
+grid6 = "CM87tj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KA9Q_KFS_OMNI", "KFS-OMNI-rx888mk2", "KFS/OMNI"]
+
+[[station]]
+station = "KFS-SE"
+grid6 = "CM87tj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KFS/SE"]
+
+[[station]]
+station = "KFS-SW"
+grid6 = "CM87tj"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KFS/SW"]
+
+[[station]]
+station = "KPH1"
+grid6 = "CM88mc"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KPH1"]
+
+[[station]]
+station = "KPH2"
+grid6 = "CM88mc"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["KA9Q_2", "KPH", "KPH2"]
+
+[[station]]
+station = "N8UR-SIGMOND"
+grid6 = "EM79vr"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["N8UR", "N8UR-SIGMOND"]
+
+[[station]]
+station = "UACNJ"
+grid6 = "FN20mv"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["UACNJ"]
+
+[[station]]
+station = "W2NAF"
+grid6 = "FN21ei"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["W2NAF"]
+
+[[station]]
+station = "W3USR-06"
+grid6 = "FN21ej"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["W3USR/06", "W3USR/PENTHOUSE"]
+
+[[station]]
+station = "W7WKR-2"
+grid6 = "CN98pi"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["W7WKR/2"]
+
+[[station]]
+station = "WB6CXC-7"
+grid6 = "CN88ll"
+wspr_rx = ""
+psk_rx = ""
+hfdl_reporters = ["WB6CXC/7"]
