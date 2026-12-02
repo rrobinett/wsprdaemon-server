@@ -16,8 +16,9 @@ iono_model_hourly rows gets its evidence and no model rows; the run says so and 
 
 HOURS.  iono_cells.plan_hours: the last 6 completed hours; the 03 UTC run rebuilds yesterday
 too; `since` rebuilds every hour from its UTC day on.  Each touched UTC day goes in whole
-(publish.replace_days), its other hours read back as stored.  A failed source read for a day
-writes nothing for that day.
+(publish.replace_days with rebuilt=): ClickHouse copies its other hours from the live table
+into the stage, so the job never reads them back.  A failed source read for a day writes
+nothing for that day; the other days still write.
 
 FAILED READS.  The HFDL ground-station positions come from sigmondb_public.transmitters, tried
 on each public host in turn; when none answers, the run aborts with nothing written, because
@@ -100,7 +101,9 @@ def _num(x):
 
 def read_iri(ch, a, b):
     """({hour: {cell: (foF2, hmF2)}}, {hour: [{cell, floor_p90_mhz, ceiling_p10_mhz}]}) of the
-    hours of [a, b), from one public host; empty dicts where a table is absent."""
+    hours of [a, b), from one public host.  Raises ReadError when iono_model_hourly is absent
+    (the caller then leaves the stored model rows alone); an absent iono_cell_hourly gives an
+    empty cell dict (the plain MUF only)."""
     grids, cells = {}, {}
     if ch.run("EXISTS TABLE %s.iono_model_hourly" % DATABASE).strip() != "1":
         raise ReadError("iono_model_hourly does not exist on this host")
@@ -240,19 +243,14 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
             continue
         tables = (EVIDENCE_TABLE, MODEL_TABLE) if iri_ok else (EVIDENCE_TABLE,)
         for host, ch in chs:
-            try:
-                kept = {t: ic.read_stored(ch, t, day, keep) for t in tables}
-            except Exception as e:
-                host_failed(host, ch, "stored rows %s" % _day_of(day), e)
-                continue
             for table, rows in ((EVIDENCE_TABLE, ev_rows), (MODEL_TABLE, md_rows)):
                 if table not in tables:
                     continue
-                try:
-                    n = publish.replace_days(ch, table, kept[table] + rows, [day],
+                try:      # the day's other hours stay as stored, copied inside ClickHouse
+                    n = publish.replace_days(ch, table, rows, [day], rebuilt=todo,
                                              retention_days=retention_days, now=now,
                                              database=DATABASE)
-                    out("%s %s %s: %d rows (%d h rebuilt, %d h kept)" % (
+                    out("%s %s %s: %d rows in %d h rebuilt, %d h kept as stored" % (
                         host, table, _day_of(day), n, len(todo), len(keep)))
                 except Exception as e:
                     host_failed(host, ch, table, e)

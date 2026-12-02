@@ -81,8 +81,13 @@ def fake(monkeypatch):
     FakeCh.model_hours = ()
     FakeCh.fail_model = ()
     monkeypatch.setattr(publish, "ChHttp", FakeCh)
-    monkeypatch.setattr(publish, "replace_days", lambda ch, t, rows, days, **k: (
-        FakeCh.log.append("replace_days %s %d" % (t, len(rows))) or len(rows)))
+    FakeCh.rebuilt = []
+
+    def replace_days(ch, t, rows, days, **k):
+        FakeCh.rebuilt.append((t, list(days), k.get("rebuilt")))
+        FakeCh.log.append("replace_days %s %d" % (t, len(rows)))
+        return len(rows)
+    monkeypatch.setattr(publish, "replace_days", replace_days)
     monkeypatch.setattr(publish, "replace_table", lambda ch, t, rows, **k: (
         FakeCh.log.append("replace_table %s %d" % (t, len(rows))) or len(rows)))
     far = reach.Station("x", "EN34aa", 0, 0, "", "", ())  # noqa: F841
@@ -178,3 +183,33 @@ def test_hfdl_positions_come_from_a_host_that_answers(fake, monkeypatch):
     fails = rj.run(object(), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
     assert [f[:2] for f in fails] == [("source", "gs_positions")]
     assert not [x for x in fake.log if x.startswith("replace")]
+
+
+def test_kept_hours_stay_in_clickhouse_and_are_never_read_back(fake):
+    fake.model_hours = tuple(DAY + k * H for k in range(-1, 5))
+    assert rj.run(object(), ["h1"], "u", "p", now=NOW, out=lambda s: None, roster=[STN]) == []
+    # each table, each day: only the rebuilt hours go over the wire; replace_days copies the rest
+    assert sorted(fake.rebuilt) == sorted(
+        (t, [d], hs) for t in (rj.EVIDENCE_TABLE, rj.MODEL_TABLE)
+        for d, hs in ((DAY - 86400, [DAY - H]), (DAY, [DAY + k * H for k in range(5)])))
+    assert not [x for x in fake.log if "stored" in x or "JSONEachRow" in x]
+
+
+def test_a_failed_source_read_leaves_its_day_unwritten_and_the_other_day_writes(fake,
+                                                                                monkeypatch):
+    def wspr(src, h, roster, out=print):
+        if h < DAY:
+            raise RuntimeError("source down")
+        return [ev.Path("T1", "wspr", 14.097, 52.0, -10.0, True, -12.0)]
+    monkeypatch.setattr(ev, "wspr_paths", wspr)
+    fake.model_hours = tuple(DAY + k * H for k in range(-1, 5))
+    class Src:
+        def scrub(self, t):
+            return t
+    lines = []
+    fails = rj.run(Src(), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
+    assert [f[:2] for f in fails] == [("source", "2026-11-30")]
+    assert any(ln.startswith("2026-11-30: source read FAILED, day not written") for ln in lines)
+    assert {d[0] for _, d, _ in fake.rebuilt} == {DAY}
+    assert "replace_days reach_evidence_hourly 5" in fake.log
+    assert fake.log.count("replace_days reach_model_hourly %d" % (5 * 2304)) == 1

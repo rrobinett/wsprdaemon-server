@@ -113,6 +113,9 @@ HISTORY TABLES.  heard_path_hourly, heard_listen_hourly and ionosphere_hourly di
   ONE RUN AT A TIME.  cli publish holds a lock for the whole run (cli.PUBLISH_LOCK_NAME): two
   runs would share each <t>__stage.  replace_days also checks that the stage holds every day it
   swaps in, and refuses a day whose stage partition is missing rather than empty it.
+  PART OF A DAY.  A job that rebuilds only some hours of a day (reach_job) passes them as
+  replace_days(rebuilt=...): ClickHouse copies the day's other stored hours from the live
+  table into the stage, so the job never reads them back, and the day still swaps in whole.
 
 heard_path_hourly: HFDL paths heard, one row per (hour, kind, transmitter end, receiver end,
   frequency); n counts the paths that hour.  Three kinds:
@@ -341,8 +344,9 @@ SCHEMAS = {
     # Built by sigmondb/reach_job.py (cli view-from-here, its own timer), never by publish();
     # they share replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.  One row
     # per (station, source, band, bearing bin, distance bin) with evidence: far ends heard,
-    # and (wspr, hfdl) provably missed; *_scored count those that pass reach.scorable.  Bins:
-    # 36 bearing sectors of 10 degrees, 32 distance rings (reach.DIST_EDGES_KM).
+    # and provably missed (wspr, psk, and hfdl ground stations); *_scored count those that
+    # pass reach.scorable.  Bins: 36 bearing sectors of 10 degrees, 32 distance rings
+    # (reach.DIST_EDGES_KM).
     "reach_evidence_hourly": [
         ("hour_utc", "DateTime('UTC')"), ("station", "LowCardinality(String)"),
         ("source", "LowCardinality(String)"), ("band", "UInt8"), ("bearing_bin", "UInt8"),
@@ -1329,23 +1333,45 @@ def partition_id(t):
 
 
 def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, now=None,
-                 schema=None, database=DATABASE):
+                 schema=None, database=DATABASE, rebuilt=None):
     """Put each UTC day in `days` (day-start unix seconds) of a history table in place whole,
     from `rows`, then drop the days older than retention_days.  See the module docstring.
     Every row must fall inside one of `days`; else nothing is sent.  The table's time column
-    is hour_utc unless HISTORY_TIME_COLUMN names another."""
+    is hour_utc unless HISTORY_TIME_COLUMN names another.
+    rebuilt: None (the default) makes `rows` the whole of each day.  Given, it lists the times
+    (unix seconds of the time column) that `rows` rebuild, and every row must sit at one of
+    them; the rest of each day stays as stored: ClickHouse copies the live rows at every other
+    time of the day into the stage (INSERT ... SELECT, no read-back), and the swap goes on as
+    before."""
     schema = SCHEMAS[table] if schema is None else schema
     tcol = HISTORY_TIME_COLUMN.get(table, "hour_utc")
     ids = [partition_id(d) for d in days]
     stray = [r for r in rows if partition_id(r[tcol]) not in ids]
     if stray:
         raise ValueError("%s: %d row(s) outside the days being replaced" % (table, len(stray)))
+    if rebuilt is not None:
+        rebuilt = sorted({int(t) for t in rebuilt})
+        off = [r for r in rows if int(r[tcol]) not in set(rebuilt)]
+        if off:
+            raise ValueError("%s: %d row(s) at a time not in rebuilt" % (table, len(off)))
     data = _jsonl(rows)
     live, stage = "%s.%s" % (database, table), "%s.%s__stage" % (database, table)
     have = {partition_id(r[tcol]) for r in rows}
     ch.run(_history_create_sql(table, table, schema, database, if_not_exists=True))
     ch.run("DROP TABLE IF EXISTS %s" % stage)
     ch.run(_history_create_sql(table + "__stage", table, schema, database))
+    if rebuilt is not None:
+        cols = ", ".join("`%s`" % c for c, _ in schema)
+        for d in days:
+            d = int(d) // 86400 * 86400
+            where = "%s >= toDateTime(%d) AND %s < toDateTime(%d)" % (tcol, d, tcol, d + 86400)
+            mine = [t for t in rebuilt if d <= t < d + 86400]
+            if mine:
+                where += " AND toUInt32(%s) NOT IN (%s)" % (tcol, ", ".join(map(str, mine)))
+            # the days that keep stored rows must reach the stage too (the lost check below)
+            have |= _stage_partitions(ch, database, table, where)
+            ch.run("INSERT INTO %s (%s) SELECT %s FROM %s WHERE %s" % (stage, cols, cols, live,
+                                                                        where))
     if rows:
         ch.run("INSERT INTO %s FORMAT JSONEachRow" % stage, data)
     staged = _stage_partitions(ch, database, table + "__stage") if have else set()
@@ -1373,11 +1399,13 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
     return len(rows)
 
 
-def _stage_partitions(ch, database, stage):
-    """The partition ids database.stage holds rows in.  Reads the table's own _partition_id,
-    as the retention step does: the publisher holds SELECT on its database but not on
-    system.parts (wd30, 2026-12-01: ACCESS_DENIED on the first run)."""
-    text = ch.run("SELECT DISTINCT _partition_id FROM %s.%s FORMAT TSV" % (database, stage))
+def _stage_partitions(ch, database, stage, where=None):
+    """The partition ids database.stage holds rows in (those matching `where`, if given).
+    Reads the table's own _partition_id, as the retention step does: the publisher holds
+    SELECT on its database but not on system.parts (wd30, 2026-12-01: ACCESS_DENIED on the
+    first run)."""
+    text = ch.run("SELECT DISTINCT _partition_id FROM %s.%s%s FORMAT TSV" % (
+        database, stage, "" if where is None else " WHERE " + where))
     return {p.strip() for p in text.splitlines() if p.strip()}
 
 

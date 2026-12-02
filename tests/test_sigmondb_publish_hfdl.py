@@ -265,6 +265,22 @@ class FakeHistHost:
             if self.after_insert is not None:
                 self.after_insert(self, m.group(1))
             return ""
+        m = re.match(r"(?:INSERT INTO %s(\w+) \(.*\) )?SELECT (?:DISTINCT _partition_id|.*) "
+                     r"FROM %s(\w+) WHERE hour_utc >= toDateTime\((\d+)\) AND hour_utc < "
+                     r"toDateTime\((\d+)\)(?: AND toUInt32\(hour_utc\) NOT IN \(([\d, ]+)\))?"
+                     r"(?: FORMAT TSV)?$" % (db, db), s)
+        if m:     # replace_days(rebuilt=): the live rows of a day outside the rebuilt hours
+            a, b = int(m.group(3)), int(m.group(4))
+            out = {int(x) for x in (m.group(5) or "").split(", ") if x}
+            keep = [r for rows in self.tables.get(m.group(2), {}).values() for r in rows
+                    if a <= r["hour_utc"] < b and int(r["hour_utc"]) not in out]
+            if m.group(1) is None:
+                return "".join(p + "\n" for p in sorted({publish.partition_id(r["hour_utc"])
+                                                         for r in keep}))
+            for r in keep:
+                self.tables[m.group(1)].setdefault(publish.partition_id(r["hour_utc"]),
+                                                   []).append(dict(r))
+            return ""
         m = re.match(r"SELECT DISTINCT _partition_id FROM %s(\w+) FORMAT TSV$" % db, s)
         if m:
             return "".join(p + "\n" for p, rows in self.tables.get(m.group(1), {}).items()
@@ -346,6 +362,65 @@ def test_retention_drops_days_older_than_the_limit():
     assert len(host.rows(t)) == 2
     publish.replace_days(host, t, [_listen(DAY)], [DAY], now=DAY + H, retention_days=2)
     assert host.rows(t) == [_listen(DAY)]
+
+
+def test_rebuilt_hours_keep_the_rest_of_the_day_by_sql_copy():
+    host, t = FakeHistHost(), "heard_listen_hourly"
+    stored = [_listen(DAY + k * H) for k in range(6)]
+    publish.replace_days(host, t, stored, [DAY], now=DAY + 6 * H)
+    host.log.clear()
+    new = [_listen(DAY + 4 * H, frames=7), _listen(DAY + 5 * H, frames=8)]
+    assert publish.replace_days(host, t, new, [DAY], now=DAY + 6 * H,
+                                rebuilt=[DAY + 4 * H, DAY + 5 * H]) == 2
+    assert host.rows(t) == stored[:4] + new
+    cols = ", ".join("`%s`" % c for c, _ in publish.SCHEMAS[t])
+    where = ("hour_utc >= toDateTime(%d) AND hour_utc < toDateTime(%d) AND toUInt32(hour_utc) "
+             "NOT IN (%d, %d)" % (DAY, DAY + 86400, DAY + 4 * H, DAY + 5 * H))
+    copy = ("INSERT INTO sigmondb_public.%s__stage (%s) SELECT %s FROM sigmondb_public.%s "
+            "WHERE %s" % (t, cols, cols, t, where))
+    assert copy in host.log
+    # the kept rows never leave ClickHouse: no row read of the live table, one JSON insert
+    assert not [x for x in host.log if "JSONEachRow" in x and x.startswith("SELECT")]
+    inserts = [x for x in host.log if x.startswith("INSERT")]
+    assert inserts == [copy, "INSERT INTO sigmondb_public.%s__stage FORMAT JSONEachRow" % t]
+    assert host.log.index(copy) < host.log.index(inserts[1])
+    assert "%s__stage" % t not in host.tables
+
+
+def test_rebuilt_hours_with_no_rows_keep_the_day_and_clear_those_hours():
+    host, t = FakeHistHost(), "heard_listen_hourly"
+    stored = [_listen(DAY + k * H) for k in range(3)]
+    publish.replace_days(host, t, stored, [DAY], now=DAY + 3 * H)
+    publish.replace_days(host, t, [], [DAY], now=DAY + 3 * H, rebuilt=[DAY + 2 * H])
+    assert host.rows(t) == stored[:2]
+    # a day with nothing stored and nothing rebuilt stays empty, and is no lost day
+    publish.replace_days(host, t, [], [DAY + 86400], now=DAY + 3 * H, rebuilt=[])
+    assert host.rows(t) == stored[:2]
+
+
+def test_rebuilt_refuses_a_row_at_another_hour_and_sends_nothing():
+    host = FakeHistHost()
+    with pytest.raises(ValueError):
+        publish.replace_days(host, "heard_listen_hourly", [_listen(DAY + H)], [DAY], now=DAY,
+                             rebuilt=[DAY])
+    assert host.log == []
+
+
+def test_rebuilt_stage_lost_a_kept_day_refuses_rather_than_empty_it():
+    host, t = FakeHistHost(), "heard_listen_hourly"
+    stored = [_listen(DAY + k * H) for k in range(3)]
+    publish.replace_days(host, t, stored, [DAY], now=DAY + 3 * H)
+    orig = host.run
+
+    def run(sql, data=None):       # another run clears the stage after the copy
+        out = orig(sql, data)
+        if sql.startswith("INSERT INTO sigmondb_public.%s__stage (" % t):
+            host.tables["%s__stage" % t] = {}
+        return out
+    host.run = run
+    with pytest.raises(publish.PublishError):
+        publish.replace_days(host, t, [], [DAY], now=DAY + 3 * H, rebuilt=[DAY + 2 * H])
+    assert host.rows(t) == stored
 
 
 def test_rows_outside_the_window_send_nothing():
