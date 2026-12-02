@@ -154,8 +154,8 @@ THE RUN (cli iono-cells, sigmondb-iono-cells.timer, hourly at :25, after iono-mo
   a host where that fails gets nothing written.  Stored hours from before the ceilings keep NULL
   ceilings until a run rebuilds them (the 03:25 run rebuilds yesterday; --from reaches further).  A day whose source read fails is not written, nor is a host's
   day whose stored rows cannot be read: the hosts keep their last rows.  Days older than the
-  retention (365) go.  Neither table is in publish.ALL_TABLES, and the daily Parquet export
-  (export.py) does not cover them.
+  retention (365) go.  Neither table is in publish.ALL_TABLES; the daily Parquet export
+  (export.py, JOB_TABLES) writes each day once LOOKBACK_H + 1 h have passed after it ends.
 
 BAND CLOCKS.  The same run fills sigmondb_public.iono_bandclock_hourly (sigmondb/iono_bandclock.py)
   for every hour it rebuilds, plus any hour of a touched day that table lacks.  Its listening

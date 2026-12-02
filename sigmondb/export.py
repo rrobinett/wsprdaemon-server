@@ -59,6 +59,32 @@ re-export never replaces a listed file with fewer rows unless --force (publish d
 first, and an unchanged result (same sha256) leaves the index entry as it was; a changed one
 bumps its revision and keeps the earlier sha256 in its history.
 
+TABLES BUILT BY THEIR OWN JOBS (JOB_TABLES, 2026-12-02).  iono_model_hourly, iono_driver,
+iono_cell_hourly, iono_source_hourly, iono_bandclock_hourly and meteor_spot sit in
+sigmondb_public beside publish's tables, kept by UTC day the same way (publish.replace_days),
+but their own jobs build them, so publish.ALL_TABLES leaves them out.  The export takes them as
+history tables: rows whose time (publish.HISTORY_TIME_COLUMN, else hour_utc) falls in the day.
+Each job rebuilds a day for a while after it ends; the export waits until the last rebuild
+(JOB_LAG_H, from each job's own window, plus 1 h for the run itself):
+  iono_cell_hourly, iono_source_hourly, iono_bandclock_hourly: iono-cells recomputes the last
+    6 completed hours at :25 (and yesterday whole at 03:25), so its last touch of day D is the
+    run at D + 1 d + 05:25: lag 7 h.
+  iono_model_hourly: iono-model covers every hour from (current hour - 48 h), so day D last
+    changes in the run at D + 2 d + 23:20: lag 49 h.
+  meteor_spot: publish rebuilds the previous and current UTC day (24 h), as for
+    ionosphere_hourly: lag 25 h.
+  iono_driver: every 10 minutes the job rewrites a day whenever a source's file still covers it
+    and differs: SWPC's files hold the last 7 days (Dst shifts as Kyoto revises it), GFZ's
+    nowcast the last 30 (Kp and F10.7 stay preliminary there).  So the export waits out SWPC
+    (lag 8 d + 1 h) and then RE-CHECKS the day while GFZ may still change it (SETTLE_H: 31 d
+    + 1 h after the day's end).
+A day written before its table settles carries "final": false and "settles_utc" in the index.
+Each scheduled run re-exports such days; an unchanged file (same sha256) leaves the entry
+alone, a changed one bumps its revision as any re-export does, and the first run past
+settles_utc marks it final.  A day not yet final may shrink (a source dropped a value), since
+the archive never promised its rows; a final day may not, without --force.  For every other
+table SETTLE_H equals the lag, so its days go out final, once, as before.
+
 A TABLE THAT TURNS FROM SNAPSHOT TO HISTORY (ionosphere_hourly, 2026-12-01; SUPERSEDES_SNAPSHOT
 names the only such table).  A day of that table the index lists as a snapshot (its entry has no
 "hours") counts as not yet done for the history export.
@@ -80,16 +106,31 @@ import json
 import os
 from datetime import datetime, timezone
 
-from sigmondb import publish
+from sigmondb import iono_cells, iono_model, meteor, publish
 
 DAY_S = 86400
+DRIVER_SWPC_DAYS = 8      # SWPC's 7-day files still cover day D until D + 8 d
+DRIVER_GFZ_DAYS = 31      # GFZ's 30-day nowcast still covers day D until about D + 31 d
 DEFAULT_DIR = "/srv/wd_data/sigmondb-export"
 DEFAULT_URL = "http://127.0.0.1:8123"
 DEFAULT_USER = "public_web"
 DATABASE = publish.DATABASE
-HISTORY_TABLES = publish.HISTORY_TABLES
+# History tables built by their own jobs, not by publish(): the module docstring, TABLES
+# BUILT BY THEIR OWN JOBS.  Each job's window sets its lag.
+JOB_TABLES = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hourly",
+              "iono_bandclock_hourly", "meteor_spot")
+HISTORY_TABLES = publish.HISTORY_TABLES + JOB_TABLES
 SNAPSHOT_TABLES = publish.TABLES
+EXPORT_TABLES = SNAPSHOT_TABLES + HISTORY_TABLES
 FINAL_LAG_H = publish.HISTORY_LOOKBACK_H + 1      # the smallest lag of any history table
+_CELLS_LAG_H = iono_cells.LOOKBACK_H + 1.0
+JOB_LAG_H = {"iono_cell_hourly": _CELLS_LAG_H, "iono_source_hourly": _CELLS_LAG_H,
+             "iono_bandclock_hourly": _CELLS_LAG_H,
+             "iono_model_hourly": iono_model.LOOKBACK_H + 1.0,
+             "meteor_spot": meteor.LOOKBACK_H + 1.0,
+             "iono_driver": DRIVER_SWPC_DAYS * 24 + 1.0}
+# How long after a day's end its job may still change it, where that outlasts the lag.
+SETTLE_H = {"iono_driver": DRIVER_GFZ_DAYS * 24 + 1.0}
 SNAPSHOT_WINDOW_H = 6
 SUPERSEDES_SNAPSHOT = ("ionosphere_hourly",)
 SUPERSEDE_MIN_RATIO = 0.9
@@ -111,9 +152,19 @@ def is_final(d, now, lag_h=FINAL_LAG_H):
 
 
 def table_lag_h(table, lag_h=FINAL_LAG_H):
-    """The lag after which a day of history table `table` is final: its publish lookback
-    plus 1 h, or lag_h when that is larger (a by-hand --lag-h only ever adds caution)."""
-    return max(float(lag_h), publish.LOOKBACK_H.get(table, publish.HISTORY_LOOKBACK_H) + 1.0)
+    """The lag after which a day of history table `table` goes out: its publish lookback
+    plus 1 h (JOB_LAG_H for a table its own job builds), or lag_h when that is larger (a
+    by-hand --lag-h only ever adds caution)."""
+    own = JOB_LAG_H.get(table)
+    if own is None:
+        own = publish.LOOKBACK_H.get(table, publish.HISTORY_LOOKBACK_H) + 1.0
+    return max(float(lag_h), own)
+
+
+def table_settle_h(table, lag_h=FINAL_LAG_H):
+    """The lag after which no job changes a day of `table` again: SETTLE_H, never under the
+    table's lag."""
+    return max(table_lag_h(table, lag_h), SETTLE_H.get(table, 0.0))
 
 
 def last_final_day(now, lag_h=FINAL_LAG_H):
@@ -135,20 +186,51 @@ def _cols(table):
     return ", ".join("`%s`" % c for c, _ in publish.SCHEMAS[table])
 
 
-def _day_where(d):
-    return "hour_utc >= %d AND hour_utc < %d" % (int(d), int(d) + DAY_S)
+def _is_datetime(table, col):
+    return dict(publish.SCHEMAS[table])[col].startswith("DateTime")
+
+
+def _time_col(table):
+    """The column that dates a history table's rows: hour_utc, or `time` (iono_driver,
+    meteor_spot)."""
+    return publish.HISTORY_TIME_COLUMN.get(table, "hour_utc")
+
+
+def _unix(table, expr, col):
+    """expr (an aggregate of col) as unix seconds: DateTime columns through toUInt32; the
+    Float64 ones of publish's own tables unchanged, so their statements stay as they were."""
+    return "toUInt32(%s)" % expr if _is_datetime(table, col) else expr
+
+
+def _day_where(d, table):
+    c = _time_col(table)
+    if _is_datetime(table, c):
+        return "%s >= toDateTime(%d, 'UTC') AND %s < toDateTime(%d, 'UTC')" % (
+            c, int(d), c, int(d) + DAY_S)
+    return "%s >= %d AND %s < %d" % (c, int(d), c, int(d) + DAY_S)
 
 
 def history_sql(table, d):
-    """Day d of a history table, sorted on the table's own order."""
+    """Day d of a history table, sorted on the table's own order.  A table whose own order
+    leaves ties (meteor_spot: time alone) then sorts on every column, so a re-run of an
+    unchanged day gives the same bytes; publish's own tables keep the statement they had."""
+    order = publish.HISTORY_ORDER[table]
+    if table in JOB_TABLES:
+        order = "%s, %s" % (order, _cols(table))
     return "SELECT %s FROM %s.%s WHERE %s ORDER BY %s FORMAT Parquet" % (
-        _cols(table), DATABASE, table, _day_where(d), publish.HISTORY_ORDER[table])
+        _cols(table), DATABASE, table, _day_where(d, table), order)
 
 
 def history_state_sql(table, d):
-    return ("SELECT count(), uniqExact(hour_utc), min(hour_utc), max(hour_utc), "
-            "min(built_at_utc), max(built_at_utc) FROM %s.%s WHERE %s FORMAT TSV"
-            % (DATABASE, table, _day_where(d)))
+    """[rows, distinct hours, first time, last time, first built_at, last built_at] of day d,
+    times as unix seconds."""
+    c = _time_col(table)
+    hours = ("uniqExact(toStartOfHour(%s))" % c if c != "hour_utc" else "uniqExact(hour_utc)")
+    return ("SELECT count(), %s, %s, %s, %s, %s FROM %s.%s WHERE %s FORMAT TSV"
+            % (hours, _unix(table, "min(%s)" % c, c), _unix(table, "max(%s)" % c, c),
+               _unix(table, "min(built_at_utc)", "built_at_utc"),
+               _unix(table, "max(built_at_utc)", "built_at_utc"),
+               DATABASE, table, _day_where(d, table)))
 
 
 def snapshot_sql(table):
@@ -164,7 +246,9 @@ def snapshot_state_sql(table):
 
 
 def first_day_sql(table):
-    return "SELECT count(), min(hour_utc) FROM %s.%s FORMAT TSV" % (DATABASE, table)
+    c = _time_col(table)
+    return "SELECT count(), %s FROM %s.%s FORMAT TSV" % (
+        _unix(table, "min(%s)" % c, c), DATABASE, table)
 
 
 def _tsv(text):
@@ -248,11 +332,16 @@ def save_index(root, idx, now):
     idx["updated_utc"] = _iso(now)
     idx["final_lag_h"] = FINAL_LAG_H
     idx["final_lag_h_by_table"] = {t: table_lag_h(t) for t in HISTORY_TABLES}
+    idx["settle_h_by_table"] = {t: table_settle_h(t) for t in HISTORY_TABLES
+                                if table_settle_h(t) > table_lag_h(t)}
     idx["about"] = ("One Parquet file per sigmondb_public table per UTC day.  history: rows whose "
-                    "hour_utc falls in the day, written once final (no later upload can change "
-                    "them).  snapshot: the table as the first publish build after the day's end "
-                    "left it.  A day is part of the record only when listed here; revision "
-                    "counts its rewrites and history keeps each earlier sha256.")
+                    "hour_utc (or time) falls in the day, written once the table's job stops "
+                    "rebuilding the day (final_lag_h_by_table).  snapshot: the table as the "
+                    "first publish build after the day's end left it.  A day is part of the "
+                    "record only when listed here; revision counts its rewrites and history "
+                    "keeps each earlier sha256.  A day with final false may still change: its "
+                    "job may revise it until settles_utc (settle_h_by_table), and each run "
+                    "re-exports it until then.")
     body = (json.dumps(idx, indent=1, sort_keys=True) + "\n").encode()
     write_atomic(os.path.join(root, INDEX), lambda f: f.write(body),
                  incoming=os.path.join(root, INCOMING))
@@ -337,11 +426,18 @@ def _record(idx, table, kind, d, entry):
     return dict(entry, changed=True)
 
 
+def settles_at(table, d, lag_h=FINAL_LAG_H):
+    """When no job changes day d of `table` again (unix)."""
+    return int(d) + DAY_S + int(table_settle_h(table, lag_h) * 3600)
+
+
 def export_history_day(ch, root, idx, table, d, now, force=False, out=None):
-    """Write day d of a history table; returns its index entry."""
+    """Write day d of a history table; returns its index entry.  A listed day not yet final
+    may shrink: the archive never promised its rows."""
     before = _tsv(ch.run(history_state_sql(table, d)))
     rows = int(before[0])
     old = _days(idx, table).get(day_name(d))
+    settled = now >= settles_at(table, d)
     if _supersedes(table, old):
         snap = int(old.get("rows", 0))
         if out is not None:
@@ -351,7 +447,8 @@ def export_history_day(ch, root, idx, table, d, now, force=False, out=None):
             raise Refused("%s %s: the history day holds %d rows, under %d %% of the snapshot's "
                           "%d; --force to replace" % (table, day_name(d), rows,
                                                       round(SUPERSEDE_MIN_RATIO * 100), snap))
-    elif old is not None and rows < int(old.get("rows", 0)) and not force:
+    elif (old is not None and old.get("final", True) and rows < int(old.get("rows", 0))
+          and not force):
         raise Refused("%s %s: the archive holds %d rows, the table %d; --force to replace"
                       % (table, day_name(d), int(old["rows"]), rows))
 
@@ -366,9 +463,19 @@ def export_history_day(ch, root, idx, table, d, now, force=False, out=None):
     entry = {"file": file_rel(table, d), "rows": rows, "bytes": n_bytes, "sha256": sha,
              "hours": int(hours or 0), "first_hour_utc": h0 if rows else None,
              "last_hour_utc": h1 if rows else None,
-             "built_at_utc": [b0, b1] if rows else None, "final": True,
+             "built_at_utc": [b0, b1] if rows else None, "final": settled,
              "written_utc": _iso(now)}
-    return _record(idx, table, "history", d, entry)
+    if not settled:
+        entry["settles_utc"] = _iso(settles_at(table, d))
+    got = _record(idx, table, "history", d, entry)
+    if settled and not got["changed"]:
+        # the same bytes, now past the day's settling: the entry becomes final in place
+        e = _days(idx, table)[day_name(d)]
+        if not e.get("final", True):
+            e["final"] = True
+            e.pop("settles_utc", None)
+            got = dict(e, changed=False)
+    return got
 
 
 def built_after(state, d):
@@ -402,12 +509,30 @@ def export_snapshot(ch, root, idx, table, d, now, build_seen=False):
     return _record(idx, table, "snapshot", d, entry)
 
 
-def _first_day(ch, table):
-    """The first day a history table holds, or None (no table yet, or no rows)."""
+class NoTable(Exception):
+    """The table does not exist on the host yet (its job has not made it)."""
+
+
+def _first_day(ch, table, missing_ok=True):
+    """The first day a history table holds, or None (no rows; or no table yet, unless
+    missing_ok is false, when NoTable says so)."""
     if ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() != "1":
-        return None   # publish has not made it yet
+        if missing_ok:
+            return None   # publish, or the table's own job, has not made it yet
+        raise NoTable(table)
     n, first = _tsv(ch.run(first_day_sql(table)))
     return day_start(first) if n else None
+
+
+def _day_of_name(name):
+    return int(datetime.strptime(name, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+
+
+def recheck_days_due(idx, table):
+    """The listed history days not yet final: the table's job may have changed them since
+    they went out (the module docstring, TABLES BUILT BY THEIR OWN JOBS)."""
+    return [_day_of_name(k) for k, e in sorted(_days(idx, table).items())
+            if not e.get("final", True) and "hours" in e]
 
 
 def history_days_due(ch, idx, table, now, lag_h=FINAL_LAG_H):
@@ -502,12 +627,16 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
                 except Exception as e:
                     fail(table, "*", e)
                     continue
-                for d in due:
+                # days listed before this run and not yet final, then the new ones
+                for d in recheck_days_due(idx, table) + due:
                     attempt(table, d, export_history_day, out=out)
         else:
             for table in HISTORY_TABLES:
                 try:
-                    first = _first_day(ch, table)
+                    first = _first_day(ch, table, missing_ok=False)
+                except NoTable:
+                    out("%s: no such table on this host yet; nothing to export" % table)
+                    continue
                 except Exception as e:
                     fail(table, "*", e)
                     continue

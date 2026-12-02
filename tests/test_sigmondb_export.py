@@ -38,10 +38,11 @@ class FakeCh:
     def _rows(self, sql):
         m = re.search(r"FROM sigmondb_public\.(\w+)", sql)
         rows = self.tables[m.group(1)]
-        w = re.search(r"hour_utc >= (\d+) AND hour_utc < (\d+)", sql)
+        w = re.search(r"WHERE (\w+) >= (?:toDateTime\()?(\d+)(?:, 'UTC'\))? AND \w+ < "
+                      r"(?:toDateTime\()?(\d+)", sql)
         if w:
-            lo, hi = int(w.group(1)), int(w.group(2))
-            rows = [r for r in rows if lo <= r["hour_utc"] < hi]
+            c, lo, hi = w.group(1), int(w.group(2)), int(w.group(3))
+            rows = [r for r in rows if lo <= r[c] < hi]
         return rows
 
     def run(self, sql, data=None):
@@ -52,15 +53,16 @@ class FakeCh:
         if self.on_state is not None:
             self.on_state(sql)
         rows = self._rows(sql)
-        if sql.startswith("SELECT count(), uniqExact(hour_utc)"):
+        tc = re.search(r"min\((\w+)\)", sql).group(1)
+        if sql.startswith("SELECT count(), uniqExact("):
             if not rows:
                 return "0\t0\t0\t0\t0\t0\n"
-            hs = [r["hour_utc"] for r in rows]
+            hs = [r[tc] for r in rows]
             bs = [r["built_at_utc"] for r in rows]
-            return "%d\t%d\t%r\t%r\t%r\t%r\n" % (len(rows), len(set(hs)), min(hs), max(hs),
-                                                min(bs), max(bs))
-        if sql.startswith("SELECT count(), min(hour_utc)"):
-            return "%d\t%r\n" % (len(rows), min((r["hour_utc"] for r in rows), default=0))
+            return "%d\t%d\t%r\t%r\t%r\t%r\n" % (len(rows), len({h // H for h in hs}),
+                                                min(hs), max(hs), min(bs), max(bs))
+        if tc != "built_at_utc" and re.match(r"SELECT count\(\), (toUInt32\()?min\(", sql):
+            return "%d\t%r\n" % (len(rows), min((r[tc] for r in rows), default=0))
         if sql.startswith("SELECT count(), min(built_at_utc)"):
             bs = [r["built_at_utc"] for r in rows] or [0]
             return "%d\t%r\t%r\n" % (len(rows), min(bs), max(bs))
@@ -252,7 +254,7 @@ def test_snapshot_day_is_the_day_just_ended_inside_the_window_only():
 def test_every_statement_reads_only_published_tables_with_their_published_columns(tmp_path):
     ch = FakeCh(_tables([_listen(D - DAY + H)]))
     assert export.run(ch, str(tmp_path), D + 30 * 60) == []
-    allowed = set(publish.ALL_TABLES)
+    allowed = set(export.EXPORT_TABLES)
     for sql in ch.sql:
         names = re.findall(r"\b(\w+)\.(\w+)\b", re.sub(r"`[^`]*`", "", sql))
         dbs = {db for db, _ in names if not db.replace(".", "").isdigit()}
@@ -664,3 +666,217 @@ def test_stale_temporaries_from_a_killed_run_are_swept(tmp_path):
     export.run(FakeCh(_tables()), root, D + 30 * 60, out=lines.append)
     assert os.listdir(inc) == []
     assert any("removed stale" in x for x in lines)
+
+
+# --- the tables their own jobs build (iono_*, meteor_spot) -----------------------------------
+
+# sigmondb_public on wd30, 2026-12-02 (system.tables, read-only as public_web), minus the
+# fleetboard tables and the migration's leftover.
+WD30_PUBLIC_2026_12_02 = {
+    "chirp_menu", "chirp_reject_local", "chirps", "groups", "heard", "heard_listen_hourly",
+    "heard_path_hourly", "hfdl_heard", "iono_bandclock_hourly", "iono_cell_hourly",
+    "iono_driver", "iono_model_hourly", "iono_source_hourly", "ionosphere_hourly",
+    "meteor_spot", "receivers", "station_names", "t3_calibration", "transmitter_offsets",
+    "transmitters", "trust"}
+NEW = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hourly",
+       "iono_bandclock_hourly", "meteor_spot")
+
+
+def test_every_public_table_publish_knows_goes_out_and_nothing_else():
+    assert set(export.EXPORT_TABLES) == set(publish.SCHEMAS) == WD30_PUBLIC_2026_12_02
+    assert len(export.EXPORT_TABLES) == len(set(export.EXPORT_TABLES))
+    assert set(NEW) == set(export.JOB_TABLES) <= set(export.HISTORY_TABLES)
+    assert not set(NEW) & set(publish.ALL_TABLES)
+    for t in NEW:     # each is kept by UTC day, with an order the export can use
+        assert publish.HISTORY_PARTITION_BY.get(t, publish.HISTORY_PARTITION)
+        assert publish.HISTORY_ORDER[t]
+
+
+def test_each_job_table_waits_until_its_job_last_rebuilds_the_day():
+    from sigmondb import iono_cells, iono_model, meteor
+    # iono-cells at :25: the run at D + 1 d + 05:25 still recomputes D's 23:00, 06:25 not
+    hours, _ = iono_cells.plan_hours(D + DAY + 5 * H + 25 * 60)
+    assert D + 23 * H in hours
+    for h in range(4, 30):     # nor any later run, the 03:25 one included
+        assert not [x for x in iono_cells.plan_hours(D + DAY + h * H + 25 * 60)[0]
+                    if D <= x < D + DAY] or h < 6, h
+    for t in ("iono_cell_hourly", "iono_source_hourly", "iono_bandclock_hourly"):
+        assert export.table_lag_h(t) == 7
+    # iono-model at :20 covers whole days from (current hour - 48 h)
+    days = [d for d, _ in iono_model.model_window(D + 2 * DAY + 23 * H + 20 * 60)]
+    assert export._day_of_name(days[0].isoformat()) == D
+    days = [d for d, _ in iono_model.model_window(D + 3 * DAY + 20 * 60)]
+    assert export._day_of_name(days[0].isoformat()) == D + DAY
+    assert export.table_lag_h("iono_model_hourly") == 49
+    # meteor_spot inside publish: the previous and current UTC day
+    assert D in meteor.window(D + DAY + 23 * H + 300)["days"]
+    assert D not in meteor.window(D + 2 * DAY + 300)["days"]
+    assert export.table_lag_h("meteor_spot") == 25
+    # iono_driver: SWPC's 7-day files, then GFZ's 30-day nowcast
+    assert export.table_lag_h("iono_driver") == 8 * 24 + 1
+    assert export.table_settle_h("iono_driver") == 31 * 24 + 1
+    for t in export.HISTORY_TABLES:
+        if t != "iono_driver":
+            assert export.table_settle_h(t) == export.table_lag_h(t), t
+
+
+def _cell(hour, built=None, **kw):
+    r = {"hour_utc": int(hour), "source": "wspr", "cell_lat": 42.5, "cell_lon": -92.5,
+         "built_at_utc": int(built if built is not None else hour + 25 * 60)}
+    r.update(kw)
+    return r
+
+
+def _drv(t, value, built=None):
+    return {"time": int(t), "measure": "dst", "value": value,
+            "built_at_utc": int(built if built is not None else t + 600)}
+
+
+def _with(**extra):
+    t = _tables()
+    t.update(extra)
+    return t
+
+
+def test_a_cell_day_goes_out_7_h_after_it_ends_with_its_dated_rows_only(tmp_path):
+    root = str(tmp_path)
+    rows = [_cell(D - H), _cell(D), _cell(D + 23 * H), _cell(D + DAY)]
+    ch = FakeCh(_with(iono_cell_hourly=rows))
+    export.run(ch, root, D + DAY + 7 * H - 1)
+    assert "2026-12-01" not in export._days(_index(root), "iono_cell_hourly")
+    export.run(ch, root, D + DAY + 7 * H)
+    e = export._days(_index(root), "iono_cell_hourly")["2026-12-01"]
+    assert (e["rows"], e["hours"], e["final"]) == (2, 2, True) and "settles_utc" not in e
+    assert (e["first_hour_utc"], e["last_hour_utc"]) == (D, D + 23 * H)
+    assert [r["hour_utc"] for r in _rows_in(root, e["file"])] == [D, D + 23 * H]
+    assert e["file"] == "iono_cell_hourly/iono_cell_hourly_2026-12-01.parquet"
+    assert _index(root)["final_lag_h_by_table"]["iono_cell_hourly"] == 7
+    # the day before went out too, from the table's first day on
+    assert export._days(_index(root), "iono_cell_hourly")["2026-11-30"]["rows"] == 1
+
+
+def test_the_job_tables_statements_compare_datetimes_and_return_unix_seconds():
+    s = export.history_state_sql("iono_cell_hourly", D)
+    assert ("hour_utc >= toDateTime(%d, 'UTC') AND hour_utc < toDateTime(%d, 'UTC')"
+            % (D, D + DAY)) in s
+    assert "toUInt32(min(hour_utc))" in s and "toUInt32(max(built_at_utc))" in s
+    s = export.history_state_sql("iono_model_hourly", D)    # built_at_utc is Float64 there
+    assert "toUInt32(min(hour_utc))" in s and " min(built_at_utc)" in s
+    s = export.history_state_sql("iono_driver", D)
+    assert "uniqExact(toStartOfHour(time))" in s and "time >= toDateTime(" in s
+    # publish's own tables keep the statements they had
+    assert export.history_state_sql("heard_listen_hourly", D) == (
+        "SELECT count(), uniqExact(hour_utc), min(hour_utc), max(hour_utc), "
+        "min(built_at_utc), max(built_at_utc) FROM sigmondb_public.heard_listen_hourly "
+        "WHERE hour_utc >= %d AND hour_utc < %d FORMAT TSV" % (D, D + DAY))
+    assert export.history_sql("heard_listen_hourly", D).endswith(
+        "ORDER BY hour_utc, rx_id, band FORMAT Parquet")
+    # a job table's order breaks every tie: meteor_spot's own order is time alone
+    m = export.history_sql("meteor_spot", D)
+    assert m.split(" ORDER BY ")[1] == "time, %s FORMAT Parquet" % export._cols("meteor_spot")
+
+
+def test_the_job_tables_statements_run_on_clickhouse():
+    """The statements against chdb tables made from publish.SCHEMAS: day bounds, unix
+    seconds, hours, and a whole Parquet body."""
+    chdb_session = pytest.importorskip("chdb.session")
+    s = chdb_session.Session()
+    s.query("CREATE DATABASE IF NOT EXISTS sigmondb_public")
+    for t in NEW:
+        tc = export._time_col(t)
+        cols = ", ".join("`%s` %s" % (c, typ) for c, typ in publish.SCHEMAS[t])
+        s.query("DROP TABLE IF EXISTS sigmondb_public.%s" % t)
+        s.query("CREATE TABLE sigmondb_public.%s (%s) ENGINE = MergeTree ORDER BY tuple()"
+                % (t, cols))
+        # three rows: the last second of the day before, two in day D (two hours), and the
+        # first second of the next day
+        for when in (D - 1, D, D + 3 * H + 120, D + DAY):
+            s.query("INSERT INTO sigmondb_public.%s (`%s`, built_at_utc) VALUES "
+                    "(toDateTime(%d, 'UTC'), %d)" % (t, tc, when, D + DAY + 7))
+        got = export._tsv(str(s.query(export.history_state_sql(t, D))))
+        assert got == [2, 2, D, D + 3 * H + 120, D + DAY + 7, D + DAY + 7], t
+        n, first = export._tsv(str(s.query(export.first_day_sql(t)).bytes().decode()))
+        assert (n, first) == (4, D - 1), t
+        body = s.query(export.history_sql(t, D)).bytes()
+        assert body[:4] == body[-4:] == b"PAR1", t
+        pq = pytest.importorskip("pyarrow.parquet")
+        import io
+        tab = pq.read_table(io.BytesIO(body))
+        assert tab.num_rows == 2 and tab.column_names == [c for c, _ in publish.SCHEMAS[t]]
+    s.close()
+
+
+def test_a_driver_day_goes_out_after_swpc_and_is_rechecked_until_gfz_lets_go(tmp_path):
+    root, lines = str(tmp_path), []
+    rows = [_drv(D + H, -9.0), _drv(D + 2 * H, -7.0)]
+    ch = FakeCh(_with(iono_driver=rows))
+    first_out = D + DAY + 193 * H
+    export.run(ch, root, first_out - 1)
+    assert "2026-12-01" not in export._days(_index(root), "iono_driver")
+    export.run(ch, root, first_out)
+    e = export._days(_index(root), "iono_driver")["2026-12-01"]
+    assert e["final"] is False and e["revision"] == 1 and e["rows"] == 2
+    assert e["settles_utc"] == export._iso(D + DAY + 745 * H)
+    assert _index(root)["settle_h_by_table"] == {"iono_driver": 745}
+    # unchanged: the next run re-checks it and leaves the entry as it was
+    export.run(ch, root, first_out + H)
+    assert export._days(_index(root), "iono_driver")["2026-12-01"] == e
+    # GFZ revises a value: a new revision, still not final
+    ch.tables["iono_driver"] = [_drv(D + H, -4.0, built=first_out + 2 * H), rows[1]]
+    export.run(ch, root, first_out + 2 * H)
+    e2 = export._days(_index(root), "iono_driver")["2026-12-01"]
+    assert e2["revision"] == 2 and e2["final"] is False
+    assert [r["value"] for r in _rows_in(root, e2["file"])] == [-4.0, -7.0]
+    # a source drops a value: the day shrinks, since it was never final
+    ch.tables["iono_driver"] = ch.tables["iono_driver"][:1]
+    assert export.run(ch, root, first_out + 3 * H, out=lines.append) == []
+    e3 = export._days(_index(root), "iono_driver")["2026-12-01"]
+    assert e3["revision"] == 3 and e3["rows"] == 1
+    # past settles_utc, unchanged: final in place, no new revision, and no more re-checks
+    export.run(ch, root, D + DAY + 745 * H)
+    e4 = export._days(_index(root), "iono_driver")["2026-12-01"]
+    assert e4["final"] is True and e4["revision"] == 3 and "settles_utc" not in e4
+    assert e4["sha256"] == e3["sha256"]
+    ch.sql.clear()
+    export.run(ch, root, D + DAY + 746 * H)
+    assert not [q for q in ch.sql if "iono_driver" in q and "toDateTime(%d," % D in q]
+    # once final, the row guard applies again
+    ch.tables["iono_driver"] = [_drv(D - DAY, 1.0)]
+    fails = export.run(ch, root, D + DAY + 746 * H, days=[D])
+    assert [m for t, d, m in fails if t == "iono_driver"] == [
+        "iono_driver 2026-12-01: the archive holds 1 rows, the table 0; --force to replace"]
+
+
+def test_mutation_without_the_recheck_a_driver_revision_never_reaches_the_archive(
+        tmp_path, monkeypatch):
+    """The re-check, not the schedule, carries GFZ's revision: switch it off and the same
+    run leaves revision 1 in place."""
+    root = str(tmp_path)
+    ch = FakeCh(_with(iono_driver=[_drv(D + H, -9.0)]))
+    t0 = D + DAY + 193 * H
+    export.run(ch, root, t0)
+    ch.tables["iono_driver"] = [_drv(D + H, -4.0, built=t0 + H)]
+    monkeypatch.setattr(export, "recheck_days_due", lambda idx, table: [])
+    export.run(ch, root, t0 + H)
+    assert export._days(_index(root), "iono_driver")["2026-12-01"]["revision"] == 1
+    monkeypatch.undo()
+    export.run(ch, root, t0 + 2 * H)
+    assert export._days(_index(root), "iono_driver")["2026-12-01"]["revision"] == 2
+
+
+def test_a_day_listed_this_run_is_not_rechecked_in_the_same_run(tmp_path):
+    root = str(tmp_path)
+    ch = FakeCh(_with(iono_driver=[_drv(D + H, -9.0)]))
+    export.run(ch, root, D + DAY + 193 * H)
+    parquet = [q for q in ch.sql if q.endswith("FORMAT Parquet") and "iono_driver" in q]
+    assert len(parquet) == 1
+
+
+def test_by_hand_a_table_its_job_has_not_made_is_logged_not_failed(tmp_path):
+    root, lines = str(tmp_path), []
+    t = _tables([_listen(D + H)])
+    t["iono_cell_hourly"] = [_cell(D + H)]
+    ch = FakeCh(t)
+    assert export.run(ch, root, D + 3 * DAY, days=[D], out=lines.append) == []
+    assert "meteor_spot: no such table on this host yet; nothing to export" in lines
+    assert export._days(_index(root), "iono_cell_hourly")["2026-12-01"]["rows"] == 1

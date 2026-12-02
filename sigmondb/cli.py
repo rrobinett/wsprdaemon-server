@@ -1323,8 +1323,9 @@ def build_parser():
     from sigmondb.export import FINAL_LAG_H
     s.add_argument("--lag-h", type=float, default=FINAL_LAG_H,
                    help="a history day is final at least this many hours after it ends "
-                        "(default %g; each table waits its own publish lookback plus 1 h if "
-                        "that is longer: 25 h for ionosphere_hourly; a smaller value is "
+                        "(default %g; each table waits its own job's lookback plus 1 h if "
+                        "that is longer: 25 h for ionosphere_hourly and meteor_spot, 49 h for "
+                        "iono_model_hourly, 8 d for iono_driver; a smaller value is "
                         "refused)" % FINAL_LAG_H)
     s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="re-export the history tables' final days from this one ...")

@@ -33,8 +33,8 @@ THE RUN.  Part of cli publish (sigmondb-publish.timer, hourly), after the other 
   Days outside the window stay as they were; days past the retention (365) go.  A backfill
   starts the window earlier: cli publish --meteor-from rebuilds meteor_spot alone from that
   day, --history-from every history table (meteor_spot from the earlier of the two).
-  Unlike publish.HISTORY_TABLES, the table dates its rows by `time` (DateTime), not hour_utc,
-  and the daily Parquet export (export.py) does not cover it.
+  Unlike publish.HISTORY_TABLES, the table dates its rows by `time` (DateTime), not hour_utc;
+  the daily Parquet export (export.py, JOB_TABLES) writes each day 25 h after it ends.
 """
 from sigmondb import publish
 from sigmondb.paths import gc_midpoint
