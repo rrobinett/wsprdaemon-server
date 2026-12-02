@@ -844,6 +844,48 @@ def cmd_iono_cells(a):
     return 0
 
 
+VIEW_FROM_HERE_LOCK_NAME = "view-from-here.lock"
+
+
+def cmd_view_from_here(a):
+    """Hourly evidence and IRI per SigMonD station into sigmondb_public.reach_evidence_hourly,
+    reach_model_hourly and reach_stations on every host in CH_PUB_HOSTS
+    (sigmondb/reach_job.py).  Reads wd30's spots with the credentials in --conf.  Exit 1 when
+    a day's source read or any host+table failed, 2 when the environment lacks credentials,
+    0 with one line when another run holds the lock."""
+    import os
+    from sigmondb import iono_cells, reach_job
+    user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
+    hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
+    if not (user and password and hosts):
+        print("view-from-here: CH_PUB_USER, CH_PUB_PASSWORD and CH_PUB_HOSTS must all be set",
+              file=sys.stderr)
+        return 2
+    c = read_conf(a.conf)
+    src = iono_cells.SourceCh("http://%s:%s" % (c["CLICKHOUSE_HOST"], c["CLICKHOUSE_PORT"]),
+                              c["CLICKHOUSE_ROOT_ADMIN_USER"],
+                              c["CLICKHOUSE_ROOT_ADMIN_PASSWORD"], timeout=a.timeout)
+    try:
+        lock = _try_lock(chirp_state_lock_dir(), VIEW_FROM_HERE_LOCK_NAME)
+    except LockRefused as e:
+        if "another run holds" in str(e):
+            print("view-from-here: %s; this run skipped, the next one covers it" % e, flush=True)
+            return 0
+        print("view-from-here: %s; nothing written" % e, file=sys.stderr)
+        return 1
+    try:
+        since = None if a.day_from is None else int(a.day_from)
+        fails = reach_job.run(src, hosts, user, password, since=since, dry_run=a.dry_run,
+                              timeout=a.timeout, out=lambda s: print(s, flush=True))
+    finally:
+        os.close(lock)
+    if fails:
+        print("view-from-here: %d failure(s): %s" % (len(fails), "; ".join(
+            "%s %s" % f[:2] for f in fails)), file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_export(a):
     """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
     read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
@@ -1311,6 +1353,19 @@ def build_parser():
     s.add_argument("--dry-run", action="store_true",
                    help="read and compute every hour; write nothing")
     s.set_defaults(fn=cmd_iono_cells)
+    s = sub.add_parser("view-from-here",
+                       help="hourly evidence and IRI per SigMonD station: "
+                            "sigmondb_public.reach_evidence_hourly, reach_model_hourly and "
+                            "reach_stations on every host in CH_PUB_HOSTS")
+    s.add_argument("--conf", default=DEFAULT_CONF, help="this host's ClickHouse credentials "
+                   "(the spots' source)")
+    s.add_argument("--timeout", type=float, default=600.0, help="seconds per HTTP request")
+    s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="backfill: rebuild every completed hour from this UTC day on")
+    s.add_argument("--dry-run", action="store_true",
+                   help="read and compute every hour; write nothing; one line per "
+                        "station-hour (counts only)")
+    s.set_defaults(fn=cmd_view_from_here)
     s = sub.add_parser("export",
                        help="write one Parquet file per sigmondb_public table per UTC day, "
                             "and index.json (sigmondb/export.py)")

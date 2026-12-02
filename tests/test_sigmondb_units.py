@@ -34,3 +34,17 @@ def test_new_units_match_the_brief():
         assert s["SyslogIdentifier"] == n
         assert s["Nice"] == "10" and s["IOSchedulingClass"] == "idle"     # gentle on wd30
         assert "clickhouse-server.service" in u["Unit"]["After"]
+
+
+def test_view_from_here_unit_and_timer():
+    u = _unit("sigmondb-view-from-here")
+    s = u["Service"]
+    assert s["ExecStart"] == "/opt/wsprdaemon-server/iri-venv/bin/python -m sigmondb view-from-here"
+    assert s["User"] == "wsprdaemon" and s["Nice"] == "10" and s["TimeoutStartSec"] == "30min"
+    assert "sigmondb-iono-cells.service" in u["Unit"]["After"]
+    t = configparser.ConfigParser(strict=False, interpolation=None)
+    t.optionxform = str
+    with open(os.path.join(ROOT, "sigmondb-view-from-here.timer")) as f:
+        t.read_file(f)
+    assert t["Timer"]["OnCalendar"] == "*-*-* *:40:00 UTC"
+    assert t["Timer"]["Unit"] == "sigmondb-view-from-here.service"

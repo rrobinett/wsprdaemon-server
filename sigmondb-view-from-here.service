@@ -1,0 +1,28 @@
+[Unit]
+Description=Hourly evidence and IRI per SigMonD station (the view from here), into sigmondb_public.reach_evidence_hourly, reach_model_hourly and reach_stations
+# Reads the cells' floors and ceilings (iono_cell_hourly, written at :25) and IRI's foF2 and
+# hmF2 (iono_model_hourly, :20); it runs after both.  Its own tables, lock and stage tables.
+After=clickhouse-server.service network-online.target sigmondb-iono-cells.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# The publisher's credentials: CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS (mode 600).
+EnvironmentFile=/home/wsprdaemon/.config/sigmondb-public.env
+# The reads need numpy, which the iri-venv carries.  The spots are read with
+# /etc/wsprdaemon/clickhouse.conf (root:wsprdaemon, mode 640).
+ExecStart=/opt/wsprdaemon-server/iri-venv/bin/python -m sigmondb view-from-here
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# The run lock lives in ~/.local/state/sigmondb (cli.chirp_state_lock_dir).
+ReadWritePaths=/home/wsprdaemon/.local/state/sigmondb
+Nice=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-view-from-here

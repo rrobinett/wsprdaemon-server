@@ -338,6 +338,26 @@ SCHEMAS = {
         # this one (the paths with a baseline); usual_share: the part of them heard this hour,
         # NULL where usual_paths is 0 (iono_bandclock.py, USUAL PATHS).
         ("usual_paths", "UInt32"), ("usual_share", "Nullable(Float32)")],
+    # Built by sigmondb/reach_job.py (cli view-from-here, its own timer), never by publish();
+    # they share replace_days, partitioned by toDate(hour_utc).  Not in ALL_TABLES.  One row
+    # per (station, source, band, bearing bin, distance bin) with evidence: far ends heard,
+    # and (wspr, hfdl) provably missed; *_scored count those that pass reach.scorable.  Bins:
+    # 36 bearing sectors of 10 degrees, 32 distance rings (reach.DIST_EDGES_KM).
+    "reach_evidence_hourly": [
+        ("hour_utc", "DateTime('UTC')"), ("station", "LowCardinality(String)"),
+        ("source", "LowCardinality(String)"), ("band", "UInt8"), ("bearing_bin", "UInt8"),
+        ("dist_bin", "UInt8"), ("heard", "UInt32"), ("missed", "UInt32"),
+        ("heard_scored", "UInt32"), ("missed_scored", "UInt32"),
+        ("snr_best", "Nullable(Int16)"), ("snr_med", "Nullable(Float32)"),
+        ("built_at_utc", "DateTime('UTC')")],
+    # IRI's MUF over the same bins, per model ('iri', 'iri_corrected'), band 0 = MUF only.
+    "reach_model_hourly": [
+        ("hour_utc", "DateTime('UTC')"), ("station", "LowCardinality(String)"),
+        ("model", "LowCardinality(String)"), ("kind", "LowCardinality(String)"),
+        ("band", "UInt8"), ("bearing_bin", "UInt8"), ("dist_bin", "UInt8"),
+        ("muf_mhz", "Nullable(Float32)"), ("reliability", "Nullable(Float32)"),
+        ("luf_mhz", "Nullable(Float32)"), ("open", "Nullable(UInt8)"),
+        ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).
@@ -354,7 +374,9 @@ HISTORY_PARTITION = "toYYYYMMDD(toDateTime(toUInt32(hour_utc), 'UTC'))"
 HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)", "meteor_spot": "toDate(time)",
                         "iono_cell_hourly": "toDate(hour_utc)",
                         "iono_source_hourly": "toDate(hour_utc)",
-                        "iono_bandclock_hourly": "toDate(hour_utc)"}
+                        "iono_bandclock_hourly": "toDate(hour_utc)",
+                        "reach_evidence_hourly": "toDate(hour_utc)",
+                        "reach_model_hourly": "toDate(hour_utc)"}
 HISTORY_TIME_COLUMN = {"iono_driver": "time", "meteor_spot": "time"}
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
@@ -366,6 +388,8 @@ HISTORY_ORDER = {
     "iono_cell_hourly": "source, hour_utc, cell_lat, cell_lon",
     "iono_source_hourly": "source, hour_utc",
     "iono_bandclock_hourly": "source, region, hour_utc, band",
+    "reach_evidence_hourly": "station, hour_utc, source, band, bearing_bin, dist_bin",
+    "reach_model_hourly": "station, hour_utc, model, kind, band, bearing_bin, dist_bin",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Build the hourly view from here (evidence and IRI per SigMonD station), hourly at :40
+
+[Timer]
+OnCalendar=*-*-* *:40:00 UTC
+Persistent=true
+Unit=sigmondb-view-from-here.service
+
+[Install]
+WantedBy=timers.target
