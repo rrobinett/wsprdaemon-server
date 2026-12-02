@@ -50,8 +50,9 @@ def test_co_located_stations_stay_separate():
     assert r["AC0G-B1A"].grid6 == r["AC0G-B1B"].grid6 and r["AC0G-B1A"] != r["AC0G-B1B"]
 
 
-@pytest.mark.xfail(strict=True, reason="wspr_rx/psk_rx await an authorised read on wd30; "
-                                       "see toml header")
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="wspr_rx/psk_rx await an authorised read on wd30; "
+                          "see toml header")
 def test_roster_has_wspr_and_psk_names():
     r = reach.load_roster()
     assert any(s.wspr_rx for s in r) and any(s.psk_rx for s in r)
