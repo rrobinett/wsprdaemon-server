@@ -954,11 +954,13 @@ def test_a_failed_source_read_writes_nothing_for_that_day(monkeypatch):
     assert [f[:2] for f in fails] == [("source", "2026-11-30"), ("source", "2026-12-01"),
                                       ("source", "iono_bandclock_hourly")]
     assert all("pw-x" not in f[2] for f in fails)
-    # migrate creates the band clocks' table where it is missing, empty; nothing else changes
+    # migrate creates the band clocks' table where it is missing, empty, and adds its later
+    # columns IF NOT EXISTS (no-ops on a fresh table); nothing else changes
     made = [s for s in host.log if s.startswith(("INSERT", "ALTER", "CREATE", "DROP"))]
     assert made == [publish._history_create_sql(
         "iono_bandclock_hourly", "iono_bandclock_hourly",
-        publish.SCHEMAS["iono_bandclock_hourly"], if_not_exists=True)]
+        publish.SCHEMAS["iono_bandclock_hourly"], if_not_exists=True)] + ic.migrate_sql(
+        "iono_bandclock_hourly")
 
 
 # --- ceilings (WSPR misses) ------------------------------------------------------------------

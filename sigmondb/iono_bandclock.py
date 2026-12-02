@@ -73,9 +73,28 @@ STATE, the page's three answers, and the rule "a blank is not closed":
   A row exists where the band had a path, a held-back path or a proven listener over the
   region that hour; every other (hour, region, band) has no row and means "no evidence".
 
-THE QUERIES (clock_sql, level_sql): one per source per run, over every hour the run rebuilds
-  plus the 23 hours before the first (the baseline), with the pairing, the window medians and
-  the region aggregates done in ClickHouse; a few thousand rows come back as TSV.  No
+USUAL PATHS (usual_paths, usual_share; added 2026-12-02).  The anomaly compares only the paths
+  heard this hour.  Late at night on 20 m the paths that still work tend to be the few that
+  always work at night, each near its own usual, so the box read as fully open about three
+  hours before dawn (report, "The baseline counts only hours a path was heard").  So each row
+  also says how much of the band's usual traffic over the region it holds: usual_paths counts
+  the paths (not possible sporadic E) heard in at least ANOM_MIN_HOURS of the BASE_H hours
+  ending with this one, heard or not this hour, the same window and threshold the anomaly's
+  baseline uses; usual_share is the part of them heard this hour.  So the paths behind
+  anom_db (anom_paths) and the usual paths heard this hour agree by construction.  A share
+  under 1 is normal: a path heard in 12 hours of 24 reaches a share near 0.5 at best.  The page
+  compares the share with the upper quartile of the region-band's shares over its open hours
+  and fades the box by 10 log10 of the ratio (logic.js, clockShareRefs, clockShade).  Measured
+  over 29 Nov - 1 Dec 2026 (70 hours): 20 m's median "recovery" moved from 3.0 to 0.3 hours
+  before sunrise, and the -6 dB crossings within 2 hours of a sunrise or sunset rose from 51 %
+  to 66 % (report: /var/tmp/iono-next-report.md).
+  usual_paths never makes a row: an hour where the usual paths all went unheard and nothing
+  else happened stays without a row, "no evidence", since silence without proof proves nothing.
+
+THE QUERIES (clock_sql, level_sql, usual_sql): one per source per run, over every hour the
+  run rebuilds plus the 23 hours before the first (the baseline), with the pairing, the window
+  medians and the region aggregates done in ClickHouse; a few thousand rows come back as TSV.
+  usual_sql reads the same rows as clock_sql a second time (measured cost: the report).  No
   callsign, locator or end position leaves the queries or reaches the table.
 """
 import math
@@ -184,9 +203,9 @@ def _pairs_sql(table, where, snr, pk, raw, cols):
             "hi": ic.SINGLE_HOP_MAX_KM})
 
 
-def clock_sql(source, a, b):
-    """Per (hour, region, band) of [a, b), one source: paths, es_paths, tx, rx, snr_med,
-    anom_paths, anom (TSV, in that order after h, reg, b).  Reads [a - 23 h, b)."""
+def _source_pairs(source, a, b):
+    """The pair-hour rows (h, b, reg, pk, txh, rxh, es, x, raw) of one source over
+    [a - 23 h, b)."""
     table, modes = ic.SOURCE_TABLES[source]
     lo = int(a) - (BASE_H - 1) * 3600
     w = ("time >= toDateTime(%d) AND time < toDateTime(%d) AND frequency >= %d AND frequency "
@@ -200,8 +219,46 @@ def clock_sql(source, a, b):
         pk = "cityHash64(upper(tx_loc), upper(rx_loc))"
         raw = "1"
         cols = "time, frequency, snr, tx_loc, rx_loc, tx_lat, tx_lon, rx_lat, rx_lon"
-    pairs = _pairs_sql(table, w, "snr", pk, raw, cols)
-    return "/* iono_bandclock:clock */ " + _window_sql(pairs, a, b)
+    return _pairs_sql(table, w, "snr", pk, raw, cols)
+
+
+def clock_sql(source, a, b):
+    """Per (hour, region, band) of [a, b), one source: paths, es_paths, tx, rx, snr_med,
+    anom_paths, anom (TSV, in that order after h, reg, b).  Reads [a - 23 h, b)."""
+    return "/* iono_bandclock:clock */ " + _window_sql(_source_pairs(source, a, b), a, b)
+
+
+def usual_sql(source, a, b):
+    """Per (hour, region, band) of [a, b), one source: usual, the paths heard in at least
+    ANOM_MIN_HOURS of the BASE_H hours ending with that hour (the paths with a baseline), and
+    heard, how many of them were heard in that hour (TSV: h, reg, b, usual, heard).  Reads
+    [a - 23 h, b).  Unlike clock_sql's window, this counts a usual path in an hour it went
+    unheard; possible sporadic E stays out, as from every measure."""
+    return (
+        "/* iono_bandclock:usual */ SELECT hh, reg, b, count() AS usual, "
+        "countIf(has(hs, hh)) AS heard FROM (SELECT pk, b, reg, groupArray(h) AS hs FROM (%(p)s) "
+        "WHERE NOT es GROUP BY pk, b, reg) ARRAY JOIN range(%(a)d, %(b)d, 3600) AS hh "
+        "WHERE arrayCount(x -> x <= hh AND x > hh - %(win)d, hs) >= %(mh)d "
+        "GROUP BY hh, reg, b ORDER BY hh, reg, b FORMAT TSV" % {
+            "p": _source_pairs(source, a, b), "a": int(a), "b": int(b),
+            "win": BASE_H * 3600, "mh": ANOM_MIN_HOURS})
+
+
+def read_usual(src, sql, hours):
+    """{(hour, region index, band): (usual, heard)} from usual_sql, keeping only the given
+    hours."""
+    hours = set(int(h) for h in hours)
+    out = {}
+    for line in src.run(sql).splitlines():
+        if not line.strip():
+            continue
+        f = line.split("\t")
+        if len(f) != 5:
+            raise ic.IonoCellsError("unexpected usual-paths row: %r" % line[:120])
+        h = int(f[0])
+        if h in hours:
+            out[(h, int(f[1]), int(f[2]))] = (int(f[3]), int(f[4]))
+    return out
 
 
 def level_sql(a, b):
@@ -291,9 +348,11 @@ def _r2(x):
     return None if x is None else round(float(x), 2)
 
 
-def rows_for(source, hours, clock, level, listen, built_at):
+def rows_for(source, hours, clock, level, listen, built_at, usual=None):
     """The table rows of one source for the given hours.  clock, level: read_clock's dicts
-    (level {} for psk); listen: {hour: listening()} (empty for psk)."""
+    (level {} for psk); listen: {hour: listening()} (empty for psk); usual: read_usual's dict
+    (a key it lacks: no usual path).  usual never adds a row (module docstring, USUAL PATHS)."""
+    usual = usual or {}
     keys = set(k for k in clock if k[0] in hours)
     for h in hours:
         for (r, b) in (listen.get(h) or {}):
@@ -304,6 +363,7 @@ def rows_for(source, hours, clock, level, listen, built_at):
         lv = level.get((h, r, b))
         lp, la = (lv[5], lv[6]) if lv else (0, None)
         li, he, lrx, mtx, mrx = (listen.get(h) or {}).get((r, b), (0, 0, 0, set(), set()))
+        un, uh = usual.get((h, r, b), (0, 0))
         out.append({
             "hour_utc": int(h), "source": source, "region": REGIONS[r - 1][0], "band": int(b),
             "state": state_of(source, paths, es, tx, rx, he, li - he, len(mtx), len(mrx)),
@@ -312,7 +372,8 @@ def rows_for(source, hours, clock, level, listen, built_at):
             "anom_db": _r2(anom) if ap >= ANOM_MIN_PATHS else None, "anom_paths": int(ap),
             "level_anom_db": _r2(la) if lp >= ANOM_MIN_PATHS else None,
             "level_paths": int(lp), "listened": int(li), "heard": int(he),
-            "missed": int(li - he), "listen_rx": int(lrx), "built_at_utc": int(built_at)})
+            "missed": int(li - he), "listen_rx": int(lrx), "built_at_utc": int(built_at),
+            "usual_paths": int(un), "usual_share": round(uh / un, 3) if un else None})
     return out
 
 
@@ -340,16 +401,17 @@ def build(src, hours, listen, built_at, sources=ic.SOURCES, out=print, clock=Non
     rows = []
     for source in sources:
         t0 = clock()
-        c, lv, li = {}, {}, {}
+        c, lv, li, us = {}, {}, {}, {}
         for part in chunks(hours):
             a, b = part[0], part[-1] + 3600
             c.update(read_clock(src, clock_sql(source, a, b), part))
+            us.update(read_usual(src, usual_sql(source, a, b), part))
             if source == ic.CEIL_SOURCE:
                 lv.update(read_clock(src, level_sql(a, b), part))
         if source == ic.CEIL_SOURCE:
             for h in hours:
                 li[h] = listen[h] if h in listen else listening(ic.read_misses(src, h))
-        r = rows_for(source, hours, c, lv, li, built_at)
+        r = rows_for(source, hours, c, lv, li, built_at, us)
         rows += r
         out("bandclock %s: %d h, %d rows (%d open, %d heard nothing), %.1f s" % (
             source, len(hours), len(r), sum(1 for x in r if x["state"] == 1),

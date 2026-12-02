@@ -183,7 +183,10 @@ def test_the_table_carries_the_contract_and_nothing_that_identifies():
     cols = [c for c, _ in publish.SCHEMAS[bc.TABLE]]
     assert cols == ["hour_utc", "source", "region", "band", "state", "paths", "es_paths", "tx",
                     "rx", "snr_med", "anom_db", "anom_paths", "level_anom_db", "level_paths",
-                    "listened", "heard", "missed", "listen_rx", "built_at_utc"]
+                    "listened", "heard", "missed", "listen_rx", "built_at_utc",
+                    "usual_paths", "usual_share"]
+    # the columns added later sit last, in the order migrate adds them
+    assert cols[-2:] == list(ic.ADDED_COLUMNS[bc.TABLE])
     assert not re.search(r"sign|call|loc|tx_|rx_|grid|lat|lon", " ".join(cols))
     assert bc.TABLE not in publish.ALL_TABLES and ic.CLOCK_TABLE == bc.TABLE
     ddl = publish._history_create_sql(bc.TABLE, bc.TABLE, publish.SCHEMAS[bc.TABLE])
@@ -194,9 +197,10 @@ def test_the_table_carries_the_contract_and_nothing_that_identifies():
     # what the queries return: hour, region index, band and aggregates; the locators and signs
     # stay inside, hashed
     for sql in (bc.clock_sql("psk", DAY, DAY + H), bc.clock_sql("wspr", DAY, DAY + H),
-                bc.level_sql(DAY, DAY + H)):
+                bc.level_sql(DAY, DAY + H), bc.usual_sql("psk", DAY, DAY + H),
+                bc.usual_sql("wspr", DAY, DAY + H)):
         outer = sql.split(" FROM ")[0]
-        assert re.search(r"SELECT h, reg, b, countIf", outer) and not re.search(
+        assert re.search(r"SELECT (h|hh), reg, b, count", outer) and not re.search(
             r"sign|_loc|lat|lon", outer)
         assert sql.count(" FROM ") == 4 and "FINAL" not in sql    # one table read
     assert "FROM pskreporter.rx WHERE time >= " in bc.clock_sql("psk", DAY, DAY + H)
@@ -267,6 +271,68 @@ def test_chdb_clock_paths_es_and_the_anomaly_against_the_path_s_own_usual():
         _wspr(h0 + k * H + 120 - D, -40) for k in range(2, 4)))
     c2 = bc.read_clock(src, bc.clock_sql("wspr", h0, h0 + 4 * H), [h0 + 3 * H])
     assert c2[(h0 + 3 * H, ena, 14)][6] == -12.0                   # 03Z yesterday: outside
+
+
+def _usual_fixture(s):
+    """Four ENA 20 m paths and one 10 m short path, around 05Z (h5):
+    A heard 02-04Z, not at 05Z: usual at 05Z, unheard;  B heard 02-05Z: usual, heard;
+    C heard only at 05Z: not usual;  D heard 24, 23 and 22 hours before 05Z: two hours inside
+    the window, not usual;  E on 10 m at 1,570 km, 02-05Z: possible sporadic E, never usual."""
+    h0, h5 = DAY + 2 * H, DAY + 5 * H
+    rows = []
+    for k in range(3):
+        rows.append(_wspr(h0 + k * H + 120, -10))                                   # A
+    for k in range(4):
+        rows.append(_wspr(h0 + k * H + 240, -12, tx="K2CC", tx_loc="EM60",
+                          tx_ll=(32.0, -85.0), rx="W1DD", rx_loc="FN44",
+                          rx_ll=(44.0, -72.0)))                                      # B
+        rows.append(_wspr(h0 + k * H + 360, -15, tx="K3EE", tx_loc="EM79",
+                          freq=28126100))                                            # E
+    rows.append(_wspr(h5 + 480, -8, tx="K4FF", tx_loc="EM66", tx_ll=(36.0, -86.0)))  # C
+    for k in (24, 23, 22):
+        rows.append(_wspr(h5 - k * H + 600, -9, tx="K6GG", tx_loc="EM67",
+                          tx_ll=(37.0, -86.0)))                                      # D
+    s.query("INSERT INTO wspr.rx VALUES " + ", ".join(rows))
+    return h0, h5
+
+
+def test_chdb_usual_paths_count_the_unheard_and_agree_with_the_anomaly_s_paths():
+    s = tc._chdb()
+    src = tc._ChdbSrc(s)
+    h0, h5 = _usual_fixture(s)
+    ena = 4
+    u = bc.read_usual(src, bc.usual_sql("wspr", h0, h5 + H), range(h0, h5 + H, H))
+    assert u[(h5, ena, 14)] == (2, 1)            # A and B usual; only B heard at 05Z
+    assert u[(h5 - H, ena, 14)] == (3, 2)        # 04Z: A and B heard; D still has three hours
+    assert u[(h0, ena, 14)] == (1, 0)            # 02Z: only D has three hours, unheard
+    assert not [k for k in u if k[2] == 28]      # sporadic E: never usual
+    # the heard usual paths are exactly the paths behind the anomaly, hour by hour
+    c = bc.read_clock(src, bc.clock_sql("wspr", h0, h5 + H), range(h0, h5 + H, H))
+    for k, (usual, heard) in u.items():
+        assert heard == c[k][5], k
+    # into the rows: the share, and no row from usual paths alone
+    rows = {r["band"]: r for r in bc.rows_for("wspr", [h5], c, {}, {}, NOW, u)}
+    assert (rows[14]["usual_paths"], rows[14]["usual_share"], rows[14]["anom_paths"]) == (2, 0.5, 1)
+    assert (rows[28]["usual_paths"], rows[28]["usual_share"]) == (0, None)    # E: es only
+    assert bc.rows_for("wspr", [h5], {}, {}, {}, NOW, u) == []
+    rows = {r["band"]: r for r in bc.rows_for("wspr", [h5], c, {}, {}, NOW, {})}
+    assert (rows[14]["usual_paths"], rows[14]["usual_share"]) == (0, None)
+
+
+def test_mutation_the_threshold_and_the_window_not_the_data_set_the_usual_paths(monkeypatch):
+    """Lower the hours a path needs, or widen the window by one hour, and the same rows count
+    as usual: C (one hour) and D (two hours inside, one just outside) were held back by the
+    rule, not missing from the data."""
+    s = tc._chdb()
+    src = tc._ChdbSrc(s)
+    h0, h5 = _usual_fixture(s)
+    q = lambda: bc.read_usual(src, bc.usual_sql("wspr", h5, h5 + H), [h5])[(h5, 4, 14)]  # noqa
+    assert q() == (2, 1)
+    monkeypatch.setattr(bc, "ANOM_MIN_HOURS", 1)
+    assert q() == (4, 2)                         # + C (heard now) + D (two hours)
+    monkeypatch.setattr(bc, "ANOM_MIN_HOURS", 3)
+    monkeypatch.setattr(bc, "BASE_H", 25)
+    assert q() == (3, 1)                         # + D: its third hour falls inside 25 h
 
 
 def test_chdb_psk_raw_snr_from_ft8_only_and_modes_kept_apart():
@@ -374,3 +440,27 @@ def test_the_page_draws_the_same_regions():
                             check=True).stdout
     page = [(r["id"], r["name"], r["s"], r["n"], r["w"], r["e"]) for r in json.loads(out)]
     assert page == [tuple(r) for r in bc.REGIONS]
+
+
+def test_migrate_adds_the_usual_columns_to_a_live_clock_table():
+    s = tc._chdb()
+    ch = tc._ChdbCh(s)
+    q = lambda sql: str(s.query(sql, "TSV")).strip()   # noqa: E731
+    old = [c for c in publish.SCHEMAS[bc.TABLE] if c[0] not in ic.ADDED_COLUMNS[bc.TABLE]]
+    s.query("DROP TABLE IF EXISTS sigmondb_public.iono_bandclock_hourly")
+    s.query(publish._history_create_sql(bc.TABLE, bc.TABLE, old))
+    s.query("INSERT INTO sigmondb_public.iono_bandclock_hourly (hour_utc, source, region, band, "
+            "state, paths, built_at_utc) VALUES (%d, 'wspr', 'ena', 14, 1, 5, %d)" % (DAY, NOW))
+    for _ in range(2):          # IF NOT EXISTS: a second run changes nothing
+        ic.migrate(ch)
+    cols = q("SELECT name FROM system.columns WHERE database = 'sigmondb_public' AND table = "
+             "'iono_bandclock_hourly' ORDER BY position").split("\n")
+    assert cols == [c for c, _ in publish.SCHEMAS[bc.TABLE]]
+    assert q("SELECT usual_paths, usual_share IS NULL FROM "
+             "sigmondb_public.iono_bandclock_hourly") == "0\t1"
+    # a day swapped in from a stage with the full schema lands on the migrated table
+    (row,) = bc.rows_for("wspr", [DAY + H], {(DAY + H, 4, 14): (3, 0, 2, 2, -20.0, 3, -1.0)},
+                         {}, {}, NOW, {(DAY + H, 4, 14): (6, 3)})
+    publish.replace_days(ch, bc.TABLE, [row], [DAY], now=NOW)
+    assert q("SELECT usual_paths, usual_share FROM sigmondb_public.iono_bandclock_hourly "
+             "WHERE hour_utc = %d" % (DAY + H)) == "6\t0.5"

@@ -332,7 +332,12 @@ SCHEMAS = {
         ("snr_med", "Nullable(Float32)"), ("anom_db", "Nullable(Float32)"),
         ("anom_paths", "UInt32"), ("level_anom_db", "Nullable(Float32)"),
         ("level_paths", "UInt32"), ("listened", "UInt32"), ("heard", "UInt32"),
-        ("missed", "UInt32"), ("listen_rx", "UInt32"), ("built_at_utc", "DateTime('UTC')")],
+        ("missed", "UInt32"), ("listen_rx", "UInt32"), ("built_at_utc", "DateTime('UTC')"),
+        # Added 2026-12-02 by ALTER TABLE ADD COLUMN (iono_cells.migrate), so they sit last.
+        # usual_paths: the region-band's paths heard in at least 3 of the 24 hours ending with
+        # this one (the paths with a baseline); usual_share: the part of them heard this hour,
+        # NULL where usual_paths is 0 (iono_bandclock.py, USUAL PATHS).
+        ("usual_paths", "UInt32"), ("usual_share", "Nullable(Float32)")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).

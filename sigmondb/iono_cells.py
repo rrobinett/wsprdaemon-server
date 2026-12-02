@@ -1042,6 +1042,7 @@ ADDED_COLUMNS = {
     CELL_TABLE: ("ceiling_mhz", "ceiling_min_mhz", "ceiling_p10_mhz", "ceil_f_mhz",
                  "ceil_hop_km", "misses"),
     SOURCE_TABLE: ("miss_pairs", "miss_kept"),
+    CLOCK_TABLE: ("usual_paths", "usual_share"),      # 2026-12-02, iono_bandclock USUAL PATHS
 }
 
 
@@ -1055,14 +1056,17 @@ def migrate_sql(table):
 
 
 def migrate(ch):
-    """Run migrate_sql for both tables on one host, where they exist, and create the band
-    clocks' table where it is missing (empty; the run then rebuilds its touched days)."""
+    """Run migrate_sql for both tables on one host, where they exist; create the band clocks'
+    table where it is missing (empty; the run then rebuilds its touched days), and bring an
+    older one up to the schema the same way."""
     for table in (CELL_TABLE, SOURCE_TABLE):
         if _exists(ch, table):
             for sql in migrate_sql(table):
                 ch.run(sql)
     ch.run(publish._history_create_sql(CLOCK_TABLE, CLOCK_TABLE, publish.SCHEMAS[CLOCK_TABLE],
                                        DATABASE, if_not_exists=True))
+    for sql in migrate_sql(CLOCK_TABLE):
+        ch.run(sql)
 
 
 def _exists(ch, table):
