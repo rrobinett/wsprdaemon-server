@@ -13,57 +13,60 @@
 # be that receiver: the original host.ai6vn (lab box, no grid recorded) and AI6VN_1 (CM87vi,
 # RAC 528).  Nothing in fleet.toml or station_names settles which; station_names has no
 # separate AI6VN-1 row.  Rename the entry if an AI6VN-1 row appears.
-# STATUS 2026-12-02: wspr_rx and psk_rx are NOT YET FILLED.  The sigmondb_publisher user cannot
-# read the spot tables and the read-only fill was not authorised in the session.  Fill them
-# with the queries above before plan 2 relies on them.
+# STATUS 2026-12-02: wspr_rx and psk_rx filled from the 24 h reads above (publisher account).
+# Empty = no rows in 24 h under any candidate name: K3LR-D, UACNJ, KFS-MAIN, AI6VN, AI6VN-2
+# (both sources); psk also KFS-NW, KFS-OMNI, KFS-SE, KFS-SW, KPH1.  Unmatched psk names left out:
+# KFS, KFS/A (CM87tj, no fleet name), KA9Q (DM12ju), N8URE (FM19OH).  KPH2 psk_rx = "KPH" is the
+# fleet alias (its grid CM87mc differs from CM88mc by one square).  AB4EJ (11 rows) is an old
+# alias; AB4EJ-RX888 is the name in use.
 
 [[station]]
 station = "AB4EJ-RX888"
 grid6 = "EM63fj"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AB4EJ-RX888"
+psk_rx = "AB4EJ-RX888"
 hfdl_reporters = ["AB4EJ", "AB4EJ-RX888"]
 
 [[station]]
 station = "AC0G-B1A"
 grid6 = "EM38ww"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AC0G/B1A"
+psk_rx = "AC0G/B1A"
 hfdl_reporters = ["AC0G/B1A"]
 
 [[station]]
 station = "AC0G-B1B"
 grid6 = "EM38ww"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AC0G/B1B"
+psk_rx = "AC0G/B1B"
 hfdl_reporters = ["AC0G/B1B"]
 
 [[station]]
 station = "AC0G-B4"
 grid6 = "EM38ww"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AC0G/B4"
+psk_rx = "AC0G/B4"
 hfdl_reporters = ["AC0G/B4"]
 
 [[station]]
 station = "AC0G-ND"
 grid6 = "EN16ov"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AC0G/ND"
+psk_rx = "AC0G/ND"
 hfdl_reporters = ["AC0G/ND"]
 
 [[station]]
 station = "AC0G-S"
 grid6 = "EM38ww"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AC0G/S"
+psk_rx = "AC0G/S"
 hfdl_reporters = ["AC0G/S"]
 
 [[station]]
 station = "AC1SN"
 grid6 = "FN42hn"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "AC1SN"
+psk_rx = "AC1SN"
 hfdl_reporters = ["AC1SN"]
 
 [[station]]
@@ -83,50 +86,50 @@ hfdl_reporters = ["KFS-MAIN", "KFS/MAIN"]
 [[station]]
 station = "KFS-NW"
 grid6 = "CM87tj"
-wspr_rx = ""
+wspr_rx = "KFS/NW"
 psk_rx = ""
 hfdl_reporters = ["KFS/NW"]
 
 [[station]]
 station = "KFS-OMNI"
 grid6 = "CM87tj"
-wspr_rx = ""
+wspr_rx = "KFS/OMNI"
 psk_rx = ""
 hfdl_reporters = ["KA9Q_KFS_OMNI", "KFS-OMNI-rx888mk2", "KFS/OMNI"]
 
 [[station]]
 station = "KFS-SE"
 grid6 = "CM87tj"
-wspr_rx = ""
+wspr_rx = "KFS/SE"
 psk_rx = ""
 hfdl_reporters = ["KFS/SE"]
 
 [[station]]
 station = "KFS-SW"
 grid6 = "CM87tj"
-wspr_rx = ""
+wspr_rx = "KFS/SW"
 psk_rx = ""
 hfdl_reporters = ["KFS/SW"]
 
 [[station]]
 station = "KPH1"
 grid6 = "CM88mc"
-wspr_rx = ""
+wspr_rx = "KPH1"
 psk_rx = ""
 hfdl_reporters = ["KPH1"]
 
 [[station]]
 station = "KPH2"
 grid6 = "CM88mc"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "KPH2"
+psk_rx = "KPH"
 hfdl_reporters = ["KA9Q_2", "KPH", "KPH2"]
 
 [[station]]
 station = "N8UR-SIGMOND"
 grid6 = "EM79vr"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "N8UR-SIGMOND"
+psk_rx = "N8UR-SIGMOND"
 hfdl_reporters = ["N8UR", "N8UR-SIGMOND"]
 
 [[station]]
@@ -139,29 +142,29 @@ hfdl_reporters = ["UACNJ"]
 [[station]]
 station = "W2NAF"
 grid6 = "FN21ei"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "W2NAF"
+psk_rx = "W2NAF"
 hfdl_reporters = ["W2NAF"]
 
 [[station]]
 station = "W3USR-06"
 grid6 = "FN21ej"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "W3USR/06"
+psk_rx = "W3USR/06"
 hfdl_reporters = ["W3USR/06", "W3USR/PENTHOUSE"]
 
 [[station]]
 station = "W7WKR-2"
 grid6 = "CN98pi"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "W7WKR/2"
+psk_rx = "W7WKR/2"
 hfdl_reporters = ["W7WKR/2"]
 
 [[station]]
 station = "WB6CXC-7"
 grid6 = "CN88ll"
-wspr_rx = ""
-psk_rx = ""
+wspr_rx = "WB6CXC/7"
+psk_rx = "WB6CXC/7"
 hfdl_reporters = ["WB6CXC/7"]
 
 [[station]]
