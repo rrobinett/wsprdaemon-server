@@ -831,18 +831,21 @@ def _groups(*keys):
     return order, np.nonzero(new)[0]
 
 
-def miss_pairs(heard, wd, noise):
+def miss_pairs(heard, wd, noise, min_km=MIN_PATH_KM, max_km=SINGLE_HOP_MAX_KM, rx_keys=None):
     """The three reads of one hour -> MISS_DTYPE rows: every pair of a transmitter on the air
     (MISS_TX_MIN_RX receivers decoded it in a slot, on that band) and a receiver proven to listen
-    on that band (it decoded something there, or logged noise there), MIN_PATH_KM to
-    SINGLE_HOP_MAX_KM apart, with the slots it decoded the transmitter in and the slots it
-    missed it while proven to listen, by noise (n_noise) or by other spots (n_spot); rows with
+    on that band (it decoded something there, or logged noise there), min_km (MIN_PATH_KM) to
+    max_km (SINGLE_HOP_MAX_KM) apart, with the slots it decoded the transmitter in and the slots
+    it missed it while proven to listen, by noise (n_noise) or by other spots (n_spot); rows with
     neither stay out.  A receiver needs a position, so one that decoded nothing on any band that
-    hour drops out, noise or not."""
+    hour drops out, noise or not.  rx_keys, a set of receiver keys (cityHash64 of the upper-cased
+    sign), keeps only those receivers' pairs; every receiver still counts towards a
+    transmitter being on the air (the view from here, sigmondb/reach_evidence.py)."""
     np = _np()
     out = np.zeros(0, dtype=MISS_DTYPE)
     if len(heard) == 0:
         return out
+    keep_rx = None if rx_keys is None else {int(k) for k in rx_keys}
     bits = np.arange(30, dtype=np.uint32)
     hb, htx, hrx, hm = heard["b"], heard["txk"], heard["rxk"], heard["mask"]
     # transmitters on the air, per (band, tx): slots where >= MISS_TX_MIN_RX receivers decoded it
@@ -881,7 +884,8 @@ def miss_pairs(heard, wd, noise):
     parts = []
     for band in sorted(set(tx_b.tolist())):
         ti = np.nonzero((tx_b == band) & (tmask != 0))[0]
-        lr = [(r_, v) for (b_, r_), v in lis.items() if b_ == band]
+        lr = [(r_, v) for (b_, r_), v in lis.items()
+              if b_ == band and (keep_rx is None or r_ in keep_rx)]
         if not len(ti) or not lr:
             continue
         rk = np.array([r_ for r_, _ in lr], dtype=np.uint64)
@@ -892,7 +896,7 @@ def miss_pairs(heard, wd, noise):
         T, R = np.meshgrid(ti, np.arange(len(rk)), indexing="ij")
         T, R = T.ravel(), R.ravel()
         d = gc_dist_km_v(tx_lat[T], tx_lon[T], rla[R], rlo[R])
-        keep = (d >= MIN_PATH_KM) & (d <= SINGLE_HOP_MAX_KM) & (tx_k[T] != rk[R])
+        keep = (d >= min_km) & (d <= max_km) & (tx_k[T] != rk[R])
         T, R = T[keep], R[keep]
         if not len(T):
             continue

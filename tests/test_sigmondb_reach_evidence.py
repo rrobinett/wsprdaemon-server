@@ -1,0 +1,372 @@
+"""sigmondb reach evidence: heard and provably missed far ends per station and hour
+(sigmondb/reach_evidence.py), and iono_cells.miss_pairs' range and receiver keywords."""
+import math
+import random
+import re
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+from sigmondb import iono_cells as ic  # noqa: E402
+from sigmondb import reach  # noqa: E402
+from sigmondb import reach_evidence as rev  # noqa: E402
+
+HOUR = 1_796_000_400          # 2026-11-30 05:00 UTC, a whole hour
+A_GRID = "EM38ww"
+
+
+def _station(name="TEST-A", grid6=A_GRID, wspr_rx="W0AAA", psk_rx="W0AAA",
+             hfdl=("W0AAA/H",)):
+    lat, lon = reach.grid6_centre(grid6)
+    return reach.Station(name, grid6, lat, lon, wspr_rx, psk_rx, tuple(hfdl))
+
+
+def _dest(lat0, lon0, brg_deg, d_km):
+    """The point d_km from (lat0, lon0) along the initial bearing brg_deg."""
+    p0, l0, b = math.radians(lat0), math.radians(lon0), math.radians(brg_deg)
+    a = d_km / ic.R_E
+    p1 = math.asin(math.sin(p0) * math.cos(a) + math.cos(p0) * math.sin(a) * math.cos(b))
+    l1 = l0 + math.atan2(math.sin(b) * math.sin(a) * math.cos(p0),
+                         math.cos(a) - math.sin(p0) * math.sin(p1))
+    return math.degrees(p1), (math.degrees(l1) + 180.0) % 360.0 - 180.0
+
+
+class FakeSrc:
+    """SourceCh's stream/run, answering by the query's /* tag */ comment."""
+
+    def __init__(self, blocks=None, keys=None):
+        self.blocks = blocks or {}
+        self.keys = keys or {}
+        self.sql = []
+
+    def stream(self, sql):
+        self.sql.append(sql)
+        tag = re.search(r"/\* ([a-z_:]+) \*/", sql).group(1)
+        a = self.blocks.get(tag)
+        return [] if a is None else [a.tobytes()]
+
+    def run(self, sql):
+        self.sql.append(sql)
+        names = re.findall(r"cityHash64\(upper\('([^']*)'\)\)", sql)
+        return "\t".join(str(self.keys.get(n, 0)) for n in names) + "\n"
+
+
+class Lines(list):
+    def __call__(self, line):
+        self.append(line)
+
+
+# --- iono_cells.miss_pairs' keywords ---------------------------------------------------------
+
+def _random_hour(seed=7):
+    rng = random.Random(seed)
+    txs = [(rng.uniform(30, 55), rng.uniform(-100, -70), k) for k in range(12)]
+    rxs = [(rng.uniform(30, 55), rng.uniform(-100, -70), 100 + k) for k in range(14)]
+    heard, wd, noise = [], [], []
+    for band, khz in ((7, 7040), (14, 14097)):
+        for t in txs:
+            for r in rxs:
+                if rng.random() < 0.3:
+                    heard.append((t[0], t[1], r[0], r[1], khz, band, rng.getrandbits(30),
+                                  t[2], r[2], 1000 + t[2], 2000 + r[2]))
+                elif rng.random() < 0.05:
+                    wd.append((band, rng.getrandbits(30), t[2], r[2]))
+        for r in rxs[:5]:
+            noise.append((band, rng.getrandbits(30), r[2]))
+    return (np.array(heard, dtype=ic.MISS_HEARD_DTYPE), np.array(wd, dtype=ic.MISS_WD_DTYPE),
+            np.array(noise, dtype=ic.MISS_NOISE_DTYPE))
+
+
+def test_miss_pairs_defaults_unchanged():
+    h, w, n = _random_hour()
+    plain = ic.miss_pairs(h, w, n)
+    spelled = ic.miss_pairs(h, w, n, min_km=ic.MIN_PATH_KM, max_km=ic.SINGLE_HOP_MAX_KM,
+                            rx_keys=None)
+    assert len(plain) > 50 and plain.tobytes() == spelled.tobytes()
+
+
+def test_miss_pairs_rx_keys_keeps_only_those_receivers():
+    h, w, n = _random_hour()
+    keep = {100, 103}
+    rx_lat = {int(r["rxk"]): float(r["rx_lat"]) for r in h}
+    want_lat = {rx_lat[k] for k in keep if k in rx_lat}
+    full = ic.miss_pairs(h, w, n)
+    some = ic.miss_pairs(h, w, n, rx_keys=keep)
+    assert len(some) > 0 and {float(r["rx_lat"]) for r in some} <= want_lat
+    # the same rows as the full run's for those receivers: the others still put a
+    # transmitter on the air
+    subset = full[np.isin(full["rx_lat"], np.array(sorted(want_lat), dtype="<f4"))]
+    assert sorted(map(tuple, subset.tolist())) == sorted(map(tuple, some.tolist()))
+    assert len(ic.miss_pairs(h, w, n, rx_keys=set())) == 0
+
+
+def test_miss_pairs_wider_range_keeps_long_paths():
+    tx = (0.0, 0.0)
+    near1, near2 = _dest(0, 0, 90, 2000), _dest(0, 0, 80, 2100)
+    far = _dest(0, 0, 0, 9000)
+    heard = np.array([
+        (tx[0], tx[1], near1[0], near1[1], 14097, 14, 0b1, 1, 101, 11, 21),
+        (tx[0], tx[1], near2[0], near2[1], 14097, 14, 0b1, 1, 102, 11, 22),
+        (50.0, 50.0, far[0], far[1], 14097, 14, 0b1, 2, 100, 12, 20),   # rx 100 listens
+    ], dtype=ic.MISS_HEARD_DTYPE)
+    wd = np.zeros(0, dtype=ic.MISS_WD_DTYPE)
+    noise = np.array([(14, 0b1, 100)], dtype=ic.MISS_NOISE_DTYPE)
+    assert ic.gc_dist_km(tx, far) == pytest.approx(9000, abs=1)
+
+    def to_far(rows):
+        return [r for r in rows if abs(float(r["rx_lat"]) - far[0]) < 1e-3
+                and abs(float(r["tx_lat"])) < 1e-3]
+    assert to_far(ic.miss_pairs(heard, wd, noise)) == []
+    got = to_far(ic.miss_pairs(heard, wd, noise, min_km=0, max_km=12000))
+    assert [(int(r["n_hit"]), int(r["n_noise"]), int(r["n_spot"])) for r in got] == [(0, 1, 1)]
+
+
+# --- WSPR -----------------------------------------------------------------------------------
+
+def _miss_rows(*rows):
+    return np.array(list(rows), dtype=ic.MISS_DTYPE)
+
+
+def test_wspr_missed_needs_proof():
+    st = _station()
+    t = _dest(st.lat, st.lon, 45, 2000)
+    r = (st.lat, st.lon)
+
+    def row(n_hit, n_noise, n_spot):
+        return (t[0], t[1], r[0], r[1], 14097, n_hit, n_noise, n_spot, 1, 2)
+    assert rev.wspr_missed(_miss_rows(row(0, 0, 2)), st) == []
+    assert rev.wspr_missed(_miss_rows(row(1, 1, 3)), st) == []        # heard: never missed
+    got = rev.wspr_missed(_miss_rows(row(0, 0, 3), row(0, 1, 0)), st)
+    assert len(got) == 2 and all(not p.heard and p.snr is None for p in got)
+    assert got[0] == rev.Path("TEST-A", "wspr", 14.097, pytest.approx(t[0], abs=1e-4),
+                              pytest.approx(t[1], abs=1e-4), False, None)
+
+
+def test_wspr_paths_heard_and_missed_through_the_queries():
+    st = _station()
+    tx_t = _dest(st.lat, st.lon, 45, 5000)            # missed: 4 spot-proven slots, 2 hops
+    tx_u = _dest(st.lat, st.lon, 100, 2500)           # on the air 2 slots only: no proof
+    tx_v = _dest(st.lat, st.lon, 200, 1500)           # the station's own decode, for listening
+    o1, o2 = _dest(st.lat, st.lon, 300, 1800), _dest(st.lat, st.lon, 310, 1900)
+    o3 = _dest(st.lat, st.lon, 0, 1000)
+    me = (st.lat, st.lon)
+    heard = np.array([
+        (tx_t[0], tx_t[1], o1[0], o1[1], 14097, 14, 0b1111, 7, 201, 1, 2),
+        (tx_t[0], tx_t[1], o2[0], o2[1], 14097, 14, 0b1111, 7, 202, 1, 3),
+        (tx_u[0], tx_u[1], o1[0], o1[1], 14097, 14, 0b11, 9, 201, 4, 2),
+        (tx_u[0], tx_u[1], o2[0], o2[1], 14097, 14, 0b11, 9, 202, 4, 3),
+        (tx_v[0], tx_v[1], me[0], me[1], 14097, 14, 0b1111, 8, 111, 5, 6),
+        # another receiver that listened and missed T too: its miss is not the station's
+        (tx_v[0], tx_v[1], o3[0], o3[1], 14097, 14, 0b1111, 8, 203, 5, 7),
+    ], dtype=ic.MISS_HEARD_DTYPE)
+    wspr_heard = np.array([(1, 14, tx_v[0], tx_v[1], 14097, -12.0)], dtype=rev.WSPR_HEARD_DTYPE)
+    src = FakeSrc({"reach:wspr_heard": wspr_heard, "iono_cells:miss_heard": heard},
+                  keys={"W0AAA": 111})
+    paths = rev.wspr_paths(src, HOUR, [st], out=Lines())
+    hrd = [p for p in paths if p.heard]
+    mis = [p for p in paths if not p.heard]
+    assert [(p.station, p.source, p.f_mhz, p.snr) for p in hrd] == [("TEST-A", "wspr", 14.097,
+                                                                     -12.0)]
+    assert len(mis) == 1 and mis[0].lat == pytest.approx(tx_t[0], abs=1e-4)
+    tags = [re.search(r"/\* ([a-z_:]+) \*/", s).group(1) for s in src.sql if "/*" in s]
+    assert tags.count("iono_cells:miss_heard") == 1     # one read of each table per hour
+
+
+def test_wspr_heard_sql_shape():
+    sql = rev.wspr_heard_sql(HOUR, HOUR + 3600, ["W0AAA", "K9B'Q"])
+    assert "FROM wspr.rx WHERE time >= toDateTime(%d) AND time < toDateTime(%d)" % (
+        HOUR, HOUR + 3600) in sql
+    assert "FROM wsprdaemon.spots WHERE time >= toDateTime(%d)" % HOUR in sql
+    assert "rx_sign IN ('W0AAA', 'K9B\\'Q')" in sql
+    assert "GROUP BY st, upper(tx_loc), b" in sql and sql.endswith("FORMAT RowBinary")
+    assert "max(snr)" in sql and "tx_sign" not in sql    # no far-end callsign leaves the query
+
+
+# --- FT8/FT4 --------------------------------------------------------------------------------
+
+def test_psk_missed_needs_two_other_receivers_and_listening():
+    st = _station()
+    far = [_dest(st.lat, st.lon, 30 * k, 1500 + 100 * k) for k in range(5)]
+
+    def cand(i, hmask, onair, lmask):
+        return (0, 1, 14, far[i][0], far[i][1], 14074, hmask, onair, lmask, 0.0)
+    rows = np.array([
+        cand(0, 0, 0b0111, 0b0111),        # 3 buckets on the air and listened: missed
+        cand(1, 0, 0b0111, 0b0011),        # listened in 2 of them only
+        cand(2, 0, 0b0011, 0b1111),        # two other receivers in 2 buckets only
+        cand(3, 0b1000, 0b0111, 0b1111),   # decoded once in the hour: never missed
+        (1, 1, 14, far[4][0], far[4][1], 14074, 0, 0, 0, -7.0),       # heard
+    ], dtype=rev.PSK_DTYPE)
+    src = FakeSrc({"reach:psk": rows})
+    paths = rev.psk_paths(src, HOUR, [st], out=Lines())
+    mis = [p for p in paths if not p.heard]
+    assert len(mis) == 1 and mis[0].lat == pytest.approx(far[0][0], abs=1e-4)
+    assert [(p.heard, p.snr, p.f_mhz) for p in paths if p.heard] == [(True, -7.0, 14.074)]
+    sql = src.sql[0]
+    assert "FROM pskreporter.rx WHERE time >= toDateTime(%d) AND time < toDateTime(%d)" % (
+        HOUR, HOUR + 3600) in sql
+    assert "mode IN ('FT8', 'FT4')" in sql and "rx_sign IN ('W0AAA')" in sql
+    assert "uniqExact(upper(rx_sign)) >= %d" % ic.MISS_TX_MIN_RX in sql
+    assert "intDiv(toUInt32(time) - %d, %d)" % (HOUR, ic.SLOT_S) in sql
+    assert sql.count("FROM pskreporter.rx") >= 3 and sql.endswith("FORMAT RowBinary")
+    assert sql.count("/* reach:psk */") == 1
+
+
+# --- HFDL -----------------------------------------------------------------------------------
+
+def _gs_pos(*rows):
+    return {g: (la, lo) for g, la, lo in rows}
+
+
+def test_hfdl_aircraft_under_800_km_stays_out():
+    st = _station()
+    a7, a9 = _dest(st.lat, st.lon, 90, 700), _dest(st.lat, st.lon, 90, 900)
+    frames = np.array([
+        (1, 1, 108, 0, 8927, 3, a7[0], a7[1], 9.5),
+        (1, 1, 108, 0, 8927, 2, a9[0], a9[1], 12.5),
+    ], dtype=rev.HFDL_FRAME_DTYPE)
+    src = FakeSrc({"reach:hfdl_frame": frames})
+    paths = rev.hfdl_paths(src, HOUR, [st], out=Lines(), gs_pos={})
+    assert [(p.heard, p.snr) for p in paths] == [(True, 12.5)]
+    assert paths[0].lat == pytest.approx(a9[0], abs=1e-4)
+
+
+def test_hfdl_missed_needs_1800_s_of_listening():
+    st = _station()
+    gs = _dest(st.lat, st.lon, 60, 3000)
+    pos = _gs_pos((5, gs[0], gs[1]), (6, gs[0] + 1, gs[1]))
+    frames = np.array([
+        (0, 0, 108, 5, 8927, 2, 0, 0, 0),        # gs 5 on 8927 kHz: two other reporters
+        (0, 0, 108, 6, 8936, 1, 0, 0, 0),        # gs 6 on 8936 kHz: one other only
+        (0, 2, 108, 6, 8936, 1, 0, 0, 0),        # ... and one roster station's other reporter
+        (0, 0, 108, 5, 8960, 1, 0, 0, 0),        # gs 5 on 8960 kHz: one other reporter only
+    ], dtype=rev.HFDL_FRAME_DTYPE)
+    roster = [st, _station("TEST-B", "EN16ov", "", "", ("K0BBB",))]
+
+    def run(covered):
+        listen = np.array([(1, 8, covered)], dtype=rev.HFDL_LISTEN_DTYPE)
+        src = FakeSrc({"reach:hfdl_frame": frames, "reach:hfdl_listen": listen})
+        return [p for p in rev.hfdl_paths(src, HOUR, roster, out=Lines(), gs_pos=pos)
+                if p.station == "TEST-A"]
+    assert run(1799.0) == []
+    got = run(1800.0)
+    assert len(got) == 2 and all(not p.heard for p in got)   # gs 5 and gs 6 (1 + roster's 1)
+    # 8960 kHz: one other reporter proves too little, so no miss there
+    assert sorted(p.f_mhz for p in got) == [8.927, 8.936]
+    # heard on that frequency by the station: never missed; heard elsewhere: still missed there
+    heard = np.concatenate([frames, np.array([(0, 1, 108, 5, 8927, 1, 0, 0, 0, )],
+                                             dtype=rev.HFDL_FRAME_DTYPE)])
+    heard["snr"][-1] = 11.0
+    listen = np.array([(1, 8, 3600.0)], dtype=rev.HFDL_LISTEN_DTYPE)
+    src = FakeSrc({"reach:hfdl_frame": heard, "reach:hfdl_listen": listen})
+    got = [p for p in rev.hfdl_paths(src, HOUR, roster, out=Lines(), gs_pos=pos)
+           if p.station == "TEST-A"]
+    assert sorted((p.f_mhz, p.heard) for p in got) == [(8.927, True), (8.936, False)]
+    assert 8.96 not in [p.f_mhz for p in got]
+
+
+def test_hfdl_sql_shape():
+    names = ["W0AAA/H", "K0BBB"]
+    f = rev.hfdl_frame_sql(HOUR, HOUR + 3600, names)
+    assert "FROM sigmondb.hfdl_frame FINAL WHERE time >= toDateTime(%d) AND time < " \
+           "toDateTime(%d)" % (HOUR, HOUR + 3600) in f
+    assert "direction IN ('squitter', 'ground_to_air')" in f
+    assert "direction = 'air_to_ground'" in f and "reporter_id IN ('W0AAA/H', 'K0BBB')" in f
+    assert "sig_level_db - noise_level_db" in f and "set_aside" in f
+    assert f.endswith("FORMAT RowBinary") and "ac_icao" in f
+    li = rev.hfdl_listen_sql(HOUR, HOUR + 3600, names)
+    assert "FROM sigmondb.hfdl_listen FINAL WHERE time >= toDateTime(%d)" % HOUR in li
+    assert "sum(covered_s)" in li and "reporter_id IN ('W0AAA/H', 'K0BBB')" in li
+    g = rev.gs_positions_sql()
+    assert "sigmondb_public.transmitters" in g and "'hfdl:'" in g
+
+
+# --- binning --------------------------------------------------------------------------------
+
+def test_bin_paths_counts_distinct_far_ends_and_scored():
+    st = _station()
+    p9 = _dest(st.lat, st.lon, 45, 900)
+    p21, p22 = _dest(st.lat, st.lon, 44, 2100), _dest(st.lat, st.lon, 46, 2150)
+    pm = _dest(st.lat, st.lon, 44.5, 2200)
+    P = rev.Path
+    paths = [
+        P("TEST-A", "wspr", 14.097, *p9, True, -20.0),
+        P("TEST-A", "wspr", 14.097, *p21, True, -5.0),
+        P("TEST-A", "wspr", 14.0971, *p21, True, -9.0),    # the same far end again
+        P("TEST-A", "wspr", 14.097, *p22, True, -15.0),
+        P("TEST-A", "wspr", 14.097, *pm, False, None),     # missed
+        P("TEST-A", "wspr", 14.097, *p22, False, None),    # missed, but heard: heard wins
+        P("TEST-A", "wspr", 21.096, *p21, True, 3.0),      # 15 m under 2,300 km: not scored
+        P("NOBODY", "wspr", 14.097, *p21, True, 0.0),      # not on the roster
+        P("TEST-A", "wspr", 13.5, *p21, True, 0.0),        # no amateur band
+    ]
+    rows = rev.bin_paths(paths, [st])
+    assert all(tuple(r) == rev.EVIDENCE_COLUMNS for r in rows)
+    by = {(r["band"], r["dist_bin"]): r for r in rows}
+    b45 = int(reach.azimuth_deg(st.lat, st.lon, *p21) // 10)
+    assert {r["bearing_bin"] for r in rows} == {b45}
+    near = by[(14, 3)]
+    assert (near["heard"], near["heard_scored"], near["missed"]) == (1, 0, 0)
+    mid = by[(14, 8)]
+    assert (mid["heard"], mid["missed"], mid["heard_scored"], mid["missed_scored"]) == \
+        (2, 1, 2, 1)
+    assert mid["snr_best"] == -5.0 and mid["snr_med"] == -10.0
+    es = by[(21, 8)]
+    assert (es["heard"], es["heard_scored"]) == (1, 0)
+    # the brief's case, across the sector on 20 m: the 900 km far end and the 2,100 km one,
+    # heard 2, heard_scored 1 (a ring never straddles 1,000 km, so they sit in two rings)
+    pair = rev.bin_paths([paths[0], paths[1]], [st])
+    assert sum(r["heard"] for r in pair) == 2 and sum(r["heard_scored"] for r in pair) == 1
+    assert len(rows) == 3
+
+
+def test_bin_paths_missed_only_bin_has_no_snr():
+    st = _station()
+    p = _dest(st.lat, st.lon, 10, 3000)
+    rows = rev.bin_paths([rev.Path("TEST-A", "hfdl", 8.927, *p, False, None)], [st])
+    assert len(rows) == 1 and rows[0]["band"] == 108
+    assert (rows[0]["heard"], rows[0]["missed"], rows[0]["missed_scored"]) == (0, 1, 1)
+    assert rows[0]["snr_best"] is None and rows[0]["snr_med"] is None
+
+
+# --- absent stations, empty hours -----------------------------------------------------------
+
+def test_station_absent_from_a_source_is_skipped_with_one_line():
+    a = _station()
+    b = _station("TEST-B", "EN16ov", "", "", ())
+    for fn, tag in ((rev.wspr_paths, "wspr"), (rev.psk_paths, "psk"), (rev.hfdl_paths, "hfdl")):
+        lines = Lines()
+        src = FakeSrc(keys={"W0AAA": 111})
+        kw = {"gs_pos": {}} if tag == "hfdl" else {}
+        assert fn(src, HOUR, [a, b], out=lines, **kw) == []
+        assert len(lines) == 1 and "TEST-B" in lines[0] and tag in lines[0]
+        assert not any("TEST-B" in s or "K0BBB" in s for s in src.sql)
+        # nobody on the source: one line each, and no query at all
+        lines, src = Lines(), FakeSrc()
+        assert fn(src, HOUR, [b], out=lines, **kw) == [] and src.sql == []
+        assert len(lines) == 1
+
+
+def test_no_receptions_gives_no_rows_and_no_error():
+    st = _station()
+    src = FakeSrc(keys={"W0AAA": 111})
+    lines = Lines()
+    paths = (rev.wspr_paths(src, HOUR, [st], out=lines) +
+             rev.psk_paths(src, HOUR, [st], out=lines) +
+             rev.hfdl_paths(src, HOUR, [st], out=lines))
+    assert paths == [] and rev.bin_paths(paths, [st]) == [] and lines == []
+
+
+def test_hfdl_reads_ground_station_positions_when_not_given():
+    st = _station()
+    gs = _dest(st.lat, st.lon, 60, 3000)
+    frames = np.array([(0, 1, 108, 5, 8927, 1, 0, 0, 7.0)], dtype=rev.HFDL_FRAME_DTYPE)
+    pos = np.array([(5, gs[0], gs[1])], dtype=rev.GS_POS_DTYPE)
+    src = FakeSrc({"reach:hfdl_frame": frames, "reach:gs_positions": pos})
+    paths = rev.hfdl_paths(src, HOUR, [st], out=Lines())
+    assert [(p.heard, p.snr, p.f_mhz) for p in paths] == [(True, 7.0, 8.927)]
+    # a ground station without a position: no Path, one line
+    lines = Lines()
+    assert rev.hfdl_paths(FakeSrc({"reach:hfdl_frame": frames}), HOUR, [st], out=lines) == []
+    assert len(lines) == 1 and "position" in lines[0]
