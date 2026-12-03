@@ -206,6 +206,7 @@ function renderSite(g, nowMs, stale) {
 }
 
 function renderLag(stations, nowMs, stale) {
+  if (!(stations || []).length) return '<p class="empty">no stations reported</p>';
   const rows = lagOrder(stations).map((s) =>
     '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + esc(s.display_name || s.station) +
     "</td><td>" + esc(s.callsign) + " " + esc(s.grid4) + '</td><td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
@@ -215,15 +216,23 @@ function renderLag(stations, nowMs, stale) {
     "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
 }
 
-function renderGrid(sites, stale) {
-  return gridGroups(sites).map((g) => "<section><h2>" + esc(g.grid4) + "</h2>" +
+// stations (optional): any with no matching site are listed under "Not placed under a site".
+function renderGrid(sites, stale, stations) {
+  const placed = new Set((sites || []).map((x) => x.callsign + " " + x.grid4));
+  const lost = (stations || []).filter((x) => !placed.has(x.callsign + " " + x.grid4));
+  let h = (sites || []).length ? gridGroups(sites).map((g) => "<section><h2>" + esc(g.grid4) + "</h2>" +
     g.sites.map((s) => '<div class="row ' + vc(stale, s.worst) + '">' + esc(s.callsign) + " " + esc(s.grid4) + " &mdash; " +
       (s.operator_name ? esc(s.operator_name) : "operator not named") + ", " + esc(s.n_stations) + " station" +
-      (Number(s.n_stations) === 1 ? "" : "s") + "</div>").join("") + "</section>").join("");
+      (Number(s.n_stations) === 1 ? "" : "s") + "</div>").join("") + "</section>").join("")
+    : '<p class="empty">no sites reported</p>';
+  if (lost.length) h += "<section><h2>Not placed under a site</h2>" +
+    lost.slice().sort(byRankThenName("station")).map((x) => '<div class="row ' + vc(stale, x.worst) + '">' +
+      esc(x.display_name || x.station) + " (" + esc(x.callsign) + " " + esc(x.grid4) + ")</div>").join("") + "</section>";
+  return h;
 }
 
 function renderFleetAlarms(alarms) {
-  return (alarms || []).filter((a) => a.level === "fleet").map(alarmLine).join("");
+  return (alarms || []).filter((a) => a.level === "fleet").map((a) => alarmLine(a)).join("");
 }
 
 function coerceRows(rows, meta) {

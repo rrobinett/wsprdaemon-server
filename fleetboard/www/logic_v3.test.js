@@ -142,3 +142,22 @@ test("null release, empty site, non-numeric rank", () => {
     {callsign: "C", grid4: "AA00", rank: 1}], [], [], []).map(x => x.site.callsign);
   assert.deepEqual(order, ["C", "A", "B"]);
 });
+
+test("renderGrid with no sites still shows the stations and says so", () => {
+  const h = L.renderGrid([], false, stations);
+  assert.ok(h.includes("no sites reported") && h.includes("Not placed under a site") && h.includes("AC0G-ND"));
+  assert.ok(!/v-(ok|warn|off)/.test(L.renderGrid([], true, stations)));
+  assert.ok(!L.renderGrid(sites, false, stations).includes("Not placed"));
+});
+
+test("renderLag with no stations says so", () => {
+  assert.ok(L.renderLag([], NOW, false).includes("no stations reported"));
+});
+
+test("two fleet alarms carry no stray prefix", () => {
+  const fa = (c) => ({level: "fleet", station: "", receiver: null, check: c, subject: "", first_seen_utc: T,
+    last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T});
+  const h = L.renderFleetAlarms([fa("one"), fa("two")]);
+  assert.ok(h.includes("one") && h.includes("two"));
+  assert.ok(!h.includes("fleet :") && !h.includes("fleet "));
+});

@@ -150,7 +150,7 @@ function renderBoard() {
     : "";
   $("fleetalarms").innerHTML = renderFleetAlarms(d.alarms);
   if (state.view === "lag") $("board").innerHTML = renderLag(d.stations, now, stale);
-  else if (state.view === "grid") $("board").innerHTML = renderGrid(d.sites, stale);
+  else if (state.view === "grid") $("board").innerHTML = renderGrid(d.sites, stale, d.stations);
   else {
     const groups = groupBySite(d.sites, d.stations, d.receivers, d.alarms);
     $("board").innerHTML = groups.length ? groups.map(g => renderSite(g, now, stale)).join("") : '<p class="empty">No sites on the board yet.</p>';
