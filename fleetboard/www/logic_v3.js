@@ -15,6 +15,10 @@ function esc(s) {
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 }
 
+// A site's callsign and grid4, escaped; an empty one says it is not reported yet.
+function gridText(grid4) { return esc(grid4 ? grid4 : "grid " + NOT_REPORTED); }
+function siteText(callsign, grid4) { return esc(callsign ? callsign : "callsign " + NOT_REPORTED) + " " + gridText(grid4); }
+
 function cellText(value) {
   return value === null || value === undefined ? NOT_REPORTED : String(value);
 }
@@ -193,7 +197,7 @@ function receiverRows(r, stale, of) {
 function renderSite(g, nowMs, stale) {
   const site = g.site;
   const head = site
-    ? "<h2>" + esc(site.callsign) + " " + esc(site.grid4) + '</h2><div class="meta">' +
+    ? "<h2>" + siteText(site.callsign, site.grid4) + '</h2><div class="meta">' +
       (site.operator_name ? "operator: " + esc(site.operator_name) : "operator not named") + "</div>"
     : '<h2>Not placed under a site</h2><div class="meta">These rows match no site on the board.</div>';
   const orphanRx = g.orphanReceivers || [];
@@ -209,7 +213,7 @@ function renderLag(stations, nowMs, stale) {
   if (!(stations || []).length) return '<p class="empty">no stations reported</p>';
   const rows = lagOrder(stations).map((s) =>
     '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + esc(s.display_name || s.station) +
-    "</td><td>" + esc(s.callsign) + " " + esc(s.grid4) + '</td><td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
+    "</td><td>" + siteText(s.callsign, s.grid4) + '</td><td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
     '</td><td class="mono">' + esc(s.version_state) + '</td><td class="mono">' + reportText(s, nowMs) + "</td></tr>");
   return '<div class="tscroll"><table><thead><tr>' +
     ["Station", "Site", "Release", "Version state", "Last report"].map((c) => "<th>" + c + "</th>").join("") +
@@ -220,14 +224,14 @@ function renderLag(stations, nowMs, stale) {
 function renderGrid(sites, stale, stations) {
   const placed = new Set((sites || []).map((x) => x.callsign + " " + x.grid4));
   const lost = (stations || []).filter((x) => !placed.has(x.callsign + " " + x.grid4));
-  let h = (sites || []).length ? gridGroups(sites).map((g) => "<section><h2>" + esc(g.grid4) + "</h2>" +
-    g.sites.map((s) => '<div class="row ' + vc(stale, s.worst) + '">' + esc(s.callsign) + " " + esc(s.grid4) + " &mdash; " +
+  let h = (sites || []).length ? gridGroups(sites).map((g) => "<section><h2>" + gridText(g.grid4) + "</h2>" +
+    g.sites.map((s) => '<div class="row ' + vc(stale, s.worst) + '">' + siteText(s.callsign, s.grid4) + " &mdash; " +
       (s.operator_name ? esc(s.operator_name) : "operator not named") + ", " + esc(s.n_stations) + " station" +
       (Number(s.n_stations) === 1 ? "" : "s") + "</div>").join("") + "</section>").join("")
     : '<p class="empty">no sites reported</p>';
   if (lost.length) h += "<section><h2>Not placed under a site</h2>" +
     lost.slice().sort(byRankThenName("station")).map((x) => '<div class="row ' + vc(stale, x.worst) + '">' +
-      esc(x.display_name || x.station) + " (" + esc(x.callsign) + " " + esc(x.grid4) + ")</div>").join("") + "</section>";
+      esc(x.display_name || x.station) + " (" + siteText(x.callsign, x.grid4) + ")</div>").join("") + "</section>";
   return h;
 }
 

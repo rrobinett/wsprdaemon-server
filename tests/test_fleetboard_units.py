@@ -29,5 +29,18 @@ def test_timer():
     assert t["Install"]["WantedBy"] == "timers.target"
 
 
+def _environment(fn):
+    """Every Environment= line of a unit, in order (configparser keeps only the last)."""
+    with open(os.path.join(ROOT, fn)) as f:
+        return [ln.strip().split("=", 1)[1] for ln in f if ln.strip().startswith("Environment=")]
+
+
 def test_service_runs_in_utc():
-    assert _unit("fleetboard.service")["Service"]["Environment"] == "TZ=UTC"
+    assert "TZ=UTC" in _environment("fleetboard.service")
+
+
+def test_service_pins_the_alias_key_file():
+    # wsprdaemon's key, wherever the run starts: a hand run as another user
+    # must not coin a second key and re-alias every hidden name.
+    assert ("FLEETBOARD_ALIAS_KEY_FILE=/home/wsprdaemon/.config/fleetboard/alias-key"
+            in _environment("fleetboard.service"))

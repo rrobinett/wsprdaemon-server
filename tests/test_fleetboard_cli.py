@@ -28,6 +28,16 @@ def _alias_key(monkeypatch, tmp_path):
     monkeypatch.setenv("FLEETBOARD_ALIAS_KEY_FILE", str(tmp_path / "alias-key"))
 
 
+STUB_RELEASE = "v3.95.6"
+
+
+@pytest.fixture(autouse=True)
+def _no_github(monkeypatch, tmp_path):
+    """No test asks GitHub or writes ~/.cache/fleetboard."""
+    monkeypatch.setattr(cli, "RELEASE_CACHE", str(tmp_path / "latest-release.json"))
+    monkeypatch.setattr(cli.release, "latest", lambda cache_path, now, **k: STUB_RELEASE)
+
+
 def _now():
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
@@ -444,11 +454,11 @@ from fleetboard.sources import HostReport  # noqa: E402
 V3_NAMES = {"fleet_site", "fleet_station", "fleet_receiver", "fleet_alarm_v3"}
 
 
-def _hosted():
+def _hosted(key="A"):
     now = _now()
     act = _silent()
     return Activity(last_arrival=act.last_arrival, days_active=act.days_active,
-                    hosts={"A": HostReport("A", "A1", (), "v3.90", "v3.90", 0, 0,
+                    hosts={key: HostReport(key, "A1", (), "v3.90", "v3.90", 0, 0,
                                            now, now)})
 
 
@@ -477,6 +487,32 @@ def test_run_writes_daily_snapshot(monkeypatch):
     assert row["station"] == "A" and row["day"] == _now().date()
     assert row["release"] == "v3.90" and row["worst"]
     assert row["built_at"].tzinfo is not None
+
+
+def test_run_judges_versions_against_the_stubbed_release(monkeypatch):
+    from fleetboard.release import version_state
+    client, _, _ = _stub(monkeypatch, _hosted())
+    _env(monkeypatch, False)
+    assert cli.main(["run", "--conf", "x", "--no-publish"]) == 0
+    data, cols = {t: (d, c) for t, d, c in client.inserts}["fleet.station_daily"]
+    row = dict(zip(cols, data[0]))
+    assert row["version_state"] == version_state("v3.90", "v3.90", STUB_RELEASE)
+    assert row["version_state"] != version_state("v3.90", "v3.90", None)
+
+
+def test_daily_snapshot_keeps_the_raw_station_key(monkeypatch):
+    # The public row hides a hostname-shaped key behind HOST-; the private
+    # snapshot keeps the key itself, so day-over-day history survives a new alias key.
+    client, published, _ = _stub(monkeypatch, _hosted("a.example.com"))
+    _env(monkeypatch, True)
+    assert cli.main(["run", "--conf", "x"]) == 0
+    data, cols = {t: (d, c) for t, d, c in client.inserts}["fleet.station_daily"]
+    daily = [dict(zip(cols, d)) for d in data]
+    assert "a.example.com" in {r["station"] for r in daily}
+    pub = {r["station"] for t, rows, _, _ in published if t == "fleet_station" for r in rows}
+    assert "a.example.com" not in pub and any(s.startswith("HOST-") for s in pub)
+    d = next(r for r in daily if r["station"] == "a.example.com")
+    assert d["release"] == "v3.90" and d["role"] == "station"
 
 
 def test_v3_failure_keeps_old_board(monkeypatch, capsys):

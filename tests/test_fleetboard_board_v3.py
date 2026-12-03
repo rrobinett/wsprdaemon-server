@@ -15,17 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fleetboard.alarms import Alarm  # noqa: E402
 from fleetboard.board import _unix  # noqa: E402
 from fleetboard.board_v3 import SCHEMAS_V3, build_v3 as _build_v3  # noqa: E402
-from fleetboard.hierarchy import assemble as _assemble  # noqa: E402
+from fleetboard.hierarchy import assemble  # noqa: E402
 from fleetboard.info import Info  # noqa: E402
 from fleetboard.sources import HostReport, ReceiverRef  # noqa: E402
 from fleetboard.stations import Station  # noqa: E402
 
 NOW = datetime(2026, 12, 3, 12, 0)
 KEY = b"test-alias-key"
-
-
-def assemble(*a, **k):
-    return _assemble(*a, alias_key=KEY, **k)
 
 
 def build_v3(*a, **k):

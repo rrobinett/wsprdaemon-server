@@ -91,9 +91,13 @@ def test_map_station_without_report_stands_alone():
     assert w.site == ("W3USR", "FN20")
 
 
-def test_unmapped_radiod_keeps_its_stem():
+def test_unmapped_radiod_stem_names_no_machine():
+    # Rule 4: an unmapped stem that is no other reporting station's key stays
+    # with the reporting station; no phantom radio host appears.
     f = assemble(MAP, HOSTS, Info({}, {}, {}))
-    assert "KFS-OMNI" in f.stations and f.stations["KFS-OMNI"].role == "radio host"
+    assert not {"KFS-OMNI", "KFS-SW", "KFS-SE", "KFS-NW"} & set(f.stations)
+    assert f.stations["KFS-MAIN"].role == "station"
+    assert all(f.receivers["KFS-" + a].radio_host is None for a in ("OMNI", "SW", "SE", "NW"))
 
 
 def test_report_with_no_receivers_still_appears():
@@ -118,16 +122,80 @@ def test_tie_between_two_reports_goes_to_the_newest():
     assert assemble(MAP, hosts, Info({}, {}, {})).receivers["W2NAF"].station == "A"
 
 
-def test_kfs_main_transports_four_receivers_from_four_radio_hosts():
-    f = assemble(MAP, HOSTS, INFO_B1)
+KFS_INFO = Info({}, {}, {"kfs-omni-status.local": "KFS-OMNI-SW", "kfs-sw-status.local": "KFS-OMNI-SW",
+                        "kfs-se-status.local": "KFS-SE-NW", "kfs-nw-status.local": "KFS-SE-NW"})
+KFS_HOSTS = dict(HOSTS, **{
+    "KFS-OMNI-SW": host("KFS-OMNI-SW", "KFS/OMNI", [
+        rx("KFS/OMNI", "KFS-OMNI-status.local", "CM87tj"), rx("KFS/SW", "KFS-SW-status.local", "CM87tj")]),
+    "KFS-SE-NW": host("KFS-SE-NW", "KFS/SE", [
+        rx("KFS/SE", "KFS-SE-status.local", "CM87tj"), rx("KFS/NW", "KFS-NW-status.local", "CM87tj")]),
+})
+
+
+def test_kfs_main_transports_four_receivers_from_two_radio_hosts():
+    # The live 2026-12-03 rows: KFS-MAIN lists all four; the two radio hosts
+    # report themselves; the hand-kept mapping names them.
+    f = assemble(MAP, KFS_HOSTS, KFS_INFO)
     main = f.stations["KFS-MAIN"]
     assert main.role == "transporter" and main.site == ("KFS", "CM87")
     assert main.receivers == ["KFS-NW", "KFS-OMNI", "KFS-SE", "KFS-SW"]
+    for h, mine in (("KFS-OMNI-SW", ("OMNI", "SW")), ("KFS-SE-NW", ("SE", "NW"))):
+        n = f.stations[h]
+        assert n.role == "radio host" and n.report is not None and n.seen_through is None
+        assert n.receivers == [] and n.site == ("KFS", "CM87")
+        for a in mine:
+            assert f.receivers["KFS-" + a].station == "KFS-MAIN"
+            assert f.receivers["KFS-" + a].radio_host == h
     for a in ("OMNI", "SW", "SE", "NW"):
-        h = f.stations["KFS-" + a]
-        assert h.report is None and h.seen_through == "KFS-MAIN" and h.site == ("KFS", "CM87")
-        assert f.receivers["KFS-" + a].radio_host == "KFS-" + a
-    assert f.sites[("KFS", "CM87")] == ["KFS-MAIN", "KFS-NW", "KFS-OMNI", "KFS-SE", "KFS-SW"]
+        assert sum("KFS-" + a in s.receivers for s in f.stations.values()) == 1
+    assert [k for k, s in f.stations.items() if s.role == "radio host"] == ["KFS-OMNI-SW", "KFS-SE-NW"]
+    assert f.sites[("KFS", "CM87")] == ["KFS-MAIN", "KFS-OMNI-SW", "KFS-SE-NW"]
+
+
+def test_kfs_without_mapping_has_no_phantoms():
+    f = assemble(MAP, KFS_HOSTS, Info({}, {}, {}))
+    assert not {"KFS-OMNI", "KFS-SW", "KFS-SE", "KFS-NW"} & set(f.stations)
+    assert all(s.role == "station" for k, s in f.stations.items() if k.startswith("KFS-"))
+    assert all(f.receivers["KFS-" + a].radio_host is None for a in ("OMNI", "SW", "SE", "NW"))
+
+
+def test_own_stem_is_the_reporting_station():
+    # AB4EJ-RX888 reports radiod AB4EJ-status.local: its own radiod, not a machine AB4EJ.
+    m = [st("AB4EJ-RX888", "EM63fj", "AB4EJ-RX888")]
+    f = assemble(m, {"AB4EJ-RX888": host("AB4EJ-RX888", "AB4EJ-RX888",
+                                         [rx("AB4EJ-RX888", "AB4EJ-status.local", "EM63fj")])}, Info({}, {}, {}))
+    assert list(f.stations) == ["AB4EJ-RX888"]
+    assert f.stations["AB4EJ-RX888"].role == "station" and f.receivers["AB4EJ-RX888"].radio_host is None
+
+
+def test_empty_radiod_is_the_reporting_station():
+    m = [st("N0CALL-T1", "EM38ww", "N0CALL-T1")]
+    f = assemble(m, {"N0CALL-T1": host("N0CALL-T1", "N0CALL-T1", [rx("N0CALL-T1", "", "EM38ww")])},
+                 Info({}, {}, {}))
+    assert list(f.stations) == ["N0CALL-T1"] and f.stations["N0CALL-T1"].role == "station"
+
+
+def test_one_box_station_with_odd_status_name_stays_station():
+    m = [st("AC0G-B4", "EM38ww", "AC0G/B4")]
+    f = assemble(m, {"AC0G-B4": host("AC0G-B4", "AC0G/B4",
+                                     [rx("AC0G/B4", "b4-100-rx888mk2-status.local", "EM38ww")])}, Info({}, {}, {}))
+    assert list(f.stations) == ["AC0G-B4"] and f.stations["AC0G-B4"].role == "station"
+    assert f.receivers["AC0G-B4"].radio_host is None
+
+
+def test_mapped_name_merges_with_reporting_key_ignoring_case():
+    # sigma reports in lowercase; a mapping that spells it SIGMA is that station.
+    m = [st("N8UR-A", "FN42ab", "N8UR/A")]
+    hosts = {"sigma": host("sigma", "N8UR/SIGMA", [rx("N8UR/A", "sig-a-status.local", "FN42ab")]),
+             "N8UR-T": host("N8UR-T", "N8UR/T", [rx("N8UR/A", "sig-a-status.local", "FN42ab")])}
+    f = assemble(m, hosts, Info({}, {}, {"sig-a-status.local": "SIGMA"}))
+    assert "SIGMA" not in f.stations
+    assert f.receivers["N8UR-A"].station == "N8UR-T" and f.receivers["N8UR-A"].radio_host == "sigma"
+    assert f.stations["sigma"].role == "radio host" and f.stations["sigma"].report is not None
+    # A matched stem merges the same way.
+    f = assemble(m, {k: host(k, v.reporter_id, [rx("N8UR/A", "Sigma-status.local", "FN42ab")])
+                     for k, v in hosts.items()}, Info({}, {}, {}))
+    assert f.receivers["N8UR-A"].radio_host == "sigma" and "Sigma" not in f.stations
 
 
 def test_operators_and_display_names_come_from_info():
@@ -155,20 +223,13 @@ def test_receiver_reporter_ids_are_the_union_of_sources():
     assert f.stations["AC0G-ND"].site == ("AC0G", "EN16")
 
 
-def test_unmapped_odd_radiod_names_are_hashed():
-    import hmac
-    import hashlib
-    import pytest
-    key = b"test-alias-key"
+def test_unmapped_odd_radiod_names_stay_with_their_station():
     hosts = {"AC0G-ND": host("AC0G-ND", "AC0G/ND", [rx("AC0G/ND", "nd-rx888.local", "EN16ov")]),
              "W2NAF": host("W2NAF", "W2NAF", [rx("W2NAF", "10.0.0.5", "FN21ei")])}
-    with pytest.raises(ValueError):
-        assemble(MAP, hosts, Info({}, {}, {}))
-    f = assemble(MAP, hosts, Info({}, {}, {}), alias_key=key)
-    want = {"RADIO-" + hmac.new(key, r.encode(), hashlib.sha256).hexdigest()[:8]
-            for r in ("nd-rx888.local", "10.0.0.5")}
-    assert {f.receivers["AC0G-ND"].radio_host, f.receivers["W2NAF"].radio_host} == want
-    assert want <= set(f.stations)
-    # The -status.local form still gives its stem, in any case.
-    f = assemble(MAP, {"X": host("X", "X1", [rx("W2NAF", "W2NAF-Status.LOCAL")])}, Info({}, {}, {}))
-    assert f.receivers["W2NAF"].radio_host == "W2NAF"
+    f = assemble(MAP, hosts, Info({}, {}, {}))
+    assert f.receivers["AC0G-ND"].radio_host is None and f.receivers["W2NAF"].radio_host is None
+    assert set(f.stations) == {"AC0G-ND", "W2NAF"} | {s.name for s in MAP} - {"AC0G-ND", "W2NAF"}
+    # A -status.local stem that is another reporting station's key names it, in any case.
+    f = assemble(MAP, {"X": host("X", "X1", [rx("W2NAF", "W2NAF-Status.LOCAL")]),
+                       "W2NAF": host("W2NAF", "W2NAF", [])}, Info({}, {}, {}))
+    assert f.receivers["W2NAF"].radio_host == "W2NAF" and f.receivers["W2NAF"].station == "X"

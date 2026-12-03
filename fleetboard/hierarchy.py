@@ -14,13 +14,12 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
-from .alias import alias
 from .info import GRID4, Info
 from .sources import HostReport, ReceiverRef
 from .stations import Station
 
 ROLES = ("station", "transporter", "radio host")
-_STATUS_NAME = re.compile(r"([a-z0-9][a-z0-9-]*)-status\.local", re.IGNORECASE)
+_STATUS_SUFFIX = "-status.local"
 
 
 @dataclass
@@ -56,18 +55,10 @@ def callsign_of(reporter_id: str) -> str:
     return re.split(r"[/-]", reporter_id, maxsplit=1)[0]
 
 
-def _machine(radiod_id: str, info: Info, alias_key: bytes) -> str:
-    """The station a radiod runs on: the hand-kept mapping, else the radiod
-    name less its -status.local, uppercased.  Any other radiod name (an
-    address, a plain .local host) becomes RADIO-<8 hex of a keyed HMAC>, so
-    no reach leaks into a public row."""
+def _stem(radiod_id: str) -> str:
+    """The radiod name less a trailing -status.local, lowercased."""
     rid = radiod_id.lower()
-    if rid in info.radio_host:
-        return info.radio_host[rid]
-    m = _STATUS_NAME.fullmatch(rid)
-    if m:
-        return m.group(1).upper()
-    return alias("RADIO", rid, alias_key)
+    return rid[:-len(_STATUS_SUFFIX)] if rid.endswith(_STATUS_SUFFIX) else rid
 
 
 def _reporter_ids(s: Station) -> tuple[str, ...]:
@@ -83,15 +74,27 @@ def _grid4(grids) -> str:
     return min(counts, key=lambda g: (-counts[g], g))
 
 
-def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info, *,
-             alias_key: bytes = b"") -> Fleet:
-    """alias_key: the private HMAC key for RADIO- aliases (alias.load_key); an
-    alias needed with an empty key raises ValueError."""
-    # A radiod "names another machine" when its machine is not the reporting station.
+def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) -> Fleet:
+    # Station keys merge ignoring case; the reporting station's spelling wins.
+    reporting = {k.lower(): k for k in hosts}
+
+    # Rule 4: a radiod names another machine only when the hand-kept mapping
+    # names one, or when its stem is another reporting station's key.  An
+    # empty radiod, the station's own stem, or any other stem (AB4EJ for
+    # AB4EJ-RX888, b4-100-rx888mk2) is the reporting station's own radiod.
+    # Every machine named here is a reporting key or a hand-kept name; no
+    # radiod address or .local name becomes a station.
     def host_for(ref: ReceiverRef, key: str) -> str | None:
-        if not ref.radiod_id:
+        rid = ref.radiod_id.lower()
+        if not rid:
             return None
-        m = _machine(ref.radiod_id, info, alias_key)
+        if rid in info.radio_host:
+            m = info.radio_host[rid]
+            m = reporting.get(m.lower(), m)
+        else:
+            m = reporting.get(_stem(rid))
+            if m is None:
+                return None
         return None if m.lower() == key.lower() else m
 
     # Rule 1-2: each map receiver, and the report that serves it.

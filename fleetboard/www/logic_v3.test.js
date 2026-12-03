@@ -161,3 +161,22 @@ test("two fleet alarms carry no stray prefix", () => {
   assert.ok(h.includes("one") && h.includes("two"));
   assert.ok(!h.includes("fleet :") && !h.includes("fleet "));
 });
+
+test("an empty grid4 or callsign reads not reported yet, escaped, in every view", () => {
+  const site = {callsign: "", grid4: "", operator_name: null, n_stations: 1, worst: "ok", rank: 1, built_at_utc: T};
+  const s = st({station: "X<1>", callsign: "", grid4: "", role: "station", feed: "drift", release: "v3.96",
+    version_state: "current", worst: "ok", rank: 1});
+  const head = L.renderSite({site, stations: [{station: s, alarms: [], receivers: []}]}, NOW, false);
+  assert.ok(head.includes("<h2>callsign not reported yet grid not reported yet</h2>"), head);
+  const lag = L.renderLag([s], NOW, false);
+  assert.ok(lag.includes("<td>callsign not reported yet grid not reported yet</td>"), lag);
+  assert.ok(lag.includes("X&lt;1&gt;") && !lag.includes("X<1>"));
+  const grid = L.renderGrid([site], false, [st({station: "Y", callsign: "", grid4: "", worst: "ok"})]);
+  assert.ok(grid.includes("<h2>grid not reported yet</h2>"), grid);
+  assert.ok(grid.includes("callsign not reported yet grid not reported yet &mdash;"), grid);
+  const lost = L.renderGrid([], false, [st({station: "Y", callsign: "", grid4: "", worst: "ok"})]);
+  assert.ok(lost.includes("Y (callsign not reported yet grid not reported yet)"), lost);
+  // A reported pair is shown as it is, escaped.
+  const odd = L.renderLag([st({station: "Z", callsign: "A<B", grid4: "EM38", release: "v3.96"})], NOW, false);
+  assert.ok(odd.includes("<td>A&lt;B EM38</td>"), odd);
+});

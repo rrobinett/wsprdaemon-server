@@ -238,10 +238,14 @@ def cmd_run(a):
     names, schemas, rc = tuple(board.SCHEMAS), dict(board.SCHEMAS), 0
     try:
         key = alias.load_key()
-        fleet = hierarchy.assemble(stations, acts_raw.hosts, read_info(client), alias_key=key)
+        fleet = hierarchy.assemble(stations, acts_raw.hosts, read_info(client))
         v3 = board_v3.build_v3(fleet, tables["fleet_board"], live, now, built_at, latest,
                                alias_key=key)
-        daily = [[now.date()] + [r[c] for c in DAILY_COLS[1:-1]] + [now]
+        # The private snapshot keeps the raw station key, not its public alias:
+        # a station's history must not change name when the alias key does.
+        raw = {board_v3._public_name(k, key): k for k in fleet.stations}
+        daily = [[now.date(), raw.get(r["station"], r["station"])]
+                 + [r[c] for c in DAILY_COLS[2:-1]] + [now]
                  for r in v3["fleet_station"]]
         if daily:
             _insert(client, "fleet.station_daily", daily, DAILY_COLS)

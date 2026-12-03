@@ -39,3 +39,15 @@ def test_load_key_reads_env_path(tmp_path, monkeypatch):
     monkeypatch.setenv(KEY_FILE_ENV, str(p))
     k = load_key()
     assert p.exists() and load_key() == k
+
+
+def test_load_key_refuses_a_short_key(tmp_path):
+    p = tmp_path / "short"
+    p.write_bytes(b"x" * 15)
+    with pytest.raises(ValueError):
+        load_key(p)
+    p.write_bytes(b"x" * 16)
+    assert load_key(p) == b"x" * 16
+    p.write_bytes(b"")
+    with pytest.raises(ValueError):
+        load_key(p)
