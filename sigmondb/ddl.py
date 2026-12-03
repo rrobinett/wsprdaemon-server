@@ -274,6 +274,24 @@ _SPEC = {
         order="chirp_id, at, to_state, actor",
         bulk=False,
     ),
+    # The view from here, plan 2: VOACAP and P.533 per station, month, hour, kind, band and
+    # bin (sigmondb/reach_predict_job.py).  Private; a refill replaces a key, the latest
+    # built_at_utc wins.  luf_mhz stays null (neither program gives one per path).  params:
+    # JSON of the kind's power and required SNR, the antenna, the program and the reference
+    # set the run used.  Written by view-from-here-predict, never by `load`.
+    "reach_prediction_monthly": dict(
+        cols=[
+            ("month", "Date"), ("station", "String"), ("model", LC), ("kind", LC),
+            ("utc_hour", "UInt8"), ("band", "UInt8"), ("bearing_bin", "UInt8"),
+            ("dist_bin", "UInt8"), ("muf_mhz", NF32), ("reliability", NF32),
+            ("luf_mhz", NF32), ("ssn", "UInt16"), ("params", "String"),
+            ("built_at_utc", "DateTime"),
+        ],
+        part="toYYYYMM(month)",
+        order="month, station, model, kind, utc_hour, band, bearing_bin, dist_bin",
+        engine="ReplacingMergeTree(built_at_utc)",
+        bulk=False,
+    ),
 }
 
 

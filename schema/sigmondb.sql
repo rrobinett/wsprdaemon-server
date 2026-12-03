@@ -426,6 +426,28 @@ ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(at)
 ORDER BY (chirp_id, at, to_state, actor);
 
+CREATE TABLE IF NOT EXISTS sigmondb.reach_prediction_monthly
+(
+    `month` Date CODEC(ZSTD(3)),
+    `station` String CODEC(ZSTD(3)),
+    `model` LowCardinality(String) CODEC(ZSTD(3)),
+    `kind` LowCardinality(String) CODEC(ZSTD(3)),
+    `utc_hour` UInt8 CODEC(ZSTD(3)),
+    `band` UInt8 CODEC(ZSTD(3)),
+    `bearing_bin` UInt8 CODEC(ZSTD(3)),
+    `dist_bin` UInt8 CODEC(ZSTD(3)),
+    `muf_mhz` Nullable(Float32) CODEC(ZSTD(3)),
+    `reliability` Nullable(Float32) CODEC(ZSTD(3)),
+    `luf_mhz` Nullable(Float32) CODEC(ZSTD(3)),
+    `ssn` UInt16 CODEC(ZSTD(3)),
+    `params` String CODEC(ZSTD(3)),
+    `built_at_utc` DateTime CODEC(Delta(4), ZSTD(3)),
+    `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
+)
+ENGINE = ReplacingMergeTree(built_at_utc)
+PARTITION BY toYYYYMM(month)
+ORDER BY (month, station, model, kind, utc_hour, band, bearing_bin, dist_bin);
+
 CREATE TABLE IF NOT EXISTS sigmondb.set_aside
 (
     `scope` LowCardinality(String) CODEC(ZSTD(3)),

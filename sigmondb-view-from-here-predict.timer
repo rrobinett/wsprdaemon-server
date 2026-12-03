@@ -1,0 +1,10 @@
+[Unit]
+Description=Fill the view from here's monthly VOACAP and P.533 cache, daily at 02:10 UTC
+
+[Timer]
+OnCalendar=*-*-* 02:10:00 UTC
+Persistent=true
+Unit=sigmondb-view-from-here-predict.service
+
+[Install]
+WantedBy=timers.target

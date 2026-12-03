@@ -1,0 +1,33 @@
+[Unit]
+Description=Monthly VOACAP and P.533 per SigMonD station (the view from here), into the private sigmondb.reach_prediction_monthly
+# Fills only the (station, model) sets the month lacks: the current month, and from the 25th
+# the next.  It starts no program run between :20 and :45 past an hour, when the hourly jobs
+# run, and runs at most REACH_PREDICT_WORKERS (default 4) programs at once.
+After=clickhouse-server.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# The programs and their work directories: sigmondb/reach_predict_job.py (ProgramRunner) names
+# the variables; every default lies under /home/wsprdaemon/reach-models.
+Environment=REACH_PREDICT_WORKERS=4
+# Writes with /etc/wsprdaemon/clickhouse.conf (root:wsprdaemon, mode 640).  The sunspot number
+# comes from NOAA SWPC over HTTPS.
+ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb view-from-here-predict
+TimeoutStartSec=12h
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# The run lock lives in ~/.local/state/sigmondb (cli.chirp_state_lock_dir); the workers' run
+# directories in ~/reach-models/work/predict (create it before the first run).
+ReadWritePaths=/home/wsprdaemon/.local/state/sigmondb /home/wsprdaemon/reach-models/work/predict
+Nice=10
+CPUWeight=idle
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-view-from-here-predict

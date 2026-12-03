@@ -886,6 +886,43 @@ def cmd_view_from_here(a):
     return 0
 
 
+# One prediction run at a time: two would share the workers' run directories.
+VIEW_FROM_HERE_PREDICT_LOCK_NAME = "view-from-here-predict.lock"
+
+
+def cmd_view_from_here_predict(a):
+    """VOACAP and P.533 per SigMonD station, month, hour, kind, band and bin into the private
+    sigmondb.reach_prediction_monthly (sigmondb/reach_predict_job.py), for the (station, model)
+    sets the month still lacks.  Exit 1 when a set is still missing afterwards (or the lock
+    cannot be taken safely), 0 with one line when another run holds the lock."""
+    import os
+    from sigmondb import reach_predict_job
+    try:
+        lock = _try_lock(chirp_state_lock_dir(), VIEW_FROM_HERE_PREDICT_LOCK_NAME)
+    except LockRefused as e:
+        if "another run holds" in str(e):
+            print("view-from-here-predict: %s; this run skipped" % e, flush=True)
+            return 0
+        print("view-from-here-predict: %s; nothing written" % e, file=sys.stderr)
+        return 1
+    try:
+        client = connect(a.conf)
+        if not a.dry_run:
+            ddl.ensure_schema(client)
+        fails = reach_predict_job.run(client, month=a.month, station=a.station,
+                                      dry_run=a.dry_run, out=lambda s: print(s, flush=True))
+    except ValueError as e:
+        print("view-from-here-predict: %s" % e, file=sys.stderr)
+        return 2
+    finally:
+        os.close(lock)
+    if fails:
+        print("view-from-here-predict: %d set(s) still missing: %s" % (len(fails), "; ".join(
+            "%s %s %s" % f for f in fails)), file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_export(a):
     """Write the daily Parquet files of sigmondb_public (sigmondb/export.py).  Reads as the
     read-only account the public endpoint uses; no password.  Exit 1 when any file failed."""
@@ -1142,6 +1179,15 @@ def _utc_day(text):
         raise argparse.ArgumentTypeError("want a UTC day YYYY-MM-DD, got %r" % text) from None
 
 
+def _utc_month(text):
+    """argparse type: a UTC month YYYY-MM, kept as text."""
+    try:
+        datetime.strptime(text, "%Y-%m")
+    except ValueError:
+        raise argparse.ArgumentTypeError("want a month YYYY-MM, got %r" % text) from None
+    return text
+
+
 def _utc_hour(text):
     """argparse type: a UTC hour, 0-23."""
     try:
@@ -1366,6 +1412,18 @@ def build_parser():
                    help="read and compute every hour; write nothing; one line per "
                         "station-hour (counts only)")
     s.set_defaults(fn=cmd_view_from_here)
+    s = sub.add_parser("view-from-here-predict",
+                       help="monthly VOACAP and P.533 per SigMonD station: the private "
+                            "sigmondb.reach_prediction_monthly, the (station, model) sets "
+                            "the month still lacks")
+    s.add_argument("--conf", default=DEFAULT_CONF, help="this host's ClickHouse credentials")
+    s.add_argument("--month", type=_utc_month, metavar="YYYY-MM",
+                   help="this month only (default: the current month, and from the 25th "
+                        "the next)")
+    s.add_argument("--station", help="this station only (its name in the roster)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="list the missing (station, model) sets; run and write nothing")
+    s.set_defaults(fn=cmd_view_from_here_predict)
     s = sub.add_parser("export",
                        help="write one Parquet file per sigmondb_public table per UTC day, "
                             "and index.json (sigmondb/export.py)")
