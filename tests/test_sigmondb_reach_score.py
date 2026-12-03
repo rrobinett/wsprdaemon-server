@@ -193,6 +193,7 @@ class ScoreCh:
     evidence = ""
     iri = ""
     models = ""
+    monthly = True     # sigmondb_public.reach_prediction_monthly exists
 
     def __init__(self, base, user, password, timeout=0, urlopen=None):
         self.base = base
@@ -202,12 +203,17 @@ class ScoreCh:
 
     def run(self, sql, data=None):
         ScoreCh.log.append((self.base, sql))
+        if sql == "EXISTS TABLE sigmondb_public.reach_prediction_monthly":
+            return "1\n" if ScoreCh.monthly else "0\n"
         if sql.startswith("EXISTS"):
             return "1\n"
         if "reach:score_have" in sql:
             return "".join("%s\n" % d for d in ScoreCh.have.get(self.base, ()))
-        if "reach:score_evidence" in sql:
-            return ScoreCh.evidence
+        if "reach:score_evidence" in sql:     # the day's evidence: the fixture's, moved to it
+            import re
+            shift = int(re.search(r"hour_utc >= toDateTime\((\d+)\)", sql).group(1)) - DAY
+            return "".join("%d\t%s\n" % (int(ln.split("\t", 1)[0]) + shift, ln.split("\t", 1)[1])
+                           for ln in ScoreCh.evidence.splitlines() if ln)
         if "reach:score_iri" in sql:
             return ScoreCh.iri
         if "reach:score_model" in sql:
@@ -220,8 +226,9 @@ def score_fake(monkeypatch):
     ScoreCh.log, ScoreCh.have = [], {}
     ScoreCh.evidence = "%d\tT1\twspr\t14\t0\t5\t1\t0\n%d\tT1\twspr\t14\t0\t5\t0\t1\n" % (
         DAY + H, DAY + 2 * H)
-    ScoreCh.models = ("%d\tT1\tvoacap\twspr\t14\t0\t5\t1\n"
-                      "%d\tT1\tvoacap\twspr\t14\t0\t5\t1\n") % (DAY + H, DAY + 2 * H)
+    # reach_prediction_monthly rows: station, model, kind, band, utc_hour, bins, open
+    ScoreCh.models = "T1\tvoacap\twspr\t14\t1\t0\t5\t1\nT1\tvoacap\twspr\t14\t2\t0\t5\t1\n"
+    ScoreCh.monthly = True
     ScoreCh.iri = "%d\tT1\t0\t5\t20.0\n" % (DAY + H)
     monkeypatch.setattr(publish, "ChHttp", ScoreCh)
     written = []
@@ -275,21 +282,61 @@ def test_model_reads_take_only_the_rows_score_day_uses(score_fake):
     assert "model = 'iri'" in q_iri
     assert ("(station, hour_utc, bearing_bin, dist_bin) IN (SELECT station, hour_utc, "
             "bearing_bin, dist_bin FROM sigmondb_public.reach_evidence_hourly WHERE") in q_iri
+    # VOACAP and P.533 from the public monthly table, by the day's month and each hour's UTC
+    # hour, narrowed to the evidence's own bin-hours, band and kind
+    assert "FROM sigmondb_public.reach_prediction_monthly WHERE month = toDate('2026-12-01')" \
+        in q_mod
     assert "model IN ('voacap', 'p533')" in q_mod
-    assert ("(station, hour_utc, bearing_bin, dist_bin, band, kind) IN (SELECT station, "
-            "hour_utc, bearing_bin, dist_bin, band, source FROM "
+    assert ("(station, utc_hour, bearing_bin, dist_bin, band, kind) IN (SELECT station, "
+            "toHour(hour_utc), bearing_bin, dist_bin, band, source FROM "
             "sigmondb_public.reach_evidence_hourly WHERE") in q_mod
+    assert "reach_model_hourly" not in q_mod and "FINAL" not in q_mod
     for q in (q_iri, q_mod):
         assert "(heard_scored > 0 OR missed_scored > 0)" in q
         assert "source IN ('wspr', 'psk', 'hfdl')" in q
     assert "SELECT toUInt32(hour_utc), station, bearing_bin, dist_bin, muf_mhz FROM" in q_iri
-    assert ("SELECT toUInt32(hour_utc), station, model, kind, band, bearing_bin, dist_bin, "
-            "open FROM") in q_mod
+    assert ("SELECT station, model, kind, band, utc_hour, bearing_bin, dist_bin, open "
+            "FROM") in q_mod
     assert len(ev_rows) == 2
     assert models[0] == {"hour_utc": DAY + H, "station": "T1", "model": "iri", "kind": "any",
                          "band": 0, "bearing_bin": 0, "dist_bin": 5, "muf_mhz": 20.0,
                          "open": None}
+    assert models[1] == {"hour_utc": DAY + H, "station": "T1", "model": "voacap",
+                         "kind": "wspr", "band": 14, "bearing_bin": 0, "dist_bin": 5,
+                         "muf_mhz": None, "open": 1}
+    assert [m["hour_utc"] for m in models[1:]] == [DAY + H, DAY + 2 * H]
     assert [m["open"] for m in models[1:]] == [1, 1]
+
+
+def test_no_monthly_table_yet_is_no_model_not_a_failure(score_fake):
+    """M6: before view-from-here-predict first publishes, the scorer finds no monthly table:
+    VOACAP and P.533 score no_model, nothing fails, and the table is never queried."""
+    ScoreCh.monthly = False
+    lines = []
+    now = DAY + 86400 + 6 * H + 40 * 60
+    assert rj.run(object(), ["h1"], "u", "p", now=now, out=lines.append, roster=[STN]) == []
+    assert not [s for _, s in ScoreCh.log if "reach:score_model" in s]
+    rows = [w for w in score_fake if w[1] == rs.SCORE_TABLE][0][4]
+    assert counts(one(rows)) == (0, 0, 0, 0, 2, 2)
+    assert not [ln for ln in lines if "FAILED" in ln]
+
+
+def test_rescoring_past_days_of_a_filled_month_scores_voacap_and_p533(score_fake):
+    """C1.6: the monthly rows serve every day of their month, so a rescore of past days meets
+    VOACAP and P.533 as the first scoring did; the hour of each day comes from utc_hour."""
+    ScoreCh.models += "T1\tp533\twspr\t14\t1\t0\t5\t0\nT1\tp533\twspr\t14\t2\t0\t5\t\\N\n"
+    now = DAY + 10 * 86400 + 7 * H       # 2026-12-11: rescore 12-01 and 12-02
+    assert rj.run(object(), ["h1"], "u", "p", now=now, out=lambda s: None, roster=[STN],
+                  rescore_since=DAY) == []
+    sc = [w for w in score_fake if w[1] == rs.SCORE_TABLE]
+    assert [w[2] for w in sc][:2] == [[DAY], [DAY + 86400]]
+    for w in sc[:2]:
+        rows = w[4]
+        assert counts(one(rows)) == (1, 0, 1, 0, 2, 0)                 # voacap: open both
+        assert counts(one(rows, model="p533")) == (0, 1, 0, 0, 2, 1)   # closed; then null
+    q = [s for _, s in ScoreCh.log if "reach:score_model" in s]
+    assert "month = toDate('2026-12-01')" in q[0]
+    assert "hour_utc >= toDateTime(%d)" % (DAY + 86400) in q[1]
 
 
 def test_rescoring_a_day_without_scored_evidence_drops_its_rows(score_fake):
@@ -335,18 +382,6 @@ def test_cli_rescore_needs_since(monkeypatch, capsys):
         monkeypatch.setenv(k, v)
     assert cli.main(["view-from-here", "--rescore"]) == 2
     assert "--since" in capsys.readouterr().err
-
-
-def test_cached_rows_quote_station_names():
-    class Src:
-        sql = []
-
-        def run(self, sql):
-            Src.sql.append(sql)
-            return ""
-    rj.cached_model_rows(Src(), [rj.reach.Station("O'B", "EN34aa", 44.5, -93.0, "", "", ())],
-                         DAY)
-    assert "'O\\'B'" in Src.sql[0]
 
 
 def test_export_takes_the_scorecard_by_its_date_column():

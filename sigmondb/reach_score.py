@@ -62,8 +62,9 @@ def _day_iso(t):
 def score_day(evidence, models, bands):
     """The reach_score_daily rows (without built_at_utc) for the evidence and model rows given.
     evidence: reach_evidence_hourly rows (hour_utc, station, source, band, bearing_bin,
-    dist_bin, heard_scored, missed_scored).  models: reach_model_hourly rows (hour_utc,
-    station, model, kind, band, bearing_bin, dist_bin, muf_mhz, open).  bands: {band id:
+    dist_bin, heard_scored, missed_scored).  models: model rows (hour_utc, station, model,
+    kind, band, bearing_bin, dist_bin, muf_mhz, open): IRI's from reach_model_hourly, VOACAP's
+    and P.533's from reach_prediction_monthly with hour_utc set from the day and utc_hour.  bands: {band id:
     centre MHz}; evidence on any other band stays out.  `day` is the UTC day of each row's
     hour, as YYYY-MM-DD."""
     iri, kinded = {}, {}

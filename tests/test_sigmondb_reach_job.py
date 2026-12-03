@@ -215,67 +215,22 @@ def test_a_failed_source_read_leaves_its_day_unwritten_and_the_other_day_writes(
     assert fake.log.count("replace_days reach_model_hourly %d" % (5 * 2304)) == 1
 
 
-class CacheSrc:
-    """A source that serves reach_prediction_monthly rows (TSV) and records its queries."""
-
-    def __init__(self, rows=(), fail=False):
-        self.rows = rows
-        self.fail = fail
-        self.sql = []
-
-    def scrub(self, t):
-        return t
-
-    def run(self, sql):
-        self.sql.append(sql)
-        if self.fail:
-            raise RuntimeError("cache down")
-        return "".join("\t".join(str(x) for x in r) + "\n" for r in self.rows)
-
-
-def test_cached_rows_take_the_hours_utc_hour():
-    src = CacheSrc([("T1", "voacap", "wspr", 14, 3, 7, 21.5, 0.8, "\\N"),
-                    ("T1", "p533", "hfdl", 108, 4, 9, "\\N", "\\N", "\\N")])
-    hour = DAY + 3 * H
-    rows = rj.cached_model_rows(src, [STN], hour)
-    q = src.sql[0]
-    assert "reach_prediction_monthly FINAL" in q and "'2026-12-01'" in q
-    assert "utc_hour = 3" in q and "'T1'" in q
-    from sigmondb import reach_model
-    assert set(rows[0]) == set(reach_model.MODEL_COLUMNS)
-    assert rows[0] == {"station": "T1", "model": "voacap", "kind": "wspr", "band": 14,
-                       "bearing_bin": 3, "dist_bin": 7, "muf_mhz": 21.5, "open": 1,
-                       "reliability": 0.8, "luf_mhz": None}
-    assert rows[1]["kind"] == "hfdl" and rows[1]["model"] == "p533"
-
-
-def test_open_follows_the_threshold():
-    src = CacheSrc([("T1", "voacap", "wspr", 14, 0, 0, 10.0, 0.5, "\\N"),
-                    ("T1", "voacap", "wspr", 14, 0, 1, 10.0, 0.49, "\\N"),
-                    ("T1", "voacap", "wspr", 14, 0, 2, "\\N", "\\N", "\\N")])
-    rows = rj.cached_model_rows(src, [STN], DAY)
-    assert [r["open"] for r in rows] == [1, 0, None]
-    assert rows[2]["reliability"] is None
-
-
-def test_no_cache_means_no_rows(fake):
-    src = CacheSrc([])
-    assert rj.cached_model_rows(src, [STN], DAY) == []
+def test_the_hourly_job_writes_iri_only_and_never_reads_the_monthly_cache(fake):
+    """VOACAP and P.533 live in sigmondb_public.reach_prediction_monthly (published by
+    view-from-here-predict); reach_model_hourly holds IRI and IRI corrected only."""
     fake.model_hours = (DAY + 3 * H,)
-    lines = []
-    assert rj.run(src, ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN]) == []
-    assert "replace_days reach_model_hourly %d" % (2 * 36 * 32) in fake.log   # IRI still writes
 
+    class Src:
+        sql = []
 
-def test_cached_rows_join_the_hours_model_rows_and_a_failed_read_is_logged_once(fake):
-    fake.model_hours = (DAY + 3 * H,)
-    row = ("T1", "voacap", "wspr", 14, 3, 7, 21.5, 0.8, "\\N")
+        def scrub(self, t):
+            return t
+
+        def run(self, sql):
+            Src.sql.append(sql)
+            return ""
     lines = []
-    rj.run(CacheSrc([row]), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
-    # 6 hours (23-04) each get the one cached row; hour 03 also has IRI's rows
-    assert "replace_days reach_model_hourly %d" % (2 * 36 * 32 + 5) in fake.log
-    fake.log.clear()
-    lines = []
-    rj.run(CacheSrc(fail=True), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN])
-    assert len([ln for ln in lines if "reach_prediction_monthly" in ln]) == 1
-    assert "replace_days reach_model_hourly %d" % (2 * 36 * 32) in fake.log
+    assert rj.run(Src(), ["h1"], "u", "p", now=NOW, out=lines.append, roster=[STN]) == []
+    assert "replace_days reach_model_hourly %d" % (2 * 36 * 32) in fake.log   # IRI, 2 models
+    assert not [q for q in Src.sql + FakeCh.log if "reach_prediction_monthly" in q]
+    assert not hasattr(rj, "cached_model_rows")

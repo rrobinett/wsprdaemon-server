@@ -6,9 +6,9 @@ sigmondb_public on every host in CH_PUB_HOSTS:
   reach_evidence_hourly  what the station heard and provably missed, binned by bearing and
                          distance (reach_evidence.EVIDENCE_COLUMNS), from WSPR, FT8/FT4 and HFDL.
   reach_model_hourly     IRI's MUF over the same bins, plain and corrected by the cells' floors
-                         and ceilings, plus the hour's VOACAP and P.533 rows copied from the
-                         monthly cache reach_prediction_monthly (reach_model.MODEL_COLUMNS).
-                         A cache read that fails is logged once and counts as no cache.
+                         and ceilings (reach_model.MODEL_COLUMNS).  VOACAP and P.533 never
+                         go here: view-from-here-predict publishes them once a month to
+                         sigmondb_public.reach_prediction_monthly, read by month and UTC hour.
   reach_stations         the roster, replaced whole each run.
 
 The spots come from wd30's own ClickHouse (iono_cells.SourceCh, admin credentials from --conf).
@@ -34,7 +34,8 @@ every public host whether reach_score_daily holds yesterday (UTC).  The first ru
 SCORE_FROM_H (06:00 UTC) finds it absent on some host and scores it: the 03 UTC run rebuilds
 yesterday whole and late uploads land until the 05 UTC run, so by 06:00 yesterday's evidence no
 longer changes.  It reads yesterday's scored evidence and the model rows those bin-hours meet
-(read_score_day) from the first host that answers, and writes the day whole to every host
+(read_score_day: IRI from reach_model_hourly, VOACAP and P.533 from reach_prediction_monthly
+by month and UTC hour) from the first host that answers, and writes the day whole to every host
 (replace_days by day), with one line.  Later runs find it present and do nothing.  A run with
 any failure scores nothing and says so; the next run finds the day still absent and tries
 again.  A day with no scored evidence writes no rows: its partition is dropped, so a rescore
@@ -46,12 +47,13 @@ import time
 
 from sigmondb import iono_cells as ic
 from sigmondb import publish
-from sigmondb import ddl, reach, reach_evidence as ev, reach_model as rm
+from sigmondb import reach, reach_evidence as ev, reach_model as rm
 from sigmondb import reach_score as rs
-from sigmondb.reach_predict import BAND_FREQ_MHZ, OPEN_RELIABILITY
+from sigmondb.reach_predict import BAND_FREQ_MHZ
 
 EVIDENCE_TABLE = "reach_evidence_hourly"
 MODEL_TABLE = "reach_model_hourly"
+PREDICTION_TABLE = "reach_prediction_monthly"     # view-from-here-predict publishes it
 STATIONS_TABLE = "reach_stations"
 DATABASE = publish.DATABASE
 STATIONS_SCHEMA = [
@@ -169,31 +171,6 @@ def model_rows_for_hour(roster, grid, cell_rows, hour, built_at):
     return out
 
 
-def cached_model_rows(ch, roster, hour):
-    """The VOACAP and P.533 rows of the hour's UTC month and UTC hour, from the monthly
-    prediction cache (reach_prediction_monthly, read FINAL so a refilled set never doubles),
-    in reach_model.MODEL_COLUMNS order.  `kind` is the cache's source name.  `open` is 1 at
-    reliability >= OPEN_RELIABILITY, else 0, and None when reliability is None: missing is
-    never closed.  An hour of a month without cache gives []; a failed read raises."""
-    t = time.gmtime(int(hour))
-    names = ", ".join(ev._q(s.station) for s in roster)
-    text = ch.run("/* reach:cache */ SELECT station, model, kind, band, bearing_bin, dist_bin, "
-                  "muf_mhz, reliability, luf_mhz FROM %s.reach_prediction_monthly FINAL "
-                  "WHERE month = '%04d-%02d-01' AND utc_hour = %d AND station IN (%s) "
-                  "FORMAT TSV" % (ddl.DATABASE, t.tm_year, t.tm_mon, t.tm_hour, names))
-    rows = []
-    for line in text.splitlines():
-        f = line.split("\t")
-        if len(f) != 9:
-            continue
-        rel = _num(f[7])
-        rows.append({"station": f[0], "model": f[1], "kind": f[2], "band": int(f[3]),
-                     "bearing_bin": int(f[4]), "dist_bin": int(f[5]), "muf_mhz": _num(f[6]),
-                     "open": None if rel is None else int(rel >= OPEN_RELIABILITY),
-                     "reliability": rel, "luf_mhz": _num(f[8])})
-    return rows
-
-
 _SCORE_SOURCES = ", ".join("'%s'" % s for s in rs.SCORED_SOURCES)
 
 
@@ -209,9 +186,13 @@ SCORE_FROM_H = 6
 def read_score_day(ch, day):
     """(evidence, models) of the UTC day starting at unix `day`, from one public host: the
     scored evidence rows (heard_scored or missed_scored above 0, sources reach_score scores),
-    and only the model rows score_day uses: IRI's at the evidence's (station, hour, bearing
-    bin, distance bin), and VOACAP's and P.533's at the same bin-hour on the evidence's own
-    band with kind equal to its source."""
+    and only the model rows score_day uses: IRI's from reach_model_hourly at the evidence's
+    (station, hour, bearing bin, distance bin), and VOACAP's and P.533's from the monthly
+    reach_prediction_monthly at the day's month and each evidence hour's UTC hour, same bins,
+    on the evidence's own band with kind equal to its source; each such row comes back with
+    hour_utc = day + utc_hour.  That table holds one row per key (view-from-here-predict
+    replaces a month whole), so no FINAL.  Without the table (not yet published) VOACAP and
+    P.533 give no rows: no_model, and no failure."""
     text = ch.run("/* reach:score_evidence */ SELECT toUInt32(hour_utc), station, source, band, "
                   "bearing_bin, dist_bin, heard_scored, missed_scored FROM %s.%s WHERE %s "
                   "FORMAT TSV" % (DATABASE, EVIDENCE_TABLE, _score_where(day)))
@@ -240,18 +221,22 @@ def read_score_day(ch, day):
             models.append({"hour_utc": int(f[0]), "station": f[1], "model": "iri",
                            "kind": "any", "band": 0, "bearing_bin": int(f[2]),
                            "dist_bin": int(f[3]), "muf_mhz": _num(f[4]), "open": None})
+    if ch.run("EXISTS TABLE %s.%s" % (DATABASE, PREDICTION_TABLE)).strip() != "1":
+        return evidence, models          # not published yet: VOACAP and P.533 score no_model
+    month = time.strftime("%Y-%m-01", time.gmtime(int(day)))
     text = ch.run(
-        "/* reach:score_model */ SELECT toUInt32(hour_utc), station, model, kind, band, "
-        "bearing_bin, dist_bin, open FROM %s.%s WHERE %s AND model IN ('voacap', 'p533') AND "
-        "(station, hour_utc, bearing_bin, dist_bin, band, kind) IN (SELECT station, hour_utc, "
-        "bearing_bin, dist_bin, band, source FROM %s.%s WHERE %s) FORMAT TSV" % (
-            DATABASE, MODEL_TABLE, window, DATABASE, EVIDENCE_TABLE, _score_where(day)))
+        "/* reach:score_model */ SELECT station, model, kind, band, utc_hour, bearing_bin, "
+        "dist_bin, open FROM %s.%s WHERE month = toDate('%s') AND model IN ('voacap', 'p533') "
+        "AND (station, utc_hour, bearing_bin, dist_bin, band, kind) IN (SELECT station, "
+        "toHour(hour_utc), bearing_bin, dist_bin, band, source FROM %s.%s WHERE %s) "
+        "FORMAT TSV" % (DATABASE, PREDICTION_TABLE, month, DATABASE, EVIDENCE_TABLE,
+                        _score_where(day)))
     for line in text.splitlines():
         f = line.split("\t")
         if len(f) == 8:
-            models.append({"hour_utc": int(f[0]), "station": f[1], "model": f[2],
-                           "kind": f[3], "band": int(f[4]), "bearing_bin": int(f[5]),
-                           "dist_bin": int(f[6]), "muf_mhz": None,
+            models.append({"hour_utc": int(day) + 3600 * int(f[4]), "station": f[0],
+                           "model": f[1], "kind": f[2], "band": int(f[3]),
+                           "bearing_bin": int(f[5]), "dist_bin": int(f[6]), "muf_mhz": None,
                            "open": None if _num(f[7]) is None else int(f[7])})
     return evidence, models
 
@@ -387,23 +372,6 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
         out("IRI read FAILED on every host: %s not written, its stored rows stay" % MODEL_TABLE)
         fails.append(("source", "iono_model_hourly", "no public host answered"))
     seen_lines = set()
-    cache_failed = []
-
-    def cache_rows(h):
-        """The hour's cached VOACAP and P.533 rows; a failed read counts as no cache, said once."""
-        try:
-            rows = cached_model_rows(src, roster, h)
-        except Exception as e:
-            if not cache_failed:
-                cache_failed.append(1)
-                scrub = getattr(src, "scrub", str)
-                out("reach_prediction_monthly: read FAILED, no VOACAP/P.533 rows where it "
-                    "fails: %s" % scrub("%s: %s" % (type(e).__name__, e)))
-            return []
-        for r in rows:
-            r["hour_utc"] = int(h)
-            r["built_at_utc"] = int(built_at)
-        return rows
 
     def ev_out(line):     # "<station> has no <field>" repeats every hour: once per run
         if line not in seen_lines:
@@ -433,11 +401,8 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
                                           built_at)
                 if iri_ok and not any(mod.values()):
                     out("no IRI for %s" % _stamp(h))
-                cached = {}
-                for r in cache_rows(h):
-                    cached.setdefault(r["station"], []).append(r)
                 for s in roster:
-                    e, m = by_st.get(s.station, []), mod[s.station] + cached.get(s.station, [])
+                    e, m = by_st.get(s.station, []), mod[s.station]
                     if dry_run:
                         out("%s %s: %d evidence rows (%d heard, %d missed), %d model rows" % (
                             _stamp(h), s.station, len(e), sum(r["heard"] for r in e),
