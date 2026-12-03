@@ -48,7 +48,7 @@ def _check_row(r) -> str | None:
         for k in ("callsign", "operator_name"):
             if _text(r, k) is None:
                 return "%s must be a non-empty string" % k
-        if not isinstance(r["grid4"], str) or not GRID4.match(r["grid4"]):
+        if not isinstance(r["grid4"], str) or not GRID4.fullmatch(r["grid4"]):
             return "grid4 must be four characters like EM38"
     elif kind == "station":
         for k in ("station", "display_name"):
@@ -59,7 +59,7 @@ def _check_row(r) -> str | None:
             return "station must be a non-empty string"
         v = r["radiods"]
         if (not isinstance(v, list) or not v
-                or any(not isinstance(x, str) or not RADIOD.match(x) for x in v)):
+                or any(not isinstance(x, str) or not RADIOD.fullmatch(x) for x in v)):
             return "radiods must be a non-empty list of local radiod names (NAME-status.local)"
     return None
 

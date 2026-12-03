@@ -58,3 +58,16 @@ def test_load_info_later_rows_win():
         {"kind": "station", "station": "S", "display_name": "one"},
         {"kind": "station", "station": "S", "display_name": "two"}])
     assert info.display == {"S": "two"}
+
+
+def test_info_refuses_trailing_newline_non_dict_and_missing_kind():
+    with pytest.raises(ValueError, match="grid4"):
+        parse_info_lines(['{"kind": "site", "callsign": "AC0G", "grid4": "EM38\\n", '
+                          '"operator_name": "M"}'])
+    with pytest.raises(ValueError, match="radiods"):
+        parse_info_lines(['{"kind": "radio_host", "station": "AC0G-B1", '
+                          '"radiods": ["ac0g-b1-a-status.local\\n"]}'])
+    with pytest.raises(ValueError, match="line 1: not a JSON object"):
+        parse_info_lines(['[]'])
+    with pytest.raises(ValueError, match="line 1: unknown kind"):
+        parse_info_lines(['{"station": "X"}'])
