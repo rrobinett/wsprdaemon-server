@@ -250,3 +250,16 @@ def test_parse_iturhfprop_nulls_a_short_row():
     assert got[14].snr_med_db == 57.44
     blank = text.replace(row7, row7.replace("  16.18,", "   nan?,"))  # DlSN unreadable
     assert parse_iturhfprop(blank)[7] == NULL
+
+
+@pytest.mark.parametrize("field", ["nan", "-nan", "NaN", "inf", "-inf", "Infinity", " nan "])
+def test_a_non_finite_number_reads_as_missing(field):
+    """A NaN or infinite field must never reach reliability(): NaN compares false with 0, so
+    it would come out 0.0, a firm "closed".  Missing is never closed."""
+    from sigmondb import reach_predict as rp
+    assert rp._num(field) is None
+    text = P533_OUT.read_text()
+    row7 = next(ln for ln in text.splitlines() if ",    7.150," in ln)
+    nan = text.replace(row7, row7.replace("  16.18,", "%7s," % field.strip()))   # DlSN
+    got = parse_iturhfprop(nan)
+    assert got[7] == NULL and got[14].snr_med_db == 57.44

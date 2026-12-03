@@ -209,10 +209,13 @@ def _ll(m, i):
 
 
 def _num(field):
+    """A number, or None for anything else: a blank, text, and NaN or infinity too (a NaN
+    margin would read as reliability 0, a firm "closed"; missing is never closed)."""
     try:
-        return float(field)
+        x = float(field)
     except ValueError:
         return None
+    return x if math.isfinite(x) else None
 
 
 def _complete(muf, snr_med, snr_lo, snr_hi):
