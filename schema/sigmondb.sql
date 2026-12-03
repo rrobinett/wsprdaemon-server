@@ -446,7 +446,8 @@ CREATE TABLE IF NOT EXISTS sigmondb.reach_prediction_monthly
 )
 ENGINE = ReplacingMergeTree(built_at_utc)
 PARTITION BY toYYYYMM(month)
-ORDER BY (month, station, model, kind, utc_hour, band, bearing_bin, dist_bin);
+ORDER BY (month, station, model, kind, utc_hour, band, bearing_bin, dist_bin)
+TTL month + INTERVAL 13 MONTH;
 
 CREATE TABLE IF NOT EXISTS sigmondb.set_aside
 (

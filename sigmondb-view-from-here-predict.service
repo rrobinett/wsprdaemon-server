@@ -1,8 +1,9 @@
 [Unit]
-Description=Monthly VOACAP and P.533 per SigMonD station (the view from here), into the private sigmondb.reach_prediction_monthly
+Description=Monthly VOACAP and P.533 per SigMonD station (the view from here), into the private sigmondb.reach_prediction_monthly and sigmondb_public's copy
 # Fills only the (station, model) sets the month lacks: the current month, and from the 25th
 # the next.  It starts no program run between :20 and :45 past an hour, when the hourly jobs
-# run, and runs at most REACH_PREDICT_WORKERS (default 4) programs at once.
+# run, and runs at most REACH_PREDICT_WORKERS (default 4) programs at once.  Then it publishes
+# each whole set a public host lacks to sigmondb_public.reach_prediction_monthly there.
 After=clickhouse-server.service network-online.target
 Wants=network-online.target
 
@@ -14,6 +15,8 @@ WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
 # The programs and their work directories: sigmondb/reach_predict_job.py (ProgramRunner) names
 # the variables; every default lies under /home/wsprdaemon/reach-models.
 Environment=REACH_PREDICT_WORKERS=4
+# The publisher's credentials: CH_PUB_USER, CH_PUB_PASSWORD, CH_PUB_HOSTS (mode 600).
+EnvironmentFile=/home/wsprdaemon/.config/sigmondb-public.env
 # Writes with /etc/wsprdaemon/clickhouse.conf (root:wsprdaemon, mode 640).  The sunspot number
 # comes from NOAA SWPC over HTTPS.
 ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb view-from-here-predict

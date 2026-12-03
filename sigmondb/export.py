@@ -106,6 +106,17 @@ TARGETS), so a station or transmitter that lost its position since drops out.  S
 logs both counts and refuses the swap when the history file holds under SUPERSEDE_MIN_RATIO
 (90 %) of the snapshot's rows, unless --force: 10 % covers the window edges (one hour in 24 is
 4 %) and the hour-to-hour noise in skywave paths, while a lost station costs a larger share.
+
+A TABLE KEPT BY MONTH (MONTH_TABLES, 2026-12-03): reach_prediction_monthly, VOACAP's and P.533's
+predictions for a typical day of each month, which view-from-here-predict publishes a month
+whole (publish.replace_month).  A day file would repeat the month thirty times, so it goes out
+as one file per month, <dir>/<table>/<table>_YYYY-MM.parquet, listed in the index under
+"months" with rows, sets (station-model pairs), the built_at_utc range, sha256 and revision.
+A month's sets arrive over one or more nightly runs (02:10 UTC; each run may take 12 h) and
+carry the build time of the run that made them.  So the export writes a month once its newest
+set is MONTH_QUIET_H (36 h) old: the next night's run has then had its 12 h to publish more.
+Each run compares every month's rows and build times with the index; a month republished, or
+filled further, goes out again as the next revision, and an unchanged one is left alone.
 """
 import fcntl
 import hashlib
@@ -129,7 +140,10 @@ JOB_TABLES = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_sour
               "reach_model_hourly", "reach_score_daily")
 HISTORY_TABLES = publish.HISTORY_TABLES + JOB_TABLES
 SNAPSHOT_TABLES = publish.TABLES
-EXPORT_TABLES = SNAPSHOT_TABLES + HISTORY_TABLES
+# Monthly tables (the module docstring, A TABLE KEPT BY MONTH): one file per month.
+MONTH_TABLES = tuple(publish.MONTH_PARTITION_BY)
+MONTH_QUIET_H = 36
+EXPORT_TABLES = SNAPSHOT_TABLES + HISTORY_TABLES + MONTH_TABLES
 FINAL_LAG_H = publish.HISTORY_LOOKBACK_H + 1      # the smallest lag of any history table
 _CELLS_LAG_H = iono_cells.LOOKBACK_H + 1.0
 SCORE_LAG_H = 10.0      # the module docstring, reach_score_daily
@@ -281,6 +295,32 @@ def _tsv(text):
     return out
 
 
+def month_file_rel(table, month):
+    """month: 'YYYY-MM'."""
+    return "%s/%s_%s.parquet" % (table, table, month)
+
+
+def months_state_sql(table):
+    """Each month the table holds: [month 'YYYY-MM-DD', rows, first built_at, last built_at]."""
+    return ("SELECT toString(month), count(), toUInt32(min(built_at_utc)), "
+            "toUInt32(max(built_at_utc)) FROM %s.%s GROUP BY month ORDER BY month FORMAT TSV"
+            % (DATABASE, table))
+
+
+def month_state_sql(table, month):
+    """[rows, sets (station-model pairs), first built_at, last built_at] of one month."""
+    return ("SELECT count(), uniqExact(station, model), toUInt32(min(built_at_utc)), "
+            "toUInt32(max(built_at_utc)) FROM %s.%s WHERE month = toDate('%s-01') FORMAT TSV"
+            % (DATABASE, table, month))
+
+
+def month_sql(table, month):
+    """One month, sorted on the table's order (unique per row: a re-run of an unchanged month
+    gives the same bytes)."""
+    return "SELECT %s FROM %s.%s WHERE month = toDate('%s-01') ORDER BY %s FORMAT Parquet" % (
+        _cols(table), DATABASE, table, month, publish.MONTH_ORDER[table])
+
+
 # --- files ----------------------------------------------------------------------------------
 
 INCOMING = ".incoming"    # temporaries: hidden, so nginx neither lists nor serves them
@@ -362,7 +402,10 @@ def save_index(root, idx, now):
                     "record only when listed here; revision counts its rewrites and history "
                     "keeps each earlier sha256.  A day with final false may still change: its "
                     "job may revise it until settles_utc (settle_h_by_table), and each run "
-                    "re-exports it until then.")
+                    "re-exports it until then.  month (reach_prediction_monthly): one file "
+                    "per month under \"months\", written once its newest set is "
+                    "month_quiet_h old, and again as the next revision when republished.")
+    idx["month_quiet_h"] = MONTH_QUIET_H
     body = (json.dumps(idx, indent=1, sort_keys=True) + "\n").encode()
     write_atomic(os.path.join(root, INDEX), lambda f: f.write(body),
                  incoming=os.path.join(root, INCOMING))
@@ -530,6 +573,66 @@ def export_snapshot(ch, root, idx, table, d, now, build_seen=False):
     return _record(idx, table, "snapshot", d, entry)
 
 
+def _months(idx, table):
+    return idx["tables"].get(table, {}).get("months", {})
+
+
+def months_due(ch, idx, table, now):
+    """The months ('YYYY-MM') to write: those whose newest set is MONTH_QUIET_H old and whose
+    rows or build times differ from the index's entry (or that it lacks)."""
+    if ch.run("EXISTS TABLE %s.%s" % (DATABASE, table)).strip() != "1":
+        return []      # view-from-here-predict has not published it yet
+    out = []
+    for line in ch.run(months_state_sql(table)).splitlines():
+        f = line.split("\t")
+        if len(f) != 4:
+            continue
+        month, rows, b0, b1 = f[0][:7], int(f[1]), int(f[2]), int(f[3])
+        if now < b1 + MONTH_QUIET_H * 3600:
+            continue
+        e = _months(idx, table).get(month)
+        if e is None or (e.get("rows"), e.get("built_at_utc")) != (rows, [b0, b1]):
+            out.append(month)
+    return out
+
+
+def export_month(ch, root, idx, table, month, now):
+    """Write one month of a monthly table; returns its index entry."""
+    def state():
+        f = ch.run(month_state_sql(table, month)).strip().split("\t")
+        return [int(x) for x in f]
+    before = state()
+    rows, sets, b0, b1 = before
+
+    def check(tmp, result):
+        verify(tmp, result, rows)
+        if state() != before:
+            raise StateChanged("%s %s changed during the export" % (table, month))
+    rel = month_file_rel(table, month)
+    n_bytes, sha = write_atomic(os.path.join(root, rel),
+                                lambda f: ch.run_to(month_sql(table, month), f), check,
+                                os.path.join(root, INCOMING))
+    entry = {"file": rel, "rows": rows, "sets": sets, "bytes": n_bytes, "sha256": sha,
+             "built_at_utc": [b0, b1] if rows else None, "final": True,
+             "written_utc": _iso(now)}
+    t = idx["tables"].setdefault(table, {})
+    t["kind"] = "month"
+    t["columns"] = [[c, typ] for c, typ in publish.SCHEMAS[table]]
+    months = t.setdefault("months", {})
+    old = months.get(month)
+    if old is not None and old.get("sha256") == sha:
+        old.update(rows=rows, built_at_utc=entry["built_at_utc"])
+        return dict(old, changed=False)
+    if old is None:
+        entry["revision"], entry["history"] = 1, []
+    else:
+        entry["revision"] = int(old.get("revision", 1)) + 1
+        entry["history"] = list(old.get("history", [])) + [
+            {k: old.get(k) for k in ("sha256", "rows", "written_utc")}]
+    months[month] = entry
+    return dict(entry, changed=True)
+
+
 class NoTable(Exception):
     """The table does not exist on the host yet (its job has not made it)."""
 
@@ -651,6 +754,21 @@ def run(ch, root, now, days=None, lag_h=FINAL_LAG_H, out=print, force=False):
                 # days listed before this run and not yet final, then the new ones
                 for d in recheck_days_due(idx, table) + due:
                     attempt(table, d, export_history_day, out=out)
+            for table in MONTH_TABLES:
+                try:
+                    due = months_due(ch, idx, table, now)
+                except Exception as e:
+                    fail(table, "*", e)
+                    continue
+                for month in due:
+                    try:
+                        e = export_month(ch, root, idx, table, month, now)
+                    except Exception as err:
+                        fail(table, month, err)
+                        continue
+                    out("%s %s: %d rows, %d sets, %d bytes, revision %d%s" % (
+                        table, month, e["rows"], e["sets"], e["bytes"], e["revision"],
+                        "" if e["changed"] else ", unchanged"))
         else:
             for table in HISTORY_TABLES:
                 try:

@@ -278,7 +278,8 @@ _SPEC = {
     # bin (sigmondb/reach_predict_job.py).  Private; a refill replaces a key, the latest
     # built_at_utc wins.  luf_mhz stays null (neither program gives one per path).  params:
     # JSON of the kind's power and required SNR, the antenna, the program and the reference
-    # set the run used.  Written by view-from-here-predict, never by `load`.
+    # set the run used.  Written by view-from-here-predict, never by `load`; the same job
+    # publishes each whole set to sigmondb_public.reach_prediction_monthly.  Kept 13 months.
     "reach_prediction_monthly": dict(
         cols=[
             ("month", "Date"), ("station", "String"), ("model", LC), ("kind", LC),
@@ -290,6 +291,7 @@ _SPEC = {
         part="toYYYYMM(month)",
         order="month, station, model, kind, utc_hour, band, bearing_bin, dist_bin",
         engine="ReplacingMergeTree(built_at_utc)",
+        ttl="month + INTERVAL 13 MONTH",
         bulk=False,
     ),
 }

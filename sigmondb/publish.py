@@ -374,6 +374,22 @@ SCHEMAS = {
         ("both_heard_and_missed", "UInt32"), ("bins_with_evidence", "UInt32"),
         ("no_model", "UInt32"), ("open_threshold", "Float32"),
         ("built_at_utc", "DateTime('UTC')")],
+    # The monthly VOACAP and P.533 predictions (sigmondb/reach_predict_job.py, cli
+    # view-from-here-predict), never by publish(); published from the private
+    # sigmondb.reach_prediction_monthly, a month whole (replace_month), partitioned by month,
+    # kept 13 months (MONTH_RETENTION).  Not in ALL_TABLES.  One row per (month, station, model,
+    # kind, UTC hour, band, bearing bin, distance bin): the private cache's columns, plus `open`
+    # (1 at reliability >= reach_predict.OPEN_RELIABILITY, 0 below, NULL where reliability is
+    # NULL: missing is never closed).  params: JSON of the kind's power and required SNR, the
+    # antenna and program; ssn: SWPC's predicted sunspot number for the month.
+    "reach_prediction_monthly": [
+        ("month", "Date"), ("station", "LowCardinality(String)"),
+        ("model", "LowCardinality(String)"), ("kind", "LowCardinality(String)"),
+        ("utc_hour", "UInt8"), ("band", "UInt8"), ("bearing_bin", "UInt8"),
+        ("dist_bin", "UInt8"), ("muf_mhz", "Nullable(Float32)"),
+        ("reliability", "Nullable(Float32)"), ("luf_mhz", "Nullable(Float32)"),
+        ("open", "Nullable(UInt8)"), ("ssn", "UInt16"), ("params", "LowCardinality(String)"),
+        ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).
@@ -411,6 +427,12 @@ HISTORY_ORDER = {
     "reach_model_hourly": "station, hour_utc, model, kind, band, bearing_bin, dist_bin",
     "reach_score_daily": "day, station, model, source, band",
 }
+
+# Monthly tables (replace_month): partitioned by month, a month put in place whole.
+MONTH_PARTITION_BY = {"reach_prediction_monthly": "toYYYYMM(month)"}
+MONTH_ORDER = {"reach_prediction_monthly":
+               "station, model, kind, month, utc_hour, band, bearing_bin, dist_bin"}
+MONTH_RETENTION = 13      # months kept before the current one
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
 SOURCE_COLUMNS = {
@@ -1421,6 +1443,86 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
             raise PublishError("%s: unexpected partition id %r" % (table, pid[:40]))
         ch.run("ALTER TABLE %s DROP PARTITION ID '%s'" % (live, pid))
     return len(rows)
+
+
+def _month_create_sql(name, table, schema, database=DATABASE, if_not_exists=False):
+    cols = ", ".join("`%s` %s" % (c, t) for c, t in schema)
+    return "CREATE TABLE %s%s.%s (%s) ENGINE = MergeTree PARTITION BY %s ORDER BY (%s)" % (
+        "IF NOT EXISTS " if if_not_exists else "", database, name, cols,
+        MONTH_PARTITION_BY[table], MONTH_ORDER[table])
+
+
+def _quote(s):
+    return "'%s'" % str(s).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def month_sets(ch, table, month, database=DATABASE, stage=False):
+    """{(station, model): (rows, newest built_at_utc as unix)} of a monthly table's month
+    ('YYYY-MM-01') on one host; {} when the table does not exist there."""
+    name = "%s.%s%s" % (database, table, "__stage" if stage else "")
+    if not stage and ch.run("EXISTS TABLE %s" % name).strip() != "1":
+        return {}
+    text = ch.run("/* reach:publish_sets */ SELECT station, model, count(), "
+                  "toUInt32(max(built_at_utc)) FROM %s WHERE month = toDate('%s') GROUP BY "
+                  "station, model FORMAT TSV" % (name, month))
+    out = {}
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 4:
+            out[(f[0], f[1])] = (int(f[2]), int(f[3]))
+    return out
+
+
+def replace_month(ch, table, month, sets, chunks, retention_months=MONTH_RETENTION, now=None,
+                  database=DATABASE):
+    """Put one month ('YYYY-MM-01') of a monthly table in place whole on one host, with the
+    (station, model) `sets` rebuilt from `chunks` and every other set of the month as stored.
+
+    The plan-1 pattern by month: ClickHouse copies the month's other sets from the live table
+    into <table>__stage (INSERT ... SELECT, no read-back); each chunk (a list of rows) goes into
+    the stage; the stage must then hold exactly sets[(station, model)] rows of each rebuilt set,
+    or nothing swaps in (PublishError, the live month untouched).  One ALTER TABLE ... REPLACE
+    PARTITION swaps the month in, so a reader sees the old month or the new one, never a mix,
+    and a set republished replaces its old rows rather than doubling them.  Then every month
+    before (now's month - retention_months) is dropped.  Returns the rows sent."""
+    schema = SCHEMAS[table]
+    live, stage = "%s.%s" % (database, table), "%s.%s__stage" % (database, table)
+    pid = month[:4] + month[5:7]
+    ch.run(_month_create_sql(table, table, schema, database, if_not_exists=True))
+    ch.run("DROP TABLE IF EXISTS %s" % stage)
+    ch.run(_month_create_sql(table + "__stage", table, schema, database))
+    try:
+        cols = ", ".join("`%s`" % c for c, _ in schema)
+        # spelled out, not a tuple IN: a one-tuple list reads ambiguously in ClickHouse
+        out = " OR ".join("(station = %s AND model = %s)" % (_quote(st), _quote(md))
+                          for st, md in sorted(sets))
+        ch.run("INSERT INTO %s (%s) SELECT %s FROM %s WHERE month = toDate('%s') AND NOT (%s)"
+               % (stage, cols, cols, live, month, out))
+        n = 0
+        for rows in chunks:
+            if rows:
+                ch.run("INSERT INTO %s FORMAT JSONEachRow" % stage, _jsonl(rows))
+                n += len(rows)
+        got = month_sets(ch, table, month, database, stage=True)
+        short = ["%s %s: %d of %d rows" % (st, md, got.get((st, md), (0, 0))[0], want)
+                 for (st, md), want in sorted(sets.items()) if got.get((st, md), (0, 0))[0] != want]
+        if short:
+            raise PublishError("%s %s: the stage is not whole (%s); the month kept its last "
+                               "rows" % (table, month[:7], "; ".join(short)))
+        ch.run("ALTER TABLE %s REPLACE PARTITION ID '%s' FROM %s" % (live, pid, stage))
+    finally:
+        ch.run("DROP TABLE %s" % stage)
+    now = now_utc() if now is None else now
+    d = datetime.fromtimestamp(int(now), timezone.utc)
+    k = d.year * 12 + d.month - 1 - int(retention_months)
+    cutoff = "%04d-%02d-01" % (k // 12, k % 12 + 1)
+    old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE month < toDate('%s') FORMAT TSV"
+                 % (live, cutoff))
+    for p in sorted(x.strip() for x in old.splitlines() if x.strip()):
+        if not p.isdigit():
+            raise PublishError("%s: unexpected partition id %r" % (table, p[:40]))
+        ch.run("ALTER TABLE %s DROP PARTITION ID '%s'" % (live, p))
+    return n
 
 
 def _stage_partitions(ch, database, stage, where=None):

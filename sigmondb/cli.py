@@ -898,10 +898,20 @@ VIEW_FROM_HERE_PREDICT_LOCK_NAME = "view-from-here-predict.lock"
 def cmd_view_from_here_predict(a):
     """VOACAP and P.533 per SigMonD station, month, hour, kind, band and bin into the private
     sigmondb.reach_prediction_monthly (sigmondb/reach_predict_job.py), for the (station, model)
-    sets the month still lacks.  Exit 1 when a set is still missing afterwards (or the lock
-    cannot be taken safely), 0 with one line when another run holds the lock."""
+    sets the month still lacks; then each whole set to sigmondb_public.reach_prediction_monthly
+    on every host in CH_PUB_HOSTS.  Exit 1 when a set is still missing afterwards, a publish
+    failed (or the lock cannot be taken safely), 2 when the environment lacks the publisher's
+    credentials (a dry run needs none), 0 with one line when another run holds the lock."""
     import os
-    from sigmondb import reach_predict_job
+    from sigmondb import publish, reach_predict_job
+    user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
+    hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
+    if not a.dry_run and not (user and password and hosts):
+        print("view-from-here-predict: CH_PUB_USER, CH_PUB_PASSWORD and CH_PUB_HOSTS must all "
+              "be set", file=sys.stderr)
+        return 2
+    pubs = [] if a.dry_run else [
+        (h, publish.ChHttp(h, user, password, timeout=a.timeout)) for h in hosts]
     try:
         lock = _try_lock(chirp_state_lock_dir(), VIEW_FROM_HERE_PREDICT_LOCK_NAME)
     except LockRefused as e:
@@ -915,15 +925,17 @@ def cmd_view_from_here_predict(a):
         if not a.dry_run:
             ddl.ensure_schema(client)
         fails = reach_predict_job.run(client, month=a.month, station=a.station,
-                                      dry_run=a.dry_run, out=lambda s: print(s, flush=True))
+                                      dry_run=a.dry_run, out=lambda s: print(s, flush=True),
+                                      pubs=pubs)
     except ValueError as e:
         print("view-from-here-predict: %s" % e, file=sys.stderr)
         return 2
     finally:
         os.close(lock)
     if fails:
-        print("view-from-here-predict: %d set(s) still missing: %s" % (len(fails), "; ".join(
-            "%s %s %s" % f for f in fails)), file=sys.stderr)
+        print("view-from-here-predict: %d failure(s), sets missing or publishes failed: %s" % (
+            len(fails), "; ".join("%s %s %s" % tuple(str(x)[:200] for x in f) for f in fails)),
+            file=sys.stderr)
         return 1
     return 0
 
@@ -1425,14 +1437,18 @@ def build_parser():
     s = sub.add_parser("view-from-here-predict",
                        help="monthly VOACAP and P.533 per SigMonD station: the private "
                             "sigmondb.reach_prediction_monthly, the (station, model) sets "
-                            "the month still lacks")
+                            "the month still lacks, then sigmondb_public's copy on every "
+                            "host in CH_PUB_HOSTS")
     s.add_argument("--conf", default=DEFAULT_CONF, help="this host's ClickHouse credentials")
     s.add_argument("--month", type=_utc_month, metavar="YYYY-MM",
                    help="this month only (default: the current month, and from the 25th "
                         "the next)")
     s.add_argument("--station", help="this station only (its name in the roster)")
+    s.add_argument("--timeout", type=float, default=600.0,
+                   help="seconds per HTTP request to a public host")
     s.add_argument("--dry-run", action="store_true",
-                   help="list the missing (station, model) sets; run and write nothing")
+                   help="list the missing (station, model) sets; run, write and publish "
+                        "nothing")
     s.set_defaults(fn=cmd_view_from_here_predict)
     s = sub.add_parser("export",
                        help="write one Parquet file per sigmondb_public table per UTC day, "

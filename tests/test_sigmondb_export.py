@@ -676,8 +676,9 @@ WD30_PUBLIC_2026_12_02 = {
     "chirp_menu", "chirp_reject_local", "chirps", "groups", "heard", "heard_listen_hourly",
     "heard_path_hourly", "hfdl_heard", "iono_bandclock_hourly", "iono_cell_hourly",
     "iono_driver", "iono_model_hourly", "iono_source_hourly", "ionosphere_hourly",
-    "meteor_spot", "receivers", "reach_evidence_hourly", "reach_model_hourly", "reach_score_daily", "station_names", "t3_calibration", "transmitter_offsets",
-    "transmitters", "trust"}
+    "meteor_spot", "receivers", "reach_evidence_hourly", "reach_model_hourly",
+    "reach_score_daily", "station_names", "t3_calibration", "transmitter_offsets",
+    "transmitters", "trust"} | {"reach_prediction_monthly"}    # plan 2's final wave adds it
 NEW = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hourly",
        "iono_bandclock_hourly", "meteor_spot", "reach_evidence_hourly", "reach_model_hourly",
        "reach_score_daily")
@@ -881,3 +882,126 @@ def test_by_hand_a_table_its_job_has_not_made_is_logged_not_failed(tmp_path):
     assert export.run(ch, root, D + 3 * DAY, days=[D], out=lines.append) == []
     assert "meteor_spot: no such table on this host yet; nothing to export" in lines
     assert export._days(_index(root), "iono_cell_hourly")["2026-12-01"]["rows"] == 1
+
+
+# --- the monthly table (reach_prediction_monthly): one file per month ------------------------
+
+M0 = 1_796_083_200          # 2026-12-01 00:00Z
+
+
+class MonthCh:
+    """sigmondb_public.reach_prediction_monthly on a fake host: rows {month 'YYYY-MM-DD',
+    station, model, built_at_utc}; answers the monthly export's statements."""
+
+    def __init__(self, rows, exists=True):
+        self.rows, self.exists, self.sql = rows, exists, []
+
+    def scrub(self, t):
+        return t
+
+    def _month(self, sql):
+        m = re.search(r"month = toDate\('([\d-]+)'\)", sql)
+        return [r for r in self.rows if r["month"] == m.group(1)]
+
+    def run(self, sql, data=None):
+        self.sql.append(sql)
+        if sql.startswith("EXISTS TABLE"):
+            want = sql.endswith(".reach_prediction_monthly") and self.exists
+            return "1\n" if want else "0\n"
+        if "reach_prediction_monthly" not in sql:
+            raise AssertionError("unexpected statement: " + sql)   # the other tables: absent
+        if "GROUP BY month" in sql:
+            out = {}
+            for r in self.rows:
+                n, b0, b1 = out.get(r["month"], (0, None, None))
+                b = r["built_at_utc"]
+                out[r["month"]] = (n + 1, b if b0 is None else min(b0, b),
+                                   b if b1 is None else max(b1, b))
+            return "".join("%s\t%d\t%d\t%d\n" % ((m,) + v) for m, v in sorted(out.items()))
+        rows = self._month(sql)
+        assert sql.startswith("SELECT count(), uniqExact(station, model)")
+        if not rows:
+            return "0\t0\t0\t0\n"
+        bs = [r["built_at_utc"] for r in rows]
+        return "%d\t%d\t%d\t%d\n" % (len(rows), len({(r["station"], r["model"]) for r in rows}),
+                                     min(bs), max(bs))
+
+    def run_to(self, sql, f):
+        self.sql.append(sql)
+        assert sql.endswith("FORMAT Parquet")
+        rows = self._month(sql)
+        body = b"PAR1" + json.dumps(rows, sort_keys=True).encode() + b"PAR1"
+        f.write(body)
+        return {"bytes": len(body), "summary": {"result_rows": str(len(rows))}}
+
+
+def _mrow(month, station, built, model="voacap"):
+    return {"month": month, "station": station, "model": model, "built_at_utc": built}
+
+
+def _only_months(monkeypatch):
+    """Run the export over the monthly table alone (the others: absent tables)."""
+    monkeypatch.setattr(export, "SNAPSHOT_TABLES", ())
+    monkeypatch.setattr(export, "HISTORY_TABLES", ())
+
+
+def test_the_monthly_table_goes_out_as_one_file_per_month():
+    assert export.MONTH_TABLES == ("reach_prediction_monthly",)
+    assert "reach_prediction_monthly" in export.EXPORT_TABLES
+    assert "reach_prediction_monthly" not in export.HISTORY_TABLES
+    assert export.month_file_rel("reach_prediction_monthly", "2026-12") == (
+        "reach_prediction_monthly/reach_prediction_monthly_2026-12.parquet")
+    q = export.month_sql("reach_prediction_monthly", "2026-12")
+    assert "WHERE month = toDate('2026-12-01')" in q
+    assert q.endswith("ORDER BY %s FORMAT Parquet" % publish.MONTH_ORDER[
+        "reach_prediction_monthly"])
+    assert export._cols("reach_prediction_monthly") in q
+
+
+def test_a_month_goes_out_once_its_newest_set_is_36_h_old(tmp_path, monkeypatch):
+    _only_months(monkeypatch)
+    root = str(tmp_path)
+    b = M0 + 2 * H
+    ch = MonthCh([_mrow("2026-12-01", "T1", b), _mrow("2026-12-01", "T2", b)])
+    export.run(ch, root, b + 36 * H - 1)
+    assert "reach_prediction_monthly" not in _index(root)["tables"]      # still filling
+    lines = []
+    assert export.run(ch, root, b + 36 * H, out=lines.append) == []
+    e = _index(root)["tables"]["reach_prediction_monthly"]["months"]["2026-12"]
+    assert (e["rows"], e["sets"], e["revision"], e["built_at_utc"]) == (2, 2, 1, [b, b])
+    assert e["file"] == "reach_prediction_monthly/reach_prediction_monthly_2026-12.parquet"
+    assert [r["station"] for r in _rows_in(root, e["file"])] == ["T1", "T2"]
+    assert any("reach_prediction_monthly 2026-12: 2 rows" in ln for ln in lines)
+    # unchanged: never written again
+    n = len(ch.sql)
+    export.run(ch, root, b + 40 * H)
+    assert not [q for q in ch.sql[n:] if q.endswith("FORMAT Parquet")]
+
+
+def test_a_republished_month_goes_out_again_as_the_next_revision(tmp_path, monkeypatch):
+    _only_months(monkeypatch)
+    root = str(tmp_path)
+    b = M0 + 2 * H
+    ch = MonthCh([_mrow("2026-12-01", "T1", b), _mrow("2026-11-01", "T1", b - 30 * 86400)])
+    export.run(ch, root, b + 36 * H)
+    months = _index(root)["tables"]["reach_prediction_monthly"]["months"]
+    assert sorted(months) == ["2026-11", "2026-12"]
+    first = months["2026-12"]["sha256"]
+    ch.rows = [_mrow("2026-12-01", "T1", b + 86400), _mrow("2026-12-01", "T2", b + 86400),
+               _mrow("2026-11-01", "T1", b - 30 * 86400)]
+    export.run(ch, root, b + 86400 + 35 * H)
+    assert _index(root)["tables"]["reach_prediction_monthly"]["months"]["2026-12"][
+        "revision"] == 1                                   # the new build still settling
+    export.run(ch, root, b + 86400 + 36 * H)
+    e = _index(root)["tables"]["reach_prediction_monthly"]["months"]["2026-12"]
+    assert (e["revision"], e["rows"], e["sets"]) == (2, 2, 2)
+    assert e["history"][0]["sha256"] == first
+    assert _index(root)["tables"]["reach_prediction_monthly"]["months"]["2026-11"][
+        "revision"] == 1
+
+
+def test_no_monthly_table_yet_is_not_a_failure(tmp_path, monkeypatch):
+    _only_months(monkeypatch)
+    ch = MonthCh([], exists=False)
+    assert export.run(ch, str(tmp_path), M0 + 40 * H) == []
+    assert [q for q in ch.sql if not q.startswith("EXISTS")] == []

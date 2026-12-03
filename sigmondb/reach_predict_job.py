@@ -29,6 +29,15 @@ LOAD.  At most `workers` (REACH_PREDICT_WORKERS, default 4) program processes at
   an hour, when the hourly jobs run; a run started before :20 finishes.
 
 MONTHS.  The current UTC month and, from the 25th, the next.
+
+PUBLIC.  After each month's runs, publish_month copies the month's whole sets from the private
+  cache to sigmondb_public.reach_prediction_monthly on every host in CH_PUB_HOSTS, a month in
+  one swap (publish.replace_month): only the sets a host lacks or holds from an older build go
+  up, and a host that failed catches up on the next run.  The public rows add `open`
+  (reliability >= OPEN_RELIABILITY; null where reliability is null).  The private cache stays
+  the job's working store: missing() reads it, and a failed publish never costs a re-run of
+  the programs.  Both keep 13 months (the cache by TTL, the public table by dropping months).
+  The page and the scorer read the public table by month and UTC hour.
 """
 import datetime
 import json
@@ -42,9 +51,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple, Optional
 
-from sigmondb import ddl, reach, reach_predict as rp
+from sigmondb import ddl, publish, reach, reach_predict as rp
 
-TABLE = "reach_prediction_monthly"
+TABLE = "reach_prediction_monthly"      # private sigmondb and public sigmondb_public alike
+RETENTION_MONTHS = publish.MONTH_RETENTION
 MODELS = ("voacap", "p533")
 PROGRAM = {"voacap": "voacapl v0.7.7 c12a98b", "p533": "ITURHFProp v14.3 8201759"}
 N_HOURS = 24
@@ -276,8 +286,8 @@ def fill(ch, roster, month, models=MODELS, runner=None, workers=None, fetch=None
                     out("%s %s %s: program failed (%s); nothing written" % (
                         month, names, model, info))
                     continue
-                wait_outside_quiet_window(clock, sleep)
                 for s in stations:
+                    wait_outside_quiet_window(clock, sleep)     # before each station's write
                     try:
                         n = _write(ch, s, model, month_date, ssn, preds, built_at)
                     except Exception as e:
@@ -290,10 +300,91 @@ def fill(ch, roster, month, models=MODELS, runner=None, workers=None, fetch=None
     return total
 
 
+_PRIVATE_COLS = ("month", "station", "model", "kind", "utc_hour", "band", "bearing_bin",
+                 "dist_bin", "muf_mhz", "reliability", "luf_mhz", "ssn", "params",
+                 "built_at_utc")
+
+
+def private_sets(ch, month):
+    """{(station, model): (rows, newest built_at_utc as unix)} of the private cache's month
+    ('YYYY-MM'), read FINAL; {} without the table."""
+    if not _table_exists(ch):
+        return {}
+    y, m = _month(month)
+    res = ch.query("/* reach:predict_sets */ SELECT station, model, count(), "
+                   "toUInt32(max(built_at_utc)) FROM %s.%s FINAL WHERE month = {month:Date} "
+                   "GROUP BY station, model" % (ddl.DATABASE, TABLE),
+                   parameters={"month": datetime.date(y, m, 1)})
+    return {(r[0], r[1]): (int(r[2]), int(r[3])) for r in res.result_rows}
+
+
+def _public_rows(ch, month_date, station, model):
+    """The set's rows, one UTC hour at a time, in the public table's columns: `open` added
+    (None where reliability is None), month as text, built_at_utc as unix."""
+    names = [c for c, _ in publish.SCHEMAS[TABLE]]
+    for h in range(N_HOURS):
+        res = ch.query("/* reach:predict_rows */ SELECT toString(month), station, model, kind, "
+                       "utc_hour, band, bearing_bin, dist_bin, muf_mhz, reliability, luf_mhz, "
+                       "ssn, params, toUInt32(built_at_utc) FROM %s.%s FINAL WHERE month = "
+                       "{month:Date} AND station = {station:String} AND model = {model:String} "
+                       "AND utc_hour = {utc_hour:UInt8}" % (ddl.DATABASE, TABLE),
+                       parameters={"month": month_date, "station": station, "model": model,
+                                   "utc_hour": h})
+        rows = []
+        for t in res.result_rows:
+            r = dict(zip(_PRIVATE_COLS, t))
+            rel = r["reliability"]
+            r["open"] = None if rel is None else int(rel >= rp.OPEN_RELIABILITY)
+            r["built_at_utc"] = int(r["built_at_utc"])
+            rows.append({c: r[c] for c in names})
+        yield rows
+
+
+def publish_month(ch, pubs, month, out=print, now=None, retention_months=RETENTION_MONTHS):
+    """Publish the private cache's month ('YYYY-MM') to every public host in pubs
+    [(host, ChHttp)]: each whole (station, model) set whose rows or build time differ from the
+    host's goes up in one publish.replace_month, the host's other sets staying as stored.  A
+    set still short of ROWS_PER_SET in the cache stays out.  Returns the failures as
+    (month, host, message); a failure never stops the next host."""
+    y, m = _month(month)
+    month_date = datetime.date(y, m, 1)
+    have = {k: v for k, v in private_sets(ch, month).items() if v[0] >= ROWS_PER_SET}
+    if not have:
+        out("%s: no whole set in the cache, nothing to publish" % month)
+        return []
+    fails = []
+    for host, pub in pubs:
+        try:
+            there = publish.month_sets(pub, TABLE, month_date.isoformat())
+            todo = {k: v[0] for k, v in have.items() if there.get(k) != v}
+            if not todo:
+                out("%s %s: up to date, %d set%s" % (host, month, len(have),
+                                                     "" if len(have) == 1 else "s"))
+                continue
+
+            def chunks():
+                for st, md in sorted(todo):
+                    yield from _public_rows(ch, month_date, st, md)
+            n = publish.replace_month(pub, TABLE, month_date.isoformat(), todo, chunks(),
+                                      retention_months=retention_months, now=now)
+            out("%s %s: %d set%s published (%s), %d rows" % (
+                host, month, len(todo), "" if len(todo) == 1 else "s",
+                ", ".join("%s %s" % k for k in sorted(todo)), n))
+        except Exception as e:
+            msg = pub.scrub(str(e) if isinstance(e, publish.PublishError)
+                            else "%s: %s" % (type(e).__name__, e))
+            fails.append((month, host, msg))
+            out("%s %s: publish FAILED: %s" % (host, month, msg))
+    return fails
+
+
 def run(ch, now=None, month=None, station=None, models=MODELS, roster=None, dry_run=False,
-        out=print, runner=None, workers=None, fetch=None, clock=time.time, sleep=time.sleep):
-    """Fill what is missing of the month (default: months_to_fill).  Returns the
-    (month, station, model) still missing afterwards; a dry run lists them and runs nothing."""
+        out=print, runner=None, workers=None, fetch=None, clock=time.time, sleep=time.sleep,
+        pubs=None):
+    """Fill what is missing of the month (default: months_to_fill), then publish the month to
+    every public host in pubs [(host, ChHttp)] (publish_month).  Returns the (month, station,
+    model) still missing afterwards and the (month, host, message) of each failed publish; a
+    dry run lists what is missing and runs and publishes nothing."""
     now = time.time() if now is None else now
     roster = reach.load_roster() if roster is None else roster
     if station is not None:
@@ -309,26 +400,31 @@ def run(ch, now=None, month=None, station=None, models=MODELS, roster=None, dry_
     fails = []
     for mo in [month] if month else months_to_fill(now):
         todo = missing(ch, roster, mo, models)
-        if not todo:
-            out("%s: every station and model built" % mo)
-            continue
         if dry_run:
             for st, md in todo:
                 out("%s %s %s: missing" % (mo, st, md))
+            if not todo:
+                out("%s: every station and model built" % mo)
             continue
-        ssn = month_ssn(mo, fetch_once, out)
-        if ssn is None:
-            fails += [(mo, st, md) for st, md in todo]
-            continue
-        for md in models:
-            sts = [s for s in roster if (s.station, md) in todo]
-            if sts:
-                fill(ch, sts, mo, models=(md,), runner=runner, workers=workers,
-                     out=out, clock=clock, sleep=sleep, now=now, ssn=ssn)
-        left = missing(ch, roster, mo, models)
-        for st, md in left:
-            out("%s %s %s: still missing" % (mo, st, md))
-        fails += [(mo, st, md) for st, md in left]
+        if not todo:
+            out("%s: every station and model built" % mo)
+        else:
+            ssn = month_ssn(mo, fetch_once, out)
+            if ssn is None:
+                fails += [(mo, st, md) for st, md in todo]
+            else:
+                for md in models:
+                    sts = [s for s in roster if (s.station, md) in todo]
+                    if sts:
+                        fill(ch, sts, mo, models=(md,), runner=runner, workers=workers,
+                             out=out, clock=clock, sleep=sleep, now=now, ssn=ssn)
+                left = missing(ch, roster, mo, models)
+                for st, md in left:
+                    out("%s %s %s: still missing" % (mo, st, md))
+                fails += [(mo, st, md) for st, md in left]
+        if pubs:     # every whole set, so a host that missed one catches up on the next run
+            wait_outside_quiet_window(clock, sleep)
+            fails += publish_month(ch, pubs, mo, out=out, now=now)
     return fails
 
 

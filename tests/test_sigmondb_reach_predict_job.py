@@ -38,12 +38,14 @@ class FakeCh:
             self.result_rows = rows
 
     def __init__(self, keep=lambda r: False, table=True, fail_insert=lambda r: False,
-                 clock=None):
+                 clock=None, on_insert=None):
         self.keep = keep
         self.table = table
         self.fail_insert = fail_insert
         self.clock = clock
+        self.on_insert = on_insert
         self.insert_times = []
+        self.built = {}         # (month, station, model) -> the latest built_at_utc
         self.keys = {}          # (month, station, model) -> set of key tuples
         self.rows = {}          # full key -> row dict, where kept
         self.inserts = 0
@@ -61,21 +63,42 @@ class FakeCh:
         self.inserts += 1
         if self.clock is not None:
             self.insert_times.append(self.clock())
+        if self.on_insert is not None:
+            self.on_insert()
         if data and self.fail_insert(dict(zip(column_names, data[0]))):
             raise RuntimeError("Code: 241. Memory limit exceeded")
         for t in data:
             r = dict(zip(column_names, t))
             k = (r["kind"], r["utc_hour"], r["band"], r["bearing_bin"], r["dist_bin"])
             self.keys.setdefault((r["month"], r["station"], r["model"]), set()).add(k)
+            s = (r["month"], r["station"], r["model"])
+            self.built[s] = max(self.built.get(s, r["built_at_utc"]), r["built_at_utc"])
             if self.keep(r):
                 self.rows[(r["month"], r["station"], r["model"]) + k] = r
 
     def query(self, sql, parameters=None, **kw):
         self.log.append(sql)
-        assert "reach:predict_count" in sql and self.table
+        assert self.table
         month = parameters["month"]
-        return self._Res([(st, m, len(ks)) for (mo, st, m), ks in self.keys.items()
-                          if mo == month])
+        if "reach:predict_count" in sql:
+            return self._Res([(st, m, len(ks)) for (mo, st, m), ks in self.keys.items()
+                              if mo == month])
+        if "reach:predict_sets" in sql:
+            assert " FINAL " in sql
+            return self._Res([(st, m, len(ks), int(self.built[(mo, st, m)].timestamp()))
+                              for (mo, st, m), ks in self.keys.items() if mo == month])
+        assert "reach:predict_rows" in sql and " FINAL " in sql
+        cols = ("month", "station", "model", "kind", "utc_hour", "band", "bearing_bin",
+                "dist_bin", "muf_mhz", "reliability", "luf_mhz", "ssn", "params",
+                "built_at_utc")
+        out = []
+        for k, r in sorted(self.rows.items(), key=lambda kv: kv[0][3:]):
+            if (k[:3] == (month, parameters["station"], parameters["model"])
+                    and r["utc_hour"] == parameters["utc_hour"]):
+                t = dict(r, month=r["month"].isoformat(),
+                         built_at_utc=int(r["built_at_utc"].timestamp()))
+                out.append(tuple(t[c] for c in cols))
+        return self._Res(out)
 
 
 def fake_runner(calls=None, pred=PRED, fail=lambda task: False):
@@ -430,3 +453,299 @@ def test_real_runner_argv(tmp_path, monkeypatch):
     assert penv["LD_LIBRARY_PATH"].startswith(
         "%s/ITU-R-HF/P533/Linux:%s/ITU-R-HF/P372/Linux" % (base, base))
     assert os.listdir(d) == [] and os.listdir(tree + "/run") == ["gain01.dat"]
+
+
+# --- M10: the quiet window before each station's write ----------------------------------------
+
+def test_each_stations_write_waits_outside_20_to_45():
+    """Two stations share a grid square, so one set of runs serves both; the first station's
+    write runs into :20, and the second waits for :45 rather than writing in the window."""
+    t = [7 * 3600 + 19 * 60 + 50.0]
+
+    def clock():
+        return t[0]
+
+    def sleep(s):
+        t[0] += s
+
+    def slow_insert():
+        t[0] += 1.0                        # 24 inserts per station: 24 s
+    ch = FakeCh(clock=clock, on_insert=slow_insert)
+    pj.fill(ch, [STN, TWIN], MONTH, models=("voacap",), runner=fake_runner(), workers=1,
+            fetch=fetch, clock=clock, sleep=sleep)
+    assert len(ch.insert_times) == 48
+    first, second = ch.insert_times[:24], ch.insert_times[24:]
+    assert first[0] == 7 * 3600 + 19 * 60 + 50.0
+    assert second[0] == 7 * 3600 + 45 * 60
+
+
+# --- C1: the public table, published from the private cache ------------------------------------
+
+PUB = "sigmondb_public.reach_prediction_monthly"
+STAGE = PUB + "__stage"
+
+
+class FakePub:
+    """sigmondb_public on one public host, as far as publish_month speaks to it: the table as a
+    list of row dicts (month 'YYYY-MM-DD', built_at_utc unix), its stage, and the statements."""
+
+    def __init__(self, fail=None):
+        self.live = None
+        self.stage = None
+        self.sql = []
+        self.fail = fail             # a substring: the statement that contains it raises
+
+    def scrub(self, t):
+        return t
+
+    @staticmethod
+    def _pid(r):
+        return r["month"][:4] + r["month"][5:7]
+
+    def _sets(self, rows, month):
+        have = {}
+        for r in rows:
+            if r["month"] == month:
+                k = (r["station"], r["model"])
+                n, b = have.get(k, (0, 0))
+                have[k] = (n + 1, max(b, r["built_at_utc"]))
+        return "".join("%s\t%s\t%d\t%d\n" % (k + v) for k, v in sorted(have.items()))
+
+    def run(self, sql, data=None):
+        import re
+        self.sql.append(sql)
+        if self.fail and self.fail in sql:
+            raise RuntimeError("HTTP 500 boom")
+        if sql == "EXISTS TABLE %s" % PUB:
+            return "1\n" if self.live is not None else "0\n"
+        if sql.startswith("CREATE TABLE IF NOT EXISTS %s " % PUB):
+            if self.live is None:
+                self.live = []
+            return ""
+        if sql == "DROP TABLE IF EXISTS %s" % STAGE or sql == "DROP TABLE %s" % STAGE:
+            self.stage = None
+            return ""
+        if sql.startswith("CREATE TABLE %s " % STAGE):
+            self.stage = []
+            return ""
+        m = re.match(r"INSERT INTO %s \(.*\) SELECT .* FROM %s WHERE month = toDate\('([\d-]+)'\)"
+                     r" AND NOT \((.*)\)$" % (STAGE, PUB), sql)
+        if m:
+            out = set(re.findall(r"\(station = '([^']*)' AND model = '([^']*)'\)", m.group(2)))
+            self.stage += [dict(r) for r in self.live if r["month"] == m.group(1)
+                           and (r["station"], r["model"]) not in out]
+            return ""
+        if sql == "INSERT INTO %s FORMAT JSONEachRow" % STAGE:
+            self.stage += [json.loads(ln) for ln in data.splitlines() if ln.strip()]
+            return ""
+        m = re.search(r"reach:publish_sets \*/ SELECT station, model, count\(\), "
+                      r"toUInt32\(max\(built_at_utc\)\) FROM (\S+) WHERE month = "
+                      r"toDate\('([\d-]+)'\) GROUP BY station, model FORMAT TSV$", sql)
+        if m:
+            rows = self.live if m.group(1) == PUB else self.stage
+            return self._sets(rows or [], m.group(2))
+        m = re.match(r"ALTER TABLE %s REPLACE PARTITION ID '(\d{6})' FROM %s$" % (PUB, STAGE),
+                     sql)
+        if m:
+            pid = m.group(1)
+            self.live = ([r for r in self.live if self._pid(r) != pid]
+                         + [r for r in self.stage if self._pid(r) == pid])
+            return ""
+        m = re.match(r"SELECT DISTINCT _partition_id FROM %s WHERE month < toDate\('([\d-]+)'\)"
+                     r" FORMAT TSV$" % PUB, sql)
+        if m:
+            return "".join("%s\n" % p for p in sorted({self._pid(r) for r in self.live
+                                                      if r["month"] < m.group(1)}))
+        m = re.match(r"ALTER TABLE %s DROP PARTITION ID '(\d{6})'$" % PUB, sql)
+        if m:
+            self.live = [r for r in self.live if self._pid(r) != m.group(1)]
+            return ""
+        raise AssertionError("unexpected statement: " + sql[:300])
+
+
+SMALL = 4      # rows per set in the publish tests: 2 hours x 2 bins
+
+
+@pytest.fixture
+def small(monkeypatch):
+    monkeypatch.setattr(pj, "N_HOURS", 2)
+    monkeypatch.setattr(pj, "ROWS_PER_SET", SMALL)
+
+
+def seed(ch, station, model, built, rels=(0.5, 0.49, None, 0.9), month=datetime.date(2026, 12, 1),
+         drop=()):
+    """One small set into the private fake: hours 0-1 x bins (0, 0), (0, 1)."""
+    cols = list(ddl.COLUMNS["reach_prediction_monthly"])
+    at = datetime.datetime.fromtimestamp(built, tz=datetime.timezone.utc)
+    rows, i = [], 0
+    for h in range(2):
+        for d in range(2):
+            rel = rels[i]
+            i += 1
+            if (h, d) in drop:
+                continue
+            rows.append((month, station, model, "wspr", h, 14, 0, d,
+                         None if rel is None else 15.0, rel, None, 81, '{"power_kw": 0.005}',
+                         at))
+    ch.insert("sigmondb.reach_prediction_monthly", rows, column_names=cols)
+
+
+NOW = datetime.datetime(2026, 12, 3, 2, 10, tzinfo=datetime.timezone.utc).timestamp()
+
+
+def test_public_table_has_the_cache_columns_and_open():
+    from sigmondb import publish
+    cols = [c for c, _ in publish.SCHEMAS[pj.TABLE]]
+    priv = list(ddl.COLUMNS["reach_prediction_monthly"])
+    assert cols == priv[:11] + ["open"] + priv[11:]
+    t = dict(publish.SCHEMAS[pj.TABLE])
+    assert t["month"] == "Date" and t["open"] == "Nullable(UInt8)"
+    assert t["reliability"] == t["muf_mhz"] == t["luf_mhz"] == "Nullable(Float32)"
+    assert t["built_at_utc"] == "DateTime('UTC')"
+    assert publish.MONTH_PARTITION_BY[pj.TABLE] == "toYYYYMM(month)"
+    assert pj.TABLE not in publish.ALL_TABLES
+    assert publish.MONTH_RETENTION == pj.RETENTION_MONTHS == 13
+
+
+def test_private_cache_keeps_13_months():
+    assert "TTL month + INTERVAL 13 MONTH" in ddl.TABLES["reach_prediction_monthly"]
+
+
+def test_publish_month_takes_only_complete_sets_and_says_open(small):
+    ch, pub, lines = FakeCh(keep=lambda r: True), FakePub(), []
+    seed(ch, "T1", "voacap", NOW - 100)
+    seed(ch, "T1", "p533", NOW - 100, drop=((1, 1),))          # 3 of 4: still being filled
+    assert pj.publish_month(ch, [("h1", pub)], MONTH, out=lines.append, now=NOW) == []
+    rows = sorted(pub.live, key=lambda r: (r["utc_hour"], r["dist_bin"]))
+    assert {(r["station"], r["model"]) for r in rows} == {("T1", "voacap")}
+    assert [r["open"] for r in rows] == [1, 0, None, 1]
+    assert [r["reliability"] for r in rows] == [0.5, 0.49, None, 0.9]
+    assert rows[2]["muf_mhz"] is None and rows[0]["muf_mhz"] == 15.0
+    assert rows[0]["month"] == "2026-12-01" and rows[0]["built_at_utc"] == int(NOW - 100)
+    assert rows[0]["ssn"] == 81 and rows[0]["params"] == '{"power_kw": 0.005}'
+    assert list(rows[0]) == [c for c, _ in __import__("sigmondb.publish").publish.SCHEMAS[
+        pj.TABLE]]
+    assert pub.stage is None and pub.sql[-1].startswith("SELECT DISTINCT _partition_id")
+    assert any("REPLACE PARTITION ID '202612'" in q for q in pub.sql)
+    assert any("h1" in ln and "1 set" in ln and "T1 voacap" in ln for ln in lines)
+
+
+def test_publish_month_twice_does_nothing_and_a_rebuilt_set_replaces(small):
+    ch, pub, lines = FakeCh(keep=lambda r: True), FakePub(), []
+    seed(ch, "T1", "voacap", NOW - 100)
+    seed(ch, "T2", "voacap", NOW - 100)
+    pj.publish_month(ch, [("h1", pub)], MONTH, out=lines.append, now=NOW)
+    assert len(pub.live) == 2 * SMALL
+    pub.sql.clear()
+    assert pj.publish_month(ch, [("h1", pub)], MONTH, out=lines.append, now=NOW) == []
+    assert not [q for q in pub.sql if "INSERT" in q or "ALTER" in q]
+    assert "h1 2026-12: up to date, 2 sets" in lines
+    seed(ch, "T1", "voacap", NOW, rels=(0.1, 0.2, 0.3, 0.4))      # a refill: newer built_at
+    pj.publish_month(ch, [("h1", pub)], MONTH, out=lines.append, now=NOW)
+    t1 = [r for r in pub.live if r["station"] == "T1"]
+    assert len(pub.live) == 2 * SMALL and len(t1) == SMALL       # replaced, never doubled
+    assert {r["built_at_utc"] for r in t1} == {int(NOW)}
+    assert sorted(r["reliability"] for r in t1) == [0.1, 0.2, 0.3, 0.4]
+    # the other set stayed, copied inside ClickHouse, never sent again
+    assert {r["built_at_utc"] for r in pub.live if r["station"] == "T2"} == {int(NOW - 100)}
+    sent = [q for q in pub.sql if " AND NOT (" in q]
+    assert sent and "(station = 'T1' AND model = 'voacap')" in sent[-1]
+    assert "T2" not in sent[-1]
+
+
+def test_publish_month_refuses_a_stage_short_of_a_whole_set(small, monkeypatch):
+    ch, pub, lines = FakeCh(keep=lambda r: True), FakePub(), []
+    seed(ch, "T2", "voacap", NOW - 100)
+    pj.publish_month(ch, [("h1", pub)], MONTH, out=lines.append, now=NOW)
+    seed(ch, "T1", "voacap", NOW)
+    real = ch.query
+
+    def short(sql, parameters=None, **kw):     # the read of hour 1 comes back empty
+        res = real(sql, parameters=parameters, **kw)
+        if "reach:predict_rows" in sql and parameters["utc_hour"] == 1:
+            res.result_rows = []
+        return res
+    monkeypatch.setattr(ch, "query", short)
+    fails = pj.publish_month(ch, [("h1", pub)], MONTH, out=lines.append, now=NOW)
+    assert [f[:2] for f in fails] == [("2026-12", "h1")]
+    assert "T1 voacap" in fails[0][2] and "2 of 4" in fails[0][2]
+    assert not [q for q in pub.sql if "REPLACE PARTITION" in q][1:]   # only the first publish
+    assert {r["station"] for r in pub.live} == {"T2"} and pub.stage is None
+    assert any("h1" in ln and "FAILED" in ln for ln in lines)
+
+
+def test_publish_month_goes_on_to_the_next_host_after_a_failure(small):
+    ch, lines = FakeCh(keep=lambda r: True), []
+    seed(ch, "T1", "voacap", NOW - 100)
+    bad, good = FakePub(fail="FORMAT JSONEachRow"), FakePub()
+    fails = pj.publish_month(ch, [("h1", bad), ("h2", good)], MONTH, out=lines.append, now=NOW)
+    assert [f[:2] for f in fails] == [("2026-12", "h1")]
+    assert not bad.live and len(good.live) == SMALL
+
+
+def test_publish_month_drops_months_older_than_13(small):
+    ch, pub = FakeCh(keep=lambda r: True), FakePub()
+    pub.live = [{"month": m, "station": "T1", "model": "voacap", "built_at_utc": 1}
+                for m in ("2025-10-01", "2025-11-01")]
+    seed(ch, "T1", "voacap", NOW - 100)
+    pj.publish_month(ch, [("h1", pub)], MONTH, out=lambda s: None, now=NOW)
+    assert sorted({r["month"] for r in pub.live}) == ["2025-11-01", "2026-12-01"]
+
+
+def test_publish_month_without_a_private_table_publishes_nothing(small):
+    pub, lines = FakePub(), []
+    assert pj.publish_month(FakeCh(table=False), [("h1", pub)], MONTH, out=lines.append,
+                            now=NOW) == []
+    assert pub.sql == [] and any("nothing to publish" in ln for ln in lines)
+
+
+def test_run_publishes_after_filling_and_catches_up_a_host(small):
+    ch, h1, lines = FakeCh(keep=lambda r: True), FakePub(), []
+    fails = pj.run(ch, now=NOW, roster=[STN], models=("voacap",), out=lines.append,
+                   runner=fake_runner(), fetch=fetch, clock=lambda: 0.0, workers=1,
+                   pubs=[("h1", h1)])
+    per_set = 2 * KIND_BANDS * N_BINS     # two hours (the fixture), every kind-band and bin
+    assert fails == [] and len(h1.live) == per_set
+    h2 = FakePub()                         # a host that was down: the next run fills it
+    fails = pj.run(ch, now=NOW, roster=[STN], models=("voacap",), out=lines.append,
+                   runner=fake_runner(), fetch=fetch, clock=lambda: 0.0, workers=1,
+                   pubs=[("h1", h1), ("h2", h2)])
+    assert fails == [] and len(h2.live) == per_set
+    assert "h1 2026-12: up to date, 1 set" in lines
+    dead = FakePub(fail="CREATE TABLE IF NOT EXISTS")
+    fails = pj.run(ch, now=NOW, roster=[STN], models=("voacap",), out=lines.append,
+                   runner=fake_runner(), fetch=fetch, clock=lambda: 0.0, workers=1,
+                   pubs=[("h3", dead)])
+    assert [f[:2] for f in fails] == [("2026-12", "h3")]
+
+
+def test_dry_run_publishes_nothing(small):
+    ch, pub = FakeCh(keep=lambda r: True), FakePub()
+    seed(ch, "T1", "voacap", NOW - 100)
+    pj.run(ch, now=NOW, roster=[STN], models=("voacap",), dry_run=True, out=lambda s: None,
+           pubs=[("h1", pub)])
+    assert pub.sql == []
+
+
+def test_cli_publishes_with_the_publishers_credentials(monkeypatch, capsys):
+    for k in ("CH_PUB_USER", "CH_PUB_PASSWORD", "CH_PUB_HOSTS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(cli, "_try_lock", lambda d, n: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(cli, "connect", lambda conf: FakeCh())
+    monkeypatch.setattr(ddl, "ensure_schema", lambda c: None)
+    seen = {}
+
+    def run(client, **kw):
+        seen.update(kw)
+        return []
+    monkeypatch.setattr(pj, "run", run)
+    assert cli.main(["view-from-here-predict"]) == 2
+    assert "CH_PUB_USER" in capsys.readouterr().err
+    assert cli.main(["view-from-here-predict", "--dry-run"]) == 0      # writes nothing anyway
+    assert seen["pubs"] == []
+    for k, v in (("CH_PUB_USER", "u"), ("CH_PUB_PASSWORD", "p"), ("CH_PUB_HOSTS", "a b")):
+        monkeypatch.setenv(k, v)
+    assert cli.main(["view-from-here-predict"]) == 0
+    assert [h for h, _ in seen["pubs"]] == ["a", "b"]
+    svc = open(os.path.join(ROOT, "sigmondb-view-from-here-predict.service")).read()
+    assert "EnvironmentFile=/home/wsprdaemon/.config/sigmondb-public.env" in svc
