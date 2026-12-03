@@ -20,6 +20,14 @@ from fleetboard.sources import Activity  # noqa: E402
 from sigmondb import publish  # noqa: E402
 
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _alias_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLEETBOARD_ALIAS_KEY_FILE", str(tmp_path / "alias-key"))
+
+
 def _now():
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
@@ -54,6 +62,11 @@ class FakeClient:
             raise RuntimeError("Code: 241. MEMORY_LIMIT_EXCEEDED")
         self.inserts.append((table, data, column_names))
         self.events.append("insert " + table)
+
+
+def _alarm_inserts(client):
+    """The fleet.alarm inserts; a run also writes one fleet.station_daily row per station."""
+    return [i for i in client.inserts if i[0] == "fleet.alarm"]
 
 
 def _silent():
@@ -102,7 +115,7 @@ def test_run_no_publish_writes_alarms_only(monkeypatch):
     _env(monkeypatch, False)
     assert cli.main(["run", "--conf", "x", "--no-publish"]) == 0
     assert not published
-    assert len(client.inserts) == 1
+    assert [i[0] for i in client.inserts] == ["fleet.alarm", "fleet.station_daily"]
     table, data, cols = client.inserts[0]
     assert table == "fleet.alarm" and cols == cli.ALARM_COLS
     assert len(data) == 1 and data[0][:3] == ["A", "off_air", ""] and data[0][5] == "open"
@@ -112,8 +125,10 @@ def test_run_inserts_alarms_before_publishing(monkeypatch):
     client, published, events = _stub(monkeypatch, _silent())
     _env(monkeypatch, True)
     assert cli.main(["run", "--conf", "x"]) == 0
-    assert events == ["insert fleet.alarm", "publish fleet_board", "publish fleet_alarms"]
-    assert [p[2] is not None and p[3] for p in published] == ["sigmondb_public", "sigmondb_public"]
+    assert events == ["insert fleet.alarm", "insert fleet.station_daily",
+                      "publish fleet_board", "publish fleet_alarms", "publish fleet_site",
+                      "publish fleet_station", "publish fleet_receiver", "publish fleet_alarm_v3"]
+    assert [p[2] is not None and p[3] for p in published] == ["sigmondb_public"] * 6
     assert all(p[3] != "fleet" for p in published)
     rows = dict((t, r) for t, r, _, _ in published)
     assert rows["fleet_board"][0]["verdict"] == "off"
@@ -132,7 +147,7 @@ def test_failed_publish_exits_1_with_scrubbed_message_and_alarm_kept(monkeypatch
     assert cli.main(["run", "--conf", "x"]) == 1
     cap = capsys.readouterr()
     assert "FAILED" in cap.out and "sekret" not in cap.out + cap.err
-    assert events == ["insert fleet.alarm"]
+    assert events == ["insert fleet.alarm", "insert fleet.station_daily"]
 
 
 def test_run_reads_alarms_and_acks_with_their_windows(monkeypatch):
@@ -210,7 +225,7 @@ def test_alarm_datetimes_insert_as_utc_in_a_chicago_process(monkeypatch):
         before = _epoch(_now())
         assert cli.main(["run", "--conf", "x", "--no-publish"]) == 0
         after = _epoch(_now())
-        (table, data, cols), = client.inserts
+        (table, data, cols), = _alarm_inserts(client)
         row = dict(zip(cols, data[0]))
         for k in ("first_seen", "last_seen", "updated_at"):
             assert before <= int(row[k].timestamp()) <= after, k
@@ -259,7 +274,7 @@ def test_run_holds_alarms_of_stations_silent_under_an_ingest_stall(monkeypatch):
     client, published, _ = _stub(monkeypatch, act, [acked], map_rows=maprows)
     _env(monkeypatch, True)
     assert cli.main(["run", "--conf", "x"]) == 0
-    (table, data, cols), = client.inserts
+    (table, data, cols), = _alarm_inserts(client)
     written = [dict(zip(cols, r)) for r in data]
     assert [(w["station"], w["check"]) for w in written] == [("wd30", "ingest_stalled")]
     alarms = {t: r for t, r, _, _ in published}["fleet_alarms"]
@@ -276,7 +291,7 @@ def test_live_off_air_keeps_a_station_with_aged_out_history_off(monkeypatch):
     client, published, _ = _stub(monkeypatch, Activity(), [live])
     _env(monkeypatch, True)
     assert cli.main(["run", "--conf", "x"]) == 0
-    (table, data, cols), = client.inserts
+    (table, data, cols), = _alarm_inserts(client)
     row = dict(zip(cols, data[0]))
     assert (row["check"], row["state"], row["false_streak"]) == ("off_air", "acknowledged", 0)
     board = {t: r for t, r, _, _ in published}["fleet_board"]
@@ -419,3 +434,76 @@ def test_read_info_rebuilds_info_and_copes_with_empty(monkeypatch):
     info = cli.read_info(client)
     assert info.display == {"S": "Shack"}
     assert info.radio_host == {"b1-a-status.local": "AC0G-B1"}
+
+
+# --- v3: the site > station > receiver tables and the daily snapshot --------
+
+from fleetboard import board_v3  # noqa: E402
+from fleetboard.sources import HostReport  # noqa: E402
+
+V3_NAMES = {"fleet_site", "fleet_station", "fleet_receiver", "fleet_alarm_v3"}
+
+
+def _hosted():
+    now = _now()
+    act = _silent()
+    return Activity(last_arrival=act.last_arrival, days_active=act.days_active,
+                    hosts={"A": HostReport("A", "A1", (), "v3.90", "v3.90", 0, 0,
+                                           now, now)})
+
+
+def _published_names(published):
+    return tuple(t for t, _, _, _ in published)
+
+
+def test_run_publishes_old_and_v3_tables(monkeypatch):
+    client, published, _ = _stub(monkeypatch, _hosted())
+    _env(monkeypatch, True)
+    assert cli.main(["run", "--conf", "x"]) == 0
+    names = _published_names(published)
+    assert names[:2] == ("fleet_board", "fleet_alarms")
+    assert set(names[2:]) == V3_NAMES and len(names) == 6
+
+
+def test_run_writes_daily_snapshot(monkeypatch):
+    client, published, _ = _stub(monkeypatch, _hosted())
+    _env(monkeypatch, False)
+    assert cli.main(["run", "--conf", "x", "--no-publish"]) == 0
+    assert not published
+    ins = {t: (d, c) for t, d, c in client.inserts}
+    data, cols = ins["fleet.station_daily"]
+    assert cols == cli.DAILY_COLS
+    row = dict(zip(cols, data[0]))
+    assert row["station"] == "A" and row["day"] == _now().date()
+    assert row["release"] == "v3.90" and row["worst"]
+    assert row["built_at"].tzinfo is not None
+
+
+def test_v3_failure_keeps_old_board(monkeypatch, capsys):
+    client, published, _ = _stub(monkeypatch, _hosted())
+    _env(monkeypatch, True)
+
+    def boom(*a, **k):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(board_v3, "build_v3", boom)
+    assert cli.main(["run", "--conf", "x"]) == 1
+    assert _published_names(published) == ("fleet_board", "fleet_alarms")
+    err = capsys.readouterr().err
+    assert "run: v3 FAILED (RuntimeError: kaboom); the old board still publishes" in err
+
+
+def test_failed_snapshot_insert_counts_as_v3_failure(monkeypatch, capsys):
+    client, published, _ = _stub(monkeypatch, _hosted())
+    _env(monkeypatch, True)
+    real = cli._insert
+
+    def picky(c, table, rows, cols):
+        if table == "fleet.station_daily":
+            raise RuntimeError("no disk")
+        return real(c, table, rows, cols)
+
+    monkeypatch.setattr(cli, "_insert", picky)
+    assert cli.main(["run", "--conf", "x"]) == 1
+    assert _published_names(published) == ("fleet_board", "fleet_alarms")
+    assert "v3 FAILED (RuntimeError: no disk)" in capsys.readouterr().err

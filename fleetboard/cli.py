@@ -16,7 +16,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from fleetboard import alarms as al
-from fleetboard import board, ddl, release, sources
+from fleetboard import alias, board, board_v3, ddl, hierarchy, release, sources
 from fleetboard.checks import drift_hold, evaluate
 from fleetboard.info import load_info, parse_info_lines
 from fleetboard.stations import fold, load_map, parse_map_lines
@@ -34,6 +34,8 @@ MAP_COLS = ["name", "grid6", "source", "reporter", "is_alias", "expect_add",
             "expect_drop", "loaded_at"]
 INFO_COLS = ["kind", "key", "callsign", "grid4", "operator_name", "display_name",
              "radiods", "loaded_at"]
+DAILY_COLS = ["day", "station", "role", "release", "baseline", "version_state",
+              "n_fault", "n_drift", "worst", "built_at"]
 ACK_DAYS = 30
 
 
@@ -202,7 +204,8 @@ def cmd_run(a):
         print("run: fleet.station_map is empty; no station map, so nothing judged, "
               "written or published (load it with load-map)", file=sys.stderr)
         return 2
-    acts = fold(sources.fetch(client, now), stations)
+    acts_raw = sources.fetch(client, now)
+    acts = fold(acts_raw, stations)
     prev = read_alarms(client, now)
     acks = read_acks(client, now)
     since = now - timedelta(days=sources.BASELINE_DAYS + 1)
@@ -224,23 +227,42 @@ def cmd_run(a):
             merged[key] = c
         else:
             merged.pop(key, None)
-    if a.no_publish:
-        return 0
     latest = release.latest(RELEASE_CACHE, now)
     if latest is None:
         print("run: no blessed sigmond release known (GitHub unanswered, no cache); "
               "the version column judges no station", file=sys.stderr, flush=True)
-    tables = board.build(stations, acts, list(merged.values()), findings,
-                         publish.now_utc(), excluded_hours=hours, now=now,
-                         latest_release=latest)
+    built_at = publish.now_utc()
+    live = list(merged.values())
+    tables = board.build(stations, acts, live, findings, built_at,
+                         excluded_hours=hours, now=now, latest_release=latest)
+    names, schemas, rc = tuple(board.SCHEMAS), dict(board.SCHEMAS), 0
+    try:
+        key = alias.load_key()
+        fleet = hierarchy.assemble(stations, acts_raw.hosts, read_info(client), alias_key=key)
+        v3 = board_v3.build_v3(fleet, tables["fleet_board"], live, now, built_at, latest,
+                               alias_key=key)
+        daily = [[now.date()] + [r[c] for c in DAILY_COLS[1:-1]] + [now]
+                 for r in v3["fleet_station"]]
+        if daily:
+            _insert(client, "fleet.station_daily", daily, DAILY_COLS)
+    except Exception as e:
+        print("run: v3 FAILED (%s: %s); the old board still publishes"
+              % (type(e).__name__, e), file=sys.stderr, flush=True)
+        rc = 1
+    else:
+        tables = {**tables, **v3}
+        names += tuple(board_v3.SCHEMAS_V3)
+        schemas.update(board_v3.SCHEMAS_V3)
+    if a.no_publish:
+        return rc
     fails = publish.publish(tables, hosts, user, password, timeout=a.timeout,
-                            out=lambda s: print(s, flush=True), names=tuple(board.SCHEMAS),
-                            schemas=board.SCHEMAS, database=publish.DATABASE)
+                            out=lambda s: print(s, flush=True), names=names,
+                            schemas=schemas, database=publish.DATABASE)
     if fails:
         print("run: %d of %d host+table replacements FAILED"
-              % (len(fails), len(hosts) * len(board.SCHEMAS)), file=sys.stderr)
+              % (len(fails), len(hosts) * len(names)), file=sys.stderr)
         return 1
-    return 0
+    return rc
 
 
 def build_parser():
