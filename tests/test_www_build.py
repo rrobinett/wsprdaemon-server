@@ -120,3 +120,41 @@ def test_snapshot_must_be_a_snapshot(tmp_path):
     run = subprocess.run([sys.executable, BUILD, "--snapshot", str(bad), str(tmp_path / "t.html")],
                          capture_output=True, text=True)
     assert run.returncode != 0
+
+
+# The fleetboard pages: page.html + logic.js, and page_v3.html + logic_v3.js.
+FB_BUILD = os.path.join(REPO, "fleetboard", "www", "build_page.py")
+
+
+@pytest.fixture(scope="module")
+def fleetboard_built(tmp_path_factory):
+    out = tmp_path_factory.mktemp("fb") / "fleetboard.html"
+    v3 = out.parent / "fleetboard-v3.html"
+    subprocess.run([sys.executable, FB_BUILD, str(out), str(v3)], capture_output=True, text=True, check=True)
+    return out.read_text(), v3.read_text()
+
+
+def test_fleetboard_builds_both_pages(fleetboard_built):
+    old, v3 = fleetboard_built
+    assert "<!-- LOGIC -->" not in old and "function loadAll" in old
+    assert "<!-- LOGIC -->" not in v3 and "function groupBySite" in v3
+    assert "function groupBySite" not in old
+
+
+def test_fleetboard_v3_marker_replaced_once_and_no_script_close_in_logic(fleetboard_built):
+    _, v3 = fleetboard_built
+    logic = open(os.path.join(REPO, "fleetboard", "www", "logic_v3.js"), encoding="utf-8").read()
+    assert "</script" not in logic
+    assert v3.count("function groupBySite") == 1
+    assert v3.count("</script>") == 2  # logic, page script
+    assert "Capacity, devices, clients and archive arrive with each station's heartbeat." in v3
+
+
+def test_fleetboard_no_argument_writes_both_into_dist(tmp_path):
+    """A copy of the www directory, so the run writes its dist/ under tmp, not the repo."""
+    import shutil
+    www = tmp_path / "www"
+    shutil.copytree(os.path.dirname(FB_BUILD), www, ignore=shutil.ignore_patterns("dist", "node_modules"))
+    subprocess.run([sys.executable, str(www / "build_page.py")], capture_output=True, text=True, check=True)
+    assert "function loadAll" in (www / "dist" / "fleetboard.html").read_text()
+    assert "function groupBySite" in (www / "dist" / "fleetboard-v3.html").read_text()

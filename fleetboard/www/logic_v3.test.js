@@ -1,0 +1,99 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const L = require("./logic_v3.js");
+
+const NOW = Date.UTC(2026, 11, 3, 12, 0, 0);
+const T = NOW / 1000;
+
+const sites = [
+  {callsign: "AC0G", grid4: "EN16", operator_name: null, n_stations: 1, worst: "ok", rank: 2, built_at_utc: T},
+  {callsign: "AC0G", grid4: "EM38", operator_name: "Michael", n_stations: 2, worst: "off", rank: 1, built_at_utc: T},
+];
+const st = (o) => Object.assign({display_name: null, feed: null, seen_through: null, release: null, baseline: null,
+  version_state: "unreported", n_fault: null, n_drift: null, last_report_utc: null, stale: 0, capacity: null,
+  devices: null, clients: null, archive: null, n_open: 0, n_acked: 0, worst: "grey", rank: 5, built_at_utc: T}, o);
+const stations = [
+  st({station: "AC0G-ND", callsign: "AC0G", grid4: "EN16", role: "station", feed: "drift", release: "v3.96",
+    version_state: "current", n_fault: 0, n_drift: 1, last_report_utc: T - 600, worst: "ok", rank: 3}),
+  st({station: "AC0G-B2", callsign: "AC0G", grid4: "EM38", role: "transporter", feed: "drift", release: "v3.95",
+    version_state: "behind", n_fault: 1, n_drift: 0, last_report_utc: T - 90000, stale: 1, worst: "off", rank: 1,
+    display_name: "B2 <b>box</b>"}),
+  st({station: "RADIO-1a2b3c4d", callsign: "AC0G", grid4: "EM38", role: "radio host", seen_through: "AC0G-B2",
+    version_state: "unknown", rank: 2}),
+];
+const receivers = [
+  {receiver: "AC0G-B1B", station: "AC0G-B2", radio_host: "RADIO-1a2b3c4d", grid6: "EM38ab", verdict: "ok",
+    sources: JSON.stringify({ft8: {expected: true, last_arrival_utc: T - 60, state: "ok"}}),
+    spots_vs_usual: "{}", n_open: 0, n_acked: 0, rank: 2, built_at_utc: T},
+  {receiver: "AC0G-B1A", station: "AC0G-B2", radio_host: null, grid6: "EM38ab", verdict: "off",
+    sources: JSON.stringify({wspr_noise: {expected: true, last_arrival_utc: null, state: "silent"}}),
+    spots_vs_usual: "{}", n_open: 1, n_acked: 0, rank: 1, built_at_utc: T},
+];
+const alarms = [
+  {level: "station", station: "AC0G-B2", receiver: null, check: "drift_fault", subject: "x", first_seen_utc: T,
+    last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T},
+  {level: "receiver", station: "AC0G-B2", receiver: "AC0G-B1A", check: "silent", subject: "wspr_noise",
+    first_seen_utc: T, last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T},
+];
+
+test("cellText: null reads not reported yet, zero stays zero", () => {
+  assert.equal(L.cellText(null), "not reported yet");
+  assert.equal(L.cellText(undefined), "not reported yet");
+  assert.equal(L.cellText(0), "0");
+});
+
+test("groupBySite groups stations and receivers in rank order", () => {
+  const g = L.groupBySite(sites, stations, receivers, alarms);
+  assert.deepEqual(g.map(x => x.site.callsign + " " + x.site.grid4), ["AC0G EM38", "AC0G EN16"]);
+  assert.deepEqual(g[0].stations.map(x => x.station.station), ["AC0G-B2", "RADIO-1a2b3c4d"]);
+  assert.deepEqual(g[1].stations.map(x => x.station.station), ["AC0G-ND"]);
+  assert.deepEqual(g[0].stations[0].receivers.map(r => r.receiver), ["AC0G-B1A", "AC0G-B1B"]);
+  assert.equal(g[0].stations[0].alarms.length, 1);
+  assert.equal(g[0].stations[0].receivers[0].alarms.length, 1);
+});
+
+test("lagOrder: behind first, unreported after unknown, current last", () => {
+  const rows = ["current", "unreported", "behind", "unknown", "ahead", "candidate"].map((v, i) => ({station: "S" + i, version_state: v}));
+  assert.deepEqual(L.lagOrder(rows).map(r => r.version_state),
+    ["behind", "unknown", "unreported", "candidate", "ahead", "current"]);
+  const ties = L.lagOrder([{station: "B", version_state: "behind"}, {station: "A", version_state: "behind"}]);
+  assert.deepEqual(ties.map(r => r.station), ["A", "B"]);
+});
+
+test("gridGroups sorts by grid4 and lists each site once", () => {
+  const g = L.gridGroups(sites);
+  assert.deepEqual(g.map(x => x.grid4), ["EM38", "EN16"]);
+  assert.equal(g.reduce((n, x) => n + x.sites.length, 0), 2);
+});
+
+test("parseHash / formatHash", () => {
+  assert.equal(L.parseHash("#view=lag").view, "lag");
+  assert.equal(L.parseHash("#view=grid").view, "grid");
+  assert.equal(L.parseHash("#view=bogus").view, "site");
+  assert.equal(L.parseHash("").view, "site");
+  for (const v of ["site", "lag", "grid"]) assert.equal(L.parseHash(L.formatHash({view: v})).view, v);
+});
+
+test("renderSite: escaped, no .local, unreported capacity says so", () => {
+  const g = L.groupBySite(sites, stations, receivers, alarms)[0];
+  const h = L.renderSite(g, NOW);
+  assert.ok(!h.includes(".local"));
+  assert.ok(h.includes("not reported yet"));
+  assert.ok(h.includes("AC0G EM38"));
+  assert.ok(h.includes("operator: Michael"));
+  assert.ok(h.includes("B2 &lt;b&gt;box&lt;/b&gt;"));
+  assert.ok(!h.includes("<b>box"));
+  assert.ok(h.includes("seen through AC0G-B2; reports nothing itself"));
+  assert.ok(h.includes("stale"));
+  assert.ok(h.includes("AC0G-B1A"));
+  assert.ok(h.includes("drift_fault"));
+});
+
+test("renderSite: an unnamed operator", () => {
+  const g = L.groupBySite(sites, stations, receivers, alarms)[1];
+  assert.ok(L.renderSite(g, NOW).includes("operator not named"));
+});
+
+test("esc covers the five characters", () => {
+  assert.equal(L.esc(`&<>"'`), "&amp;&lt;&gt;&quot;&#39;");
+});

@@ -1,0 +1,263 @@
+// Page logic for the public fleet board, v3.  No DOM, no modules.
+// The page inlines this file; node tests load it with require.
+
+const ENDPOINTS = ["https://db2.wspr.live/", "https://wd1.wsprdaemon.org/", "https://wd2.wsprdaemon.org/"];
+const FETCH_TIMEOUT_MS = 10000;
+const STALE_AFTER_S = 900;          // a board built more than 15 minutes ago greys out
+const TABLES_V3 = ["fleet_site", "fleet_station", "fleet_receiver", "fleet_alarm_v3"];
+const VIEWS = ["site", "lag", "grid"];
+const LAG_ORDER = ["behind", "unknown", "unreported", "candidate", "ahead", "current"];
+const NUMERIC_TYPE = /^(Nullable\()?(U?Int\d+|Float\d+)\)?$/;
+const NOT_REPORTED = "not reported yet";
+
+function esc(s) {
+  return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g,
+    (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
+
+function cellText(value) {
+  return value === null || value === undefined ? NOT_REPORTED : String(value);
+}
+
+function parseHash(hash) {
+  const h = String(hash || "").replace(/^#/, "");
+  for (const part of h.split(";")) {
+    if (part.slice(0, 5) !== "view=") continue;
+    const v = part.slice(5);
+    if (VIEWS.indexOf(v) >= 0) return {view: v};
+  }
+  return {view: "site"};
+}
+
+function formatHash(state) {
+  return state && state.view && state.view !== "site" && VIEWS.indexOf(state.view) >= 0 ? "#view=" + state.view : "#";
+}
+
+function parseJson(text) {
+  if (text && typeof text === "object") return text;
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" ? v : {};
+  } catch (e) { return {}; }
+}
+
+function byRankThenName(key) {
+  return (a, b) => (Number(a.rank) - Number(b.rank)) || String(a[key]).localeCompare(String(b[key]));
+}
+
+function staleness(builtAtUtc, nowMs) {
+  const b = Number(builtAtUtc);
+  if (!b) return "stale";
+  return nowMs / 1000 - b > STALE_AFTER_S ? "stale" : "fresh";
+}
+
+function ageText(seconds) {
+  const s = Math.max(0, seconds);
+  if (s < 3600) return Math.max(1, Math.round(s / 60)) + " min";
+  if (s < 48 * 3600) return Math.floor(s / 3600) + " h";
+  return Math.floor(s / 86400) + " d";
+}
+
+function utcText(unix) {
+  const d = new Date(Number(unix) * 1000);
+  if (!isFinite(d.getTime())) return "unknown time";
+  return d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+}
+
+function maxBuiltAt(rows) {
+  let m = 0;
+  for (const r of rows || []) { const b = Number(r.built_at_utc) || 0; if (b > m) m = b; }
+  return m;
+}
+
+// Sites in rank order; each holds its stations (rank order), each station its receivers and alarms.
+function groupBySite(sites, stations, receivers, alarms) {
+  const key = (callsign, grid4) => callsign + " " + grid4;
+  const bySite = new Map();
+  const out = [];
+  for (const site of (sites || []).slice().sort(byRankThenName("callsign"))) {
+    const g = {site, stations: [], alarms: []};
+    bySite.set(key(site.callsign, site.grid4), g);
+    out.push(g);
+  }
+  const byStation = new Map();
+  for (const s of (stations || []).slice().sort(byRankThenName("station"))) {
+    const g = bySite.get(key(s.callsign, s.grid4));
+    if (!g) continue;
+    const entry = {station: s, receivers: [], alarms: []};
+    g.stations.push(entry);
+    byStation.set(s.station, entry);
+  }
+  const byReceiver = new Map();
+  for (const r of (receivers || []).slice().sort(byRankThenName("receiver"))) {
+    const entry = byStation.get(r.station);
+    if (!entry) continue;
+    const copy = Object.assign({}, r, {alarms: []});
+    entry.receivers.push(copy);
+    byReceiver.set(r.station + "\n" + r.receiver, copy);
+  }
+  for (const a of alarms || []) {
+    if (a.level === "receiver") {
+      const r = byReceiver.get(a.station + "\n" + a.receiver);
+      if (r) r.alarms.push(a);
+    } else if (a.level === "station") {
+      const e = byStation.get(a.station);
+      if (e) e.alarms.push(a);
+    }
+  }
+  return out;
+}
+
+// Most behind first; within a state, by station name.
+function lagOrder(stations) {
+  const pos = (s) => { const i = LAG_ORDER.indexOf(s.version_state); return i < 0 ? LAG_ORDER.length : i; };
+  return (stations || []).slice().sort((a, b) => (pos(a) - pos(b)) || String(a.station).localeCompare(String(b.station)));
+}
+
+function gridGroups(sites) {
+  const m = new Map();
+  for (const s of sites || []) {
+    if (!m.has(s.grid4)) m.set(s.grid4, []);
+    m.get(s.grid4).push(s);
+  }
+  return Array.from(m.keys()).sort().map((grid4) =>
+    ({grid4, sites: m.get(grid4).slice().sort(byRankThenName("callsign"))}));
+}
+
+function alarmLine(a) {
+  return '<div class="alarm' + (a.state === "acknowledged" ? " acked" : "") + '"><b>' + esc(a.check) + "</b>" +
+    (a.subject ? " " + esc(a.subject) : "") + " (" + esc(a.state) + "), first seen " + esc(utcText(a.first_seen_utc)) + "</div>";
+}
+
+function faultsText(s) {
+  if (s.n_fault === null || s.n_fault === undefined) return NOT_REPORTED;
+  return s.n_fault + " fault, " + cellText(s.n_drift) + " drift";
+}
+
+function reportText(s, nowMs) {
+  if (s.last_report_utc === null || s.last_report_utc === undefined) return NOT_REPORTED;
+  const age = ageText(nowMs / 1000 - Number(s.last_report_utc)) + " ago";
+  return Number(s.stale) === 1 ? '<span class="dim">' + esc(age) + ' <b class="stalemark">stale</b></span>' : esc(age);
+}
+
+function sourcesText(r) {
+  const src = parseJson(r.sources);
+  const parts = Object.keys(src).sort().map((k) => k.replace(/_/g, " ") + " " + cellText(src[k] && src[k].state));
+  return parts.length ? parts.join("; ") : NOT_REPORTED;
+}
+
+const STATION_HEAD = ["Station", "Role", "Release", "Faults / drift", "Last report", "Feed", "Capacity", "Devices", "Clients"];
+
+function stationRows(e, nowMs) {
+  const s = e.station;
+  const name = (s.display_name ? esc(s.display_name) + ' <span class="grid6">' + esc(s.station) + "</span>" : esc(s.station));
+  let h = '<tr class="row v-' + esc(s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + name + "</td><td>" + esc(s.role) + "</td>";
+  if (s.role === "radio host" && s.seen_through) {
+    h += '<td colspan="7" class="empty">seen through ' + esc(s.seen_through) + "; reports nothing itself</td></tr>";
+  } else {
+    h += '<td class="mono">' + esc(cellText(s.release)) + " " + esc(s.version_state) + "</td>" +
+      '<td class="mono">' + esc(faultsText(s)) + "</td>" +
+      '<td class="mono">' + reportText(s, nowMs) + "</td>" +
+      '<td class="mono">' + esc(cellText(s.feed)) + "</td>" +
+      '<td class="mono">' + esc(cellText(s.capacity)) + "</td>" +
+      '<td class="mono">' + esc(cellText(s.devices)) + "</td>" +
+      '<td class="mono">' + esc(cellText(s.clients)) + "</td></tr>";
+  }
+  for (const a of e.alarms || []) h += '<tr class="sub"><td colspan="9">' + alarmLine(a) + "</td></tr>";
+  for (const r of e.receivers || []) {
+    h += '<tr class="sub rx v-' + esc(r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
+      "<td>receiver</td>" +
+      '<td colspan="7">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
+    for (const a of r.alarms || []) h += '<tr class="sub"><td colspan="9"><div class="indent">' + alarmLine(a) + "</div></td></tr>";
+  }
+  return h;
+}
+
+// One site block as an escaped HTML string.
+function renderSite(g, nowMs) {
+  const site = g.site;
+  const op = site.operator_name ? "operator: " + esc(site.operator_name) : "operator not named";
+  return '<section class="site v-' + esc(site.worst) + '"><h2>' + esc(site.callsign) + " " + esc(site.grid4) + "</h2>" +
+    '<div class="meta">' + op + '</div><div class="tscroll"><table><thead><tr>' +
+    STATION_HEAD.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>" +
+    g.stations.map((e) => stationRows(e, nowMs)).join("") + "</tbody></table></div></section>";
+}
+
+function renderLag(stations, nowMs) {
+  const rows = lagOrder(stations).map((s) =>
+    '<tr class="row v-' + esc(s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + esc(s.display_name || s.station) +
+    "</td><td>" + esc(s.callsign) + " " + esc(s.grid4) + '</td><td class="mono">' + esc(cellText(s.release)) +
+    '</td><td class="mono">' + esc(s.version_state) + '</td><td class="mono">' + reportText(s, nowMs) + "</td></tr>");
+  return '<div class="tscroll"><table><thead><tr>' +
+    ["Station", "Site", "Release", "Version state", "Last report"].map((c) => "<th>" + c + "</th>").join("") +
+    "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
+}
+
+function renderGrid(sites) {
+  return gridGroups(sites).map((g) => "<section><h2>" + esc(g.grid4) + "</h2>" +
+    g.sites.map((s) => '<div class="row v-' + esc(s.worst) + '">' + esc(s.callsign) + " " + esc(s.grid4) + " &mdash; " +
+      (s.operator_name ? esc(s.operator_name) : "operator not named") + ", " + esc(s.n_stations) + " station" +
+      (Number(s.n_stations) === 1 ? "" : "s") + "</div>").join("") + "</section>").join("");
+}
+
+function renderFleetAlarms(alarms) {
+  return (alarms || []).filter((a) => a.level === "fleet").map(alarmLine).join("");
+}
+
+function coerceRows(rows, meta) {
+  const cols = (meta || []).filter((m) => NUMERIC_TYPE.test(m.type)).map((m) => m.name);
+  for (const row of rows) {
+    for (const c of cols) if (row[c] !== null && row[c] !== undefined) row[c] = Number(row[c]);
+  }
+  return rows;
+}
+
+function fetchOnce(fetchFn, url, timeoutMs) {
+  const ctl = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => { ctl.abort(); reject(new Error("timeout")); }, timeoutMs);
+  });
+  const work = (async () => {
+    const resp = await fetchFn(url, {signal: ctl.signal});
+    if (resp && resp.ok) return resp.json();
+    throw new Error("error answer");
+  })();
+  work.catch(() => {});
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
+// One table, whole, from the first endpoint that answers with data.
+async function fetchTable(fetchFn, table, timeoutMs = FETCH_TIMEOUT_MS) {
+  const q = "SELECT * FROM sigmondb_public." + table + " FORMAT JSON";
+  let last = "no endpoint";
+  for (const base of ENDPOINTS) {
+    try {
+      const body = await fetchOnce(fetchFn, base + "?query=" + encodeURIComponent(q), timeoutMs);
+      if (!body || !Array.isArray(body.data)) { last = base + " sent no data"; continue; }
+      return {rows: coerceRows(body.data, body.meta)};
+    } catch (e) {
+      last = base + (e.message === "timeout" ? " timed out" : e.message === "error answer" ? " sent an error" : " unreachable");
+    }
+  }
+  throw new Error(table + ": " + last);
+}
+
+// Never returns old rows: when no endpoint answers, data is null and lastGoodMs names the
+// time of the last successful load, so the page cannot keep showing stale green.
+async function loadAll(fetchFn, last, nowMs, timeoutMs = FETCH_TIMEOUT_MS) {
+  try {
+    const [sites, stations, receivers, alarms] = await Promise.all(
+      TABLES_V3.map((t) => fetchTable(fetchFn, t, timeoutMs)));
+    return {data: {sites: sites.rows, stations: stations.rows, receivers: receivers.rows, alarms: alarms.rows},
+      asOfMs: nowMs, error: null, lastGoodMs: nowMs};
+  } catch (e) {
+    return {data: null, asOfMs: null, error: "No public endpoint answered (" + e.message + ")",
+      lastGoodMs: last && last.asOfMs ? last.asOfMs : null};
+  }
+}
+
+if (typeof module !== "undefined") {
+  module.exports = {ENDPOINTS, STALE_AFTER_S, esc, cellText, parseHash, formatHash, parseJson, staleness, ageText, utcText,
+    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll};
+}
