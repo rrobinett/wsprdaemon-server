@@ -215,13 +215,22 @@ def _num(field):
         return None
 
 
+def _complete(muf, snr_med, snr_lo, snr_hi):
+    """A PathPred only when MUF and the whole SNR triple parsed; otherwise all-None, so a page
+    or row cut short (say, a run killed on a timeout) never reaches reliability() half-filled."""
+    if None in (muf, snr_med, snr_lo, snr_hi):
+        return NULL_PRED
+    return PathPred(muf, snr_med, snr_lo, snr_hi, None)
+
+
 def parse_voacap(text):
     """voacapl method-20 output -> {(bearing_bin, dist_bin, band): PathPred}.
 
     The deck echo at the top names the circuits and the frequencies; every circuit's bins and
-    bands get a key, and a circuit without a page maps to all-None.  Each page gives the MUF
-    (FREQ row, second field), SNR, SNR LW and SNR UP per frequency.  The page prints SNR to
-    1 dB (a known limit, up to about 0.03 in reliability).  Method 20 prints no LUF.
+    bands get a key.  A circuit without a page, or with a page cut short, maps to all-None.
+    Each page gives the MUF (FREQ row, second field), SNR, SNR LW and SNR UP per frequency.
+    The page prints SNR to 1 dB (a known limit, up to about 0.03 in reliability).  Method 20
+    prints no LUF.
     """
     lines = text.splitlines()
     bands, circuits = None, {}
@@ -255,7 +264,7 @@ def parse_voacap(text):
                 continue
             vals = [_num(rows[r][2 + i]) if r in rows else None
                     for r in ("SNR", "SNR LW", "SNR UP")]
-            out[(b, d, band)] = PathPred(muf, vals[0], vals[1], vals[2], None)
+            out[(b, d, band)] = _complete(muf, *vals)
 
     for ln in lines:
         m = _PAGE_PATH.match(ln)
@@ -321,7 +330,8 @@ _COLUMN = re.compile(r"^Column\s+(\d+):\s+(\S+)")
 
 def parse_iturhfprop(text, bands=MODEL_BANDS):
     """ITURHFProp report -> {band: PathPred} for every band in bands; a band without a row
-    maps to all-None.  MUF = BMUF; snr_lo = DlSN, snr_hi = DuSN.  P.533 reports no LUF."""
+    maps to all-None, as does a row missing BMUF, SNR, DuSN or DlSN.  MUF = BMUF;
+    snr_lo = DlSN, snr_hi = DuSN.  P.533 reports no LUF."""
     out = {b: NULL_PRED for b in bands}
     cols, inside = {}, False
     for ln in text.splitlines():
@@ -346,5 +356,5 @@ def parse_iturhfprop(text, bands=MODEL_BANDS):
             i = cols.get(name)
             return _num(f[i]) if i is not None and i < len(f) else None
 
-        out[band] = PathPred(col("BMUF"), col("SNR"), col("DlSN"), col("DuSN"), None)
+        out[band] = _complete(col("BMUF"), col("SNR"), col("DlSN"), col("DuSN"))
     return out

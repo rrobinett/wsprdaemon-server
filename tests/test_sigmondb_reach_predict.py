@@ -229,3 +229,24 @@ def test_every_deck_circuit_comes_back_to_its_own_bin(grid):
     assert set(got) == {(b, d, band) for b in range(36) for d in range(32)
                         for band in (103, 108, 114)}
     assert set(got.values()) == {NULL}
+
+
+def test_parse_voacap_nulls_a_page_cut_short():
+    # a run killed partway: the last page stops before its SNR LW / SNR UP rows
+    text = VOACAP_OUT.read_text()
+    cut = text[:text.rindex("RPWRG")]
+    cut = cut[:cut.rindex("\n") + 1]
+    got = parse_voacap(cut)
+    assert all(got[(9, 31, band)] == NULL for band in KINDS["wspr"].bands)
+    assert got[(5, 9, 21)] == PathPred(16.0, 27.0, 26.7, 25.5, None)
+
+
+def test_parse_iturhfprop_nulls_a_short_row():
+    text = P533_OUT.read_text()
+    row7 = next(ln for ln in text.splitlines() if ",    7.150," in ln)
+    short = text.replace(row7, ",".join(row7.split(",")[:7]))       # through SNR; no DuSN/DlSN
+    got = parse_iturhfprop(short)
+    assert got[7] == NULL
+    assert got[14].snr_med_db == 57.44
+    blank = text.replace(row7, row7.replace("  16.18,", "   nan?,"))  # DlSN unreadable
+    assert parse_iturhfprop(blank)[7] == NULL
