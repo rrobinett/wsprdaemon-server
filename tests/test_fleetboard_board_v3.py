@@ -151,14 +151,15 @@ NAME_COLS = ("station", "seen_through", "radio_host", "receiver")
 ODD_REPORTS = dict(ODD_HOSTS, **{
     "X1": host("X1", "10.0.0.5", []),
     "X2": host("X2", "host.example.com", [rx("ZZ/1", "", "zz99xx")], release="v3.95.7; rm -rf"),
-    "X3": HostReport("X3", "AC0G/X3", (), "v3.96", "weird", 0, 0, NOW, NOW)})
-FLEET_ODDER = assemble(MAP + [st("ZZ-1", "zz99xx", "ZZ/1")], ODD_REPORTS, INFO)
+    "X3": HostReport("X3", "AC0G/X3", (), "v3.96", "weird", 0, 0, NOW, NOW),
+    "X4": host("X4", "AC0G/X4", [rx("NG/1", "", "10.0.0.5")])})
+FLEET_ODDER = assemble(MAP + [st("ZZ-1", "zz99xx", "ZZ/1"), st("NG-1", "", "NG/1")], ODD_REPORTS, INFO)
 
 _PLAIN = r"[A-Za-z0-9][A-Za-z0-9/_-]*"
 _NONE = (None,)
 RULES = {
     "station": _PLAIN, "seen_through": _PLAIN, "radio_host": _PLAIN, "receiver": _PLAIN,
-    "callsign": _PLAIN, "grid4": r"([A-R]{2}[0-9]{2})?", "grid6": r"[A-Za-z0-9]{0,6}",
+    "callsign": _PLAIN, "grid4": r"([A-R]{2}[0-9]{2})?", "grid6": r"(?i:[A-R]{2}[0-9]{2}([a-x]{2})?)?",
     "release": r"v\d+(\.\d+){1,3}", "baseline": r"blessed|candidate|none",
     "role": r"station|transporter|radio host", "feed": r"drift",
     "version_state": r"current|behind|ahead|candidate|unknown|unjudged|unreported",
@@ -217,6 +218,10 @@ def test_station_supplied_strings_are_shape_checked():
     assert row(t["fleet_station"], station="X3")["baseline"] is None
     assert row(t["fleet_station"], station="X3")["release"] == "v3.96"
     assert row(t["fleet_site"], callsign="AC0G", grid4="EM38")["operator_name"] == "Michael Hauan"
+    # A map station with no grid takes the report's; a non-grid one publishes "" and picks no site.
+    assert row(t["fleet_receiver"], receiver="NG-1")["grid6"] == ""
+    assert row(t["fleet_station"], station="X4")["grid4"] == ""
+    assert row(t["fleet_receiver"], receiver="AC0G-B1A")["grid6"] == "EM38ww"
 
 
 # Beyond the brief's six: the clarified edge cases.

@@ -71,6 +71,15 @@ def _public_baseline(v: str | None) -> str | None:
     return v if v in _BASELINES else None
 
 
+_GRID6 = re.compile(r"[A-R]{2}[0-9]{2}([a-x]{2})?", re.IGNORECASE)
+
+
+def _public_grid6(v: str) -> str:
+    """A receiver grid as published: at most six characters of a grid square, else ""."""
+    v = v[:6] if isinstance(v, str) else ""
+    return v if _GRID6.fullmatch(v) else ""
+
+
 def _public_grid4(v: str) -> str:
     return v if isinstance(v, str) and _GRID4.fullmatch(v) else ""
 
@@ -185,7 +194,7 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     for name, rec in fleet.receivers.items():
         b = board.get(name, {})
         rrows.append({"receiver": name, "station": rec.station, "radio_host": rec.radio_host,
-                      "grid6": rec.grid6[:6], "verdict": b.get("verdict", "grey"),
+                      "grid6": _public_grid6(rec.grid6), "verdict": b.get("verdict", "grey"),
                       "sources": b.get("sources", "{}"), "spots_vs_usual": b.get("spots_vs_usual", "{}"),
                       "n_open": rx_open.get(name, 0), "n_acked": rx_acked.get(name, 0),
                       "rank": 0, "built_at_utc": built_at})

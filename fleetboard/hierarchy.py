@@ -15,7 +15,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from .alias import alias
-from .info import Info
+from .info import GRID4, Info
 from .sources import HostReport, ReceiverRef
 from .stations import Station
 
@@ -77,7 +77,7 @@ def _reporter_ids(s: Station) -> tuple[str, ...]:
 
 def _grid4(grids) -> str:
     """The most common grid4 among grid6 values, ties alphabetical; "" when none."""
-    counts = Counter(g[:4] for g in grids if len(g) >= 4)
+    counts = Counter(g[:4] for g in grids if GRID4.match(g[:4]))
     if not counts:
         return ""
     return min(counts, key=lambda g: (-counts[g], g))
