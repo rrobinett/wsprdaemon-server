@@ -153,3 +153,16 @@ def test_receiver_reporter_ids_are_the_union_of_sources():
     f = assemble(m, {}, Info({}, {}, {}))
     assert f.receivers["AC0G-ND"].reporter_ids == ("AC0G/ND", "AC0G-ND")
     assert f.stations["AC0G-ND"].site == ("AC0G", "EN16")
+
+
+def test_unmapped_odd_radiod_names_are_hashed():
+    import hashlib
+    hosts = {"AC0G-ND": host("AC0G-ND", "AC0G/ND", [rx("AC0G/ND", "nd-rx888.local", "EN16ov")]),
+             "W2NAF": host("W2NAF", "W2NAF", [rx("W2NAF", "10.0.0.5", "FN21ei")])}
+    f = assemble(MAP, hosts, Info({}, {}, {}))
+    want = {"RADIO-" + hashlib.sha256(r.encode()).hexdigest()[:8] for r in ("nd-rx888.local", "10.0.0.5")}
+    assert {f.receivers["AC0G-ND"].radio_host, f.receivers["W2NAF"].radio_host} == want
+    assert want <= set(f.stations)
+    # The -status.local form still gives its stem, in any case.
+    f = assemble(MAP, {"X": host("X", "X1", [rx("W2NAF", "W2NAF-Status.LOCAL")])}, Info({}, {}, {}))
+    assert f.receivers["W2NAF"].radio_host == "W2NAF"

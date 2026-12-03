@@ -10,6 +10,7 @@ sorted so the pages and tests see one order.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from .sources import HostReport, ReceiverRef
 from .stations import Station
 
 ROLES = ("station", "transporter", "radio host")
-_STATUS_SUFFIX = "-status.local"
+_STATUS_NAME = re.compile(r"([a-z0-9][a-z0-9-]*)-status\.local", re.IGNORECASE)
 
 
 @dataclass
@@ -57,13 +58,16 @@ def callsign_of(reporter_id: str) -> str:
 
 def _machine(radiod_id: str, info: Info) -> str:
     """The station a radiod runs on: the hand-kept mapping, else the radiod
-    name less its -status.local, uppercased."""
+    name less its -status.local, uppercased.  Any other radiod name (an
+    address, a plain .local host) becomes RADIO-<8 hex of its sha256>, so no
+    reach leaks into a public row."""
     rid = radiod_id.lower()
     if rid in info.radio_host:
         return info.radio_host[rid]
-    if rid.endswith(_STATUS_SUFFIX):
-        rid = rid[:-len(_STATUS_SUFFIX)]
-    return rid.upper()
+    m = _STATUS_NAME.fullmatch(rid)
+    if m:
+        return m.group(1).upper()
+    return "RADIO-" + hashlib.sha256(rid.encode("utf-8", "replace")).hexdigest()[:8]
 
 
 def _reporter_ids(s: Station) -> tuple[str, ...]:

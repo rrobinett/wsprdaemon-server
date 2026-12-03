@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fleetboard.alarms import Alarm  # noqa: E402
+from fleetboard.board import _unix  # noqa: E402
 from fleetboard.board_v3 import SCHEMAS_V3, build_v3  # noqa: E402
 from fleetboard.hierarchy import assemble  # noqa: E402
 from fleetboard.info import Info  # noqa: E402
@@ -129,11 +130,25 @@ def test_site_worst_and_operator():
     assert s["worst"] == "off" and s["rank"] == 0 and s["operator_name"] == "Michael Hauan"
 
 
+ODD_HOSTS = dict(HOSTS, **{
+    "foo.example.com": host("foo.example.com", "W3USR-02", [rx("W3USR-02", "ND-RX888.Local", "FN20xx")]),
+    "AC0G-ND": host("AC0G-ND", "AC0G/ND", [rx("AC0G/ND", "10.0.0.5", "EN16ov")])})
+FLEET_ODD = assemble(MAP, ODD_HOSTS, INFO)
+NAME_COLS = ("station", "seen_through", "radio_host", "receiver")
+
+
 def test_nothing_private_leaks():
+    for fleet in (FLEET, FLEET_ODD):
+        t = build_v3(fleet, BOARD_ROWS, LIVE_ALL_KINDS + [alarm("foo.example.com", "client_quiet", "wspr")],
+                     NOW, BUILT, "v3.95.6")
+        text = json.dumps(t)
+        assert not re.search(r"\.local", text, re.IGNORECASE) and "host_key" not in text
+        assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", text)
+        for n in t:
+            for r in t[n]:
+                for c in NAME_COLS:
+                    assert r.get(c) is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/_-]*", r[c]), (n, c, r[c])
     t = build_v3(FLEET, BOARD_ROWS, LIVE_ALL_KINDS, NOW, BUILT, "v3.95.6")
-    text = json.dumps(t)
-    assert ".local" not in text and "host_key" not in text
-    assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", text)
     for r in t["fleet_receiver"]:
         assert len(r["grid6"]) <= 6
     assert set(t) == set(SCHEMAS_V3) and all(set(r) == {c for c, _ in SCHEMAS_V3[n]} for n in t for r in t[n])
@@ -177,3 +192,30 @@ def test_ranks_and_built_at_everywhere():
     assert sta[0]["station"] == "AC0G-B2" and sta[-1]["station"] in ("AC0G-B1", "W3USR-02")
     assert row(t["fleet_station"], station="AC0G-B1")["rank"] >= len(sta) - 2
     assert all(r["built_at_utc"] == BUILT for n in t for r in t[n])
+
+
+def test_hostname_station_key_publishes_hashed():
+    import hashlib
+    t = build_v3(FLEET_ODD, BOARD_ROWS, [], NOW, BUILT, None)
+    h = "HOST-" + hashlib.sha256(b"foo.example.com").hexdigest()[:8]
+    assert row(t["fleet_station"], station=h)["feed"] == "drift"
+    assert row(t["fleet_receiver"], receiver="W3USR-02")["station"] == h
+    assert all(r["radio_host"] is None or r["radio_host"].startswith(("RADIO-", "AC0G-"))
+               for r in t["fleet_receiver"])
+
+
+def test_lifted_off_air_is_one_row():
+    early = T0 - timedelta(hours=5)
+    live = [alarm("AC0G-B1A", "off_air", "", state="acknowledged",
+                  numbers=json.dumps({"n": 2})),
+            Alarm("AC0G-B1B", "off_air", "", early, NOW - timedelta(hours=1), "acknowledged", 0,
+                  json.dumps({"n": 1}), NOW)]
+    a = build_v3(FLEET, BOARD_ROWS, live, NOW, BUILT, None)["fleet_alarm_v3"]
+    assert len(a) == 1
+    r = a[0]
+    assert (r["level"], r["station"], r["receiver"], r["subject"]) == ("station", "AC0G-B2", None, "")
+    assert r["first_seen_utc"] == _unix(early) and r["last_seen_utc"] == _unix(NOW)
+    assert r["state"] == "acknowledged"
+    assert json.loads(r["numbers"]) == {"n": 1}
+    live[0].state = "open"
+    assert build_v3(FLEET, BOARD_ROWS, live, NOW, BUILT, None)["fleet_alarm_v3"][0]["state"] == "open"

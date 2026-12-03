@@ -17,11 +17,14 @@ grey, ties by name; an acknowledged-only row ranks with the healthy.
 """
 from __future__ import annotations
 
+import hashlib
+import re
+from dataclasses import replace
 from datetime import datetime
 
 from .alarms import LIVE
 from .board import _public_alarm, _unix
-from .checks import DRIFT_STALE_S
+from .checks import DRIFT_STALE_S, INGEST_STATION
 from .release import version_state
 
 SCHEMAS_V3 = {
@@ -49,7 +52,15 @@ SCHEMAS_V3 = {
 
 _SEVERITY = {"off": 3, "warn": 2, "ok": 1, "grey": 0}
 _STATION_CHECKS = ("drift_fault", "test_restore")
-_FLEET_STATION = "wd30"
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_-]*")
+
+
+def _public_name(name: str | None) -> str | None:
+    """A station or receiver name as published: a plain name passes; anything
+    with a dot, colon or space (a hostname, an address) becomes HOST-<8 hex>."""
+    if name is None or _PLAIN_NAME.fullmatch(name):
+        return name
+    return "HOST-" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
 
 
 def _worst(verdicts, default: str = "grey") -> str:
@@ -79,7 +90,7 @@ def _levels(fleet, live):
     out = []
     for a in live:
         if a.check == "ingest_stalled":
-            out.append(("fleet", _FLEET_STATION, None))
+            out.append(("fleet", INGEST_STATION, None))
             continue
         rec = fleet.receivers.get(a.station)
         if rec is None:
@@ -102,6 +113,24 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     live = sorted((a for a in live_alarms if a.state in LIVE),
                   key=lambda a: (a.station, a.check, a.subject, a.first_seen))
     levels = _levels(fleet, live)
+    # A lifted off_air is one condition of the station: one row, not one per receiver.
+    merged: dict[str, int] = {}
+    pairs = []
+    for a, lv in zip(live, levels):
+        if a.check == "off_air" and lv[0] == "station":
+            i = merged.get(lv[1])
+            if i is None:
+                merged[lv[1]] = len(pairs)
+                pairs.append((a, lv))
+            else:
+                b = pairs[i][0]
+                first = a if a.first_seen < b.first_seen else b
+                pairs[i] = (replace(first, first_seen=min(a.first_seen, b.first_seen),
+                                    last_seen=max(a.last_seen, b.last_seen),
+                                    state="open" if "open" in (a.state, b.state) else "acknowledged"),
+                            lv)
+            continue
+        pairs.append((a, lv))
     board = {r["station"]: r for r in board_rows}
 
     arows = []
@@ -110,7 +139,7 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     rx_open: dict[str, int] = {}
     rx_acked: dict[str, int] = {}
     st_warn: set[str] = set()
-    for a, (level, station, receiver) in zip(live, levels):
+    for a, (level, station, receiver) in pairs:
         is_open = a.state == "open"
         if level != "fleet":
             count = st_open if is_open else st_acked
@@ -121,7 +150,8 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
         if level == "station" and is_open:
             st_warn.add(station)
         subject, numbers = _public_alarm(a)
-        arows.append({"level": level, "station": station, "receiver": receiver,
+        arows.append({"level": level, "station": _public_name(station),
+                      "receiver": _public_name(receiver),
                       "check": a.check, "subject": subject,
                       "first_seen_utc": _unix(a.first_seen), "last_seen_utc": _unix(a.last_seen),
                       "state": a.state, "numbers": numbers, "built_at_utc": built_at})
@@ -136,6 +166,9 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
                       "rank": 0, "built_at_utc": built_at})
     _rank(rrows, lambda r: r["receiver"], grey=lambda r: r["verdict"] == "grey", worst="verdict")
     verdict_of = {r["receiver"]: r["verdict"] for r in rrows}
+    for r in rrows:
+        for c in ("receiver", "station", "radio_host"):
+            r[c] = _public_name(r[c])
 
     srows = []
     for key, node in fleet.stations.items():
@@ -168,6 +201,9 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     _rank(srows, lambda r: r["station"],
           grey=lambda r: r["worst"] == "grey" or r["station"] in unreported_host)
     by_station = {r["station"]: r for r in srows}
+    for r in srows:
+        r["station"] = _public_name(r["station"])
+        r["seen_through"] = _public_name(r["seen_through"])
 
     xrows = []
     for (call, grid4), keys in fleet.sites.items():
