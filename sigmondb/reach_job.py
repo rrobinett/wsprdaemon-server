@@ -6,7 +6,9 @@ sigmondb_public on every host in CH_PUB_HOSTS:
   reach_evidence_hourly  what the station heard and provably missed, binned by bearing and
                          distance (reach_evidence.EVIDENCE_COLUMNS), from WSPR, FT8/FT4 and HFDL.
   reach_model_hourly     IRI's MUF over the same bins, plain and corrected by the cells' floors
-                         and ceilings (reach_model.MODEL_COLUMNS).
+                         and ceilings, plus the hour's VOACAP and P.533 rows copied from the
+                         monthly cache reach_prediction_monthly (reach_model.MODEL_COLUMNS).
+                         A cache read that fails is logged once and counts as no cache.
   reach_stations         the roster, replaced whole each run.
 
 The spots come from wd30's own ClickHouse (iono_cells.SourceCh, admin credentials from --conf).
@@ -31,7 +33,8 @@ import time
 
 from sigmondb import iono_cells as ic
 from sigmondb import publish
-from sigmondb import reach, reach_evidence as ev, reach_model as rm
+from sigmondb import ddl, reach, reach_evidence as ev, reach_model as rm
+from sigmondb.reach_predict import OPEN_RELIABILITY
 
 EVIDENCE_TABLE = "reach_evidence_hourly"
 MODEL_TABLE = "reach_model_hourly"
@@ -152,6 +155,31 @@ def model_rows_for_hour(roster, grid, cell_rows, hour, built_at):
     return out
 
 
+def cached_model_rows(ch, roster, hour):
+    """The VOACAP and P.533 rows of the hour's UTC month and UTC hour, from the monthly
+    prediction cache (reach_prediction_monthly, read FINAL so a refilled set never doubles),
+    in reach_model.MODEL_COLUMNS order.  `kind` is the cache's source name.  `open` is 1 at
+    reliability >= OPEN_RELIABILITY, else 0, and None when reliability is None: missing is
+    never closed.  An hour of a month without cache gives []; a failed read raises."""
+    t = time.gmtime(int(hour))
+    names = ", ".join("'%s'" % s.station.replace("'", "") for s in roster)
+    text = ch.run("/* reach:cache */ SELECT station, model, kind, band, bearing_bin, dist_bin, "
+                  "muf_mhz, reliability, luf_mhz FROM %s.reach_prediction_monthly FINAL "
+                  "WHERE month = '%04d-%02d-01' AND utc_hour = %d AND station IN (%s) "
+                  "FORMAT TSV" % (ddl.DATABASE, t.tm_year, t.tm_mon, t.tm_hour, names))
+    rows = []
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) != 9:
+            continue
+        rel = _num(f[7])
+        rows.append({"station": f[0], "model": f[1], "kind": f[2], "band": int(f[3]),
+                     "bearing_bin": int(f[4]), "dist_bin": int(f[5]), "muf_mhz": _num(f[6]),
+                     "open": None if rel is None else int(rel >= OPEN_RELIABILITY),
+                     "reliability": rel, "luf_mhz": _num(f[8])})
+    return rows
+
+
 def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=print,
         timeout=120.0, urlopen=None, roster=None,
         retention_days=publish.HISTORY_RETENTION_DAYS):
@@ -196,6 +224,23 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
         out("IRI read FAILED on every host: %s not written, its stored rows stay" % MODEL_TABLE)
         fails.append(("source", "iono_model_hourly", "no public host answered"))
     seen_lines = set()
+    cache_failed = []
+
+    def cache_rows(h):
+        """The hour's cached VOACAP and P.533 rows; a failed read counts as no cache, said once."""
+        try:
+            rows = cached_model_rows(src, roster, h)
+        except Exception as e:
+            if not cache_failed:
+                cache_failed.append(1)
+                scrub = getattr(src, "scrub", str)
+                out("reach_prediction_monthly: read FAILED, no VOACAP/P.533 rows where it "
+                    "fails: %s" % scrub("%s: %s" % (type(e).__name__, e)))
+            return []
+        for r in rows:
+            r["hour_utc"] = int(h)
+            r["built_at_utc"] = int(built_at)
+        return rows
 
     def ev_out(line):     # "<station> has no <field>" repeats every hour: once per run
         if line not in seen_lines:
@@ -225,8 +270,11 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
                                           built_at)
                 if iri_ok and not any(mod.values()):
                     out("no IRI for %s" % _stamp(h))
+                cached = {}
+                for r in cache_rows(h):
+                    cached.setdefault(r["station"], []).append(r)
                 for s in roster:
-                    e, m = by_st.get(s.station, []), mod[s.station]
+                    e, m = by_st.get(s.station, []), mod[s.station] + cached.get(s.station, [])
                     if dry_run:
                         out("%s %s: %d evidence rows (%d heard, %d missed), %d model rows" % (
                             _stamp(h), s.station, len(e), sum(r["heard"] for r in e),
