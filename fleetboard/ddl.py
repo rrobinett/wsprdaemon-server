@@ -1,4 +1,4 @@
-"""DDL for the fleet database: the station map, the alarm ledger, and acknowledgements.
+"""DDL for the fleet database: the station map, station info, the alarm ledger, and acknowledgements.
 
 Every statement is idempotent, so the CLI can run them all on each start.
 alarm is a ReplacingMergeTree on updated_at: a check rewrites its row as it changes
@@ -17,6 +17,11 @@ def statements() -> list[str]:
         "is_alias UInt8, expect_add Array(String), expect_drop Array(String), "
         "loaded_at DateTime) "
         "ENGINE = MergeTree ORDER BY (name, source, reporter)",
+        "CREATE TABLE IF NOT EXISTS fleet.station_info ("
+        "kind LowCardinality(String), key String, callsign String, grid4 String, "
+        "operator_name String, display_name String, radiods Array(String), "
+        "loaded_at DateTime) "
+        "ENGINE = MergeTree ORDER BY (kind, key)",
         "CREATE TABLE IF NOT EXISTS fleet.alarm ("
         "station String, check LowCardinality(String), subject String, "
         "first_seen DateTime, last_seen DateTime, state LowCardinality(String), "

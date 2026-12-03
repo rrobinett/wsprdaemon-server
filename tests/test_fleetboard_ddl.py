@@ -23,9 +23,10 @@ def test_ddl_is_rerunnable_and_complete():
     sts = ddl.statements()
     assert sts[0] == "CREATE DATABASE IF NOT EXISTS fleet"
     assert all("IF NOT EXISTS" in s for s in sts)
-    assert len(sts) == 4
+    assert len(sts) == 5
     assert "ORDER BY (name, source, reporter)" in _find("station_map")
     assert "acked_at" in _find("alarm_ack")
+    assert "ORDER BY (kind, key)" in _find("station_info")
 
 
 def test_replace_table_takes_a_schema_and_database():
@@ -46,3 +47,7 @@ def test_replace_table_takes_a_schema_and_database():
         "CREATE TABLE sigmondb_public.fleet_board__new (`station` String)")
     assert any("RENAME TABLE sigmondb_public.fleet_board__new TO "
                "sigmondb_public.fleet_board" in s for s in ch.sql)
+
+
+def test_ddl_creates_station_info():
+    assert any("fleet.station_info" in s for s in ddl.statements())

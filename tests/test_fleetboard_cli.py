@@ -30,6 +30,7 @@ class FakeClient:
         self.map_rows = [("A", "EN16ov", "ft8", "A1", [], [])] if map_rows is None else map_rows
         self.inserts, self.commands, self.params, self.ack_rows = [], [], [], []
         self.fail_insert = False
+        self.info_rows = []
 
     def command(self, sql):
         self.commands.append(sql)
@@ -40,6 +41,8 @@ class FakeClient:
         rows = []
         if sql.startswith("SELECT first_seen FROM fleet.alarm"):
             rows = self.ack_rows
+        elif "station_info" in sql:
+            rows = self.info_rows
         elif "station_map" in sql:
             rows = self.map_rows
         elif "fleet.alarm FINAL" in sql:
@@ -355,3 +358,64 @@ def test_load_map_good_input_truncates_then_inserts(monkeypatch):
     assert client.commands[-1] == "TRUNCATE TABLE fleet.station_map"
     (table, data, cols), = client.inserts
     assert [r[:5] for r in data] == [["A", "EN16ov", "ft8", "A1", 0], ["A", "EN16ov", "codar", "A1", 1]]
+
+
+# --- load-info: the hand-kept facts ----------------------------------------
+
+def _load_info(monkeypatch, client, text):
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(text))
+    return cli.main(["load-info", "--conf", "x"])
+
+
+_INFO_GOOD = ('{"kind": "site", "callsign": "AC0G", "grid4": "EM38", "operator_name": "M H"}\n'
+              '{"kind": "radio_host", "station": "AC0G-B1", "radiods": ["b1-a-status.local"]}\n')
+
+
+def test_load_info_truncates_then_inserts_rows(monkeypatch, capsys):
+    client, _, _ = _stub(monkeypatch)
+    assert _load_info(monkeypatch, client, _INFO_GOOD) == 0
+    assert any("TRUNCATE TABLE fleet.station_info" in c for c in client.commands)
+    (table, data, cols), = client.inserts
+    assert table == "fleet.station_info" and cols == cli.INFO_COLS
+    rows = [dict(zip(cols, r)) for r in data]
+    assert len(rows) == 2
+    site = rows[0]
+    assert (site["kind"], site["key"], site["display_name"], site["radiods"]) == \
+        ("site", "AC0G EM38", "", [])
+    assert (rows[1]["key"], rows[1]["callsign"], rows[1]["radiods"]) == \
+        ("AC0G-B1", "", ["b1-a-status.local"])
+    assert "station_info: 2 rows" in capsys.readouterr().out
+
+
+def test_load_info_refuses_bad_line_and_inserts_nothing(monkeypatch, capsys):
+    client, _, _ = _stub(monkeypatch)
+    text = _INFO_GOOD + '{"kind": "station", "station": "X", "host": "h"}\n'
+    assert _load_info(monkeypatch, client, text) == 1
+    assert not client.inserts
+    assert not any("TRUNCATE" in c for c in client.commands)
+    assert "load-info" in capsys.readouterr().err
+
+
+def test_load_info_zero_rows_empties_the_table(monkeypatch):
+    client, _, _ = _stub(monkeypatch)
+    assert _load_info(monkeypatch, client, "") == 0
+    assert any("TRUNCATE TABLE fleet.station_info" in c for c in client.commands)
+    assert not client.inserts
+
+
+def test_load_info_says_loudly_when_insert_fails(monkeypatch, capsys):
+    client, _, _ = _stub(monkeypatch)
+    client.fail_insert = True
+    assert _load_info(monkeypatch, client, _INFO_GOOD) == 1
+    err = capsys.readouterr().err
+    assert "EMPTY" in err and "MEMORY_LIMIT_EXCEEDED" in err
+
+
+def test_read_info_rebuilds_info_and_copes_with_empty(monkeypatch):
+    client, _, _ = _stub(monkeypatch)
+    assert cli.read_info(client).display == {}
+    client.info_rows = [("station", "S", "", "", "", "Shack", []),
+                        ("radio_host", "AC0G-B1", "", "", "", "", ["B1-A-status.local"])]
+    info = cli.read_info(client)
+    assert info.display == {"S": "Shack"}
+    assert info.radio_host == {"b1-a-status.local": "AC0G-B1"}

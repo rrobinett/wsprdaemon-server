@@ -1,6 +1,6 @@
-"""python -m fleetboard: ddl, load-map, ack, run.
+"""python -m fleetboard: ddl, load-map, load-info, ack, run.
 
-load-map and ack write fleet tables, so they run on wd30 with the admin conf
+load-map, load-info and ack write fleet tables, so they run on wd30 with the admin conf
 (wd30's default user is read-only); ops/bin/fleet-map-export --load and
 ops/bin/fleet-alarms ack call them over ssh.
 
@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from fleetboard import alarms as al
 from fleetboard import board, ddl, release, sources
 from fleetboard.checks import drift_hold, evaluate
+from fleetboard.info import load_info, parse_info_lines
 from fleetboard.stations import fold, load_map, parse_map_lines
 from sigmondb import publish
 from sigmondb.cli import connect
@@ -31,6 +32,8 @@ ALARM_COLS = ["station", "check", "subject", "first_seen", "last_seen", "state",
 ACK_COLS = ["station", "check", "subject", "first_seen", "acked_by", "note", "acked_at"]
 MAP_COLS = ["name", "grid6", "source", "reporter", "is_alias", "expect_add",
             "expect_drop", "loaded_at"]
+INFO_COLS = ["kind", "key", "callsign", "grid4", "operator_name", "display_name",
+             "radiods", "loaded_at"]
 ACK_DAYS = 30
 
 
@@ -69,6 +72,18 @@ def read_map(client):
     cols = ["name", "grid6", "source", "reporter", "expect_add", "expect_drop"]
     res = client.query("SELECT %s FROM fleet.station_map" % ", ".join(cols))
     return load_map([dict(zip(cols, r)) for r in res.result_rows])
+
+
+def read_info(client):
+    res = client.query(
+        "SELECT kind, key, callsign, grid4, operator_name, display_name, radiods "
+        "FROM fleet.station_info")
+    rows = []
+    for kind, key, callsign, grid4, operator_name, display_name, radiods in res.result_rows:
+        rows.append({"kind": kind, "callsign": callsign, "grid4": grid4,
+                     "operator_name": operator_name, "station": key,
+                     "display_name": display_name, "radiods": list(radiods or ())})
+    return load_info(rows)
 
 
 def read_alarms(client, now):
@@ -113,6 +128,36 @@ def cmd_load_map(a):
               file=sys.stderr)
         return 1
     print("station_map: %d rows" % len(rows))
+    return 0
+
+
+def cmd_load_info(a):
+    try:
+        parsed = parse_info_lines(sys.stdin)
+    except ValueError as e:
+        print("load-info: refusing the info, fleet.station_info untouched: %s" % e,
+              file=sys.stderr)
+        return 1
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    rows = []
+    for r in parsed:
+        site = r["kind"] == "site"
+        rows.append([r["kind"],
+                     "%s %s" % (r["callsign"], r["grid4"]) if site else r["station"],
+                     r.get("callsign", ""), r.get("grid4", ""), r.get("operator_name", ""),
+                     r.get("display_name", ""), list(r.get("radiods") or ()), now])
+    client = connect(a.conf)
+    for s in ddl.statements():
+        client.command(s)
+    client.command("TRUNCATE TABLE fleet.station_info")
+    if rows:
+        try:
+            _insert(client, "fleet.station_info", rows, INFO_COLS)
+        except Exception as e:  # noqa: BLE001 -- any failure here leaves the table empty
+            print("load-info: fleet.station_info is now EMPTY: TRUNCATE ran, INSERT failed (%s). "
+                  "Re-run load-info." % e, file=sys.stderr)
+            return 1
+    print("station_info: %d rows" % len(rows))
     return 0
 
 
@@ -205,6 +250,9 @@ def build_parser():
     s = sub.add_parser("load-map", help="JSON Lines on stdin replace fleet.station_map")
     s.add_argument("--conf", default=DEFAULT_CONF)
     s.set_defaults(fn=cmd_load_map)
+    s = sub.add_parser("load-info", help="JSON Lines on stdin replace fleet.station_info")
+    s.add_argument("--conf", default=DEFAULT_CONF)
+    s.set_defaults(fn=cmd_load_info)
     s = sub.add_parser("ack", help="acknowledge one live alarm")
     s.add_argument("--conf", default=DEFAULT_CONF)
     s.add_argument("--station", required=True)
