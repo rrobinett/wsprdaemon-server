@@ -72,8 +72,9 @@ Each job rebuilds a day for a while after it ends; the export waits until the la
     run at D + 1 d + 05:25: lag 7 h.
   reach_evidence_hourly, reach_model_hourly: view-from-here (:40) plans its hours as iono-cells
     does, so day D's last touch is the run at D + 1 d + 05:40: lag 7 h.
-  reach_score_daily: view-from-here scores day D at its first run after 00:00 UTC, and tries
-    again each hour until a run succeeds; lag 7 h, as for its inputs.  Its time column is a
+  reach_score_daily: view-from-here scores day D at its first run at or after 06:00 UTC of
+    D + 1 d (06:40), and tries again each hour until a run succeeds: lag 10 h, the 06:40 run
+    plus 1 h, with three more hourly runs (07:40, 08:40, 09:40) to retry a failed one.  Its time column is a
     Date (`day`): the day's rows are those with day = D, and "hours" counts 1.
   iono_model_hourly: iono-model covers every hour from (current hour - 48 h), so day D last
     changes in the run at D + 2 d + 23:20: lag 49 h.
@@ -131,10 +132,11 @@ SNAPSHOT_TABLES = publish.TABLES
 EXPORT_TABLES = SNAPSHOT_TABLES + HISTORY_TABLES
 FINAL_LAG_H = publish.HISTORY_LOOKBACK_H + 1      # the smallest lag of any history table
 _CELLS_LAG_H = iono_cells.LOOKBACK_H + 1.0
+SCORE_LAG_H = 10.0      # the module docstring, reach_score_daily
 JOB_LAG_H = {"iono_cell_hourly": _CELLS_LAG_H, "iono_source_hourly": _CELLS_LAG_H,
              "iono_bandclock_hourly": _CELLS_LAG_H,
              "reach_evidence_hourly": _CELLS_LAG_H, "reach_model_hourly": _CELLS_LAG_H,
-             "reach_score_daily": _CELLS_LAG_H,
+             "reach_score_daily": SCORE_LAG_H,
              "iono_model_hourly": iono_model.LOOKBACK_H + 1.0,
              "meteor_spot": meteor.LOOKBACK_H + 1.0,
              "iono_driver": DRIVER_SWPC_DAYS * 24 + 1.0}

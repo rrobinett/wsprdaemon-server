@@ -363,7 +363,7 @@ SCHEMAS = {
         ("luf_mhz", "Nullable(Float32)"), ("open", "Nullable(UInt8)"),
         ("built_at_utc", "DateTime('UTC')")],
     # The daily scorecard (sigmondb/reach_score.py), built by reach_job (cli view-from-here)
-    # for yesterday at the first run after 00:00 UTC, never by publish(); replace_days by
+    # for yesterday at the first run at or after 06:00 UTC, never by publish(); replace_days by
     # `day`.  Not in ALL_TABLES.  One row per (day, station, band, model, source); source
     # 'all' sums the sources.  open_threshold: the reliability at which VOACAP and P.533 call
     # a band open (reach_predict.OPEN_RELIABILITY).

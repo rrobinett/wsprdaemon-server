@@ -30,15 +30,17 @@ When none answers, reach_model_hourly is left alone (its stored rows stay) and t
 one failure; that differs from an hour the model simply lacks, which logs "no IRI for <hour>".
 
 THE SCORECARD (reach_score.py, reach_score_daily).  After the hours are written, each run asks
-every public host whether reach_score_daily holds yesterday (UTC).  The first run after 00:00
-UTC finds it absent on some host and scores it: it reads yesterday's scored evidence and the
-model rows of the same bin-hours from the first host that answers, and writes the day whole to
-every host (replace_days by day), with one line.  Later runs find it present and do nothing.
-A run with any failure scores nothing and says so; the next run finds the day still absent and
-tries again.  So does a day with no scored evidence at all (nothing is written for it).  The
-00 UTC run builds yesterday's 18-23 UTC hours before it scores; the 03 UTC rebuild of
-yesterday does not rescore it.  rescore_since (cli --rescore --since) builds no hours and
-scores every day from that one to yesterday, present or not.
+every public host whether reach_score_daily holds yesterday (UTC).  The first run at or after
+SCORE_FROM_H (06:00 UTC) finds it absent on some host and scores it: the 03 UTC run rebuilds
+yesterday whole and late uploads land until the 05 UTC run, so by 06:00 yesterday's evidence no
+longer changes.  It reads yesterday's scored evidence and the model rows those bin-hours meet
+(read_score_day) from the first host that answers, and writes the day whole to every host
+(replace_days by day), with one line.  Later runs find it present and do nothing.  A run with
+any failure scores nothing and says so; the next run finds the day still absent and tries
+again.  A day with no scored evidence writes no rows: its partition is dropped, so a rescore
+leaves no stale score; the next runs of that day find it absent and try again.
+rescore_since (cli --rescore --since) builds no hours and scores every day from that one to
+yesterday, present or not.
 """
 import time
 
@@ -201,10 +203,15 @@ def _score_where(day):
                                                           _SCORE_SOURCES))
 
 
+SCORE_FROM_H = 6
+
+
 def read_score_day(ch, day):
     """(evidence, models) of the UTC day starting at unix `day`, from one public host: the
     scored evidence rows (heard_scored or missed_scored above 0, sources reach_score scores),
-    and the scored models' rows at the same (station, hour, bearing bin, distance bin)."""
+    and only the model rows score_day uses: IRI's at the evidence's (station, hour, bearing
+    bin, distance bin), and VOACAP's and P.533's at the same bin-hour on the evidence's own
+    band with kind equal to its source."""
     text = ch.run("/* reach:score_evidence */ SELECT toUInt32(hour_utc), station, source, band, "
                   "bearing_bin, dist_bin, heard_scored, missed_scored FROM %s.%s WHERE %s "
                   "FORMAT TSV" % (DATABASE, EVIDENCE_TABLE, _score_where(day)))
@@ -217,23 +224,35 @@ def read_score_day(ch, day):
                              "dist_bin": int(f[5]), "heard_scored": int(f[6]),
                              "missed_scored": int(f[7])})
     models = []
-    if evidence:
-        text = ch.run(
-            "/* reach:score_model */ SELECT toUInt32(hour_utc), station, model, kind, band, "
-            "bearing_bin, dist_bin, muf_mhz, open FROM %s.%s WHERE hour_utc >= toDateTime(%d) "
-            "AND hour_utc < toDateTime(%d) AND model IN (%s) AND (station, hour_utc, "
-            "bearing_bin, dist_bin) IN (SELECT station, hour_utc, bearing_bin, dist_bin FROM "
-            "%s.%s WHERE %s) FORMAT TSV" % (
-                DATABASE, MODEL_TABLE, int(day), int(day) + 86400,
-                ", ".join("'%s'" % m for m in rs.SCORED_MODELS), DATABASE, EVIDENCE_TABLE,
-                _score_where(day)))
-        for line in text.splitlines():
-            f = line.split("\t")
-            if len(f) == 9:
-                models.append({"hour_utc": int(f[0]), "station": f[1], "model": f[2],
-                               "kind": f[3], "band": int(f[4]), "bearing_bin": int(f[5]),
-                               "dist_bin": int(f[6]), "muf_mhz": _num(f[7]),
-                               "open": None if _num(f[8]) is None else int(f[8])})
+    if not evidence:
+        return evidence, models
+    window = "hour_utc >= toDateTime(%d) AND hour_utc < toDateTime(%d)" % (
+        int(day), int(day) + 86400)
+    text = ch.run(
+        "/* reach:score_iri */ SELECT toUInt32(hour_utc), station, bearing_bin, dist_bin, "
+        "muf_mhz FROM %s.%s WHERE %s AND model = 'iri' AND (station, hour_utc, bearing_bin, "
+        "dist_bin) IN (SELECT station, hour_utc, bearing_bin, dist_bin FROM %s.%s WHERE %s) "
+        "FORMAT TSV" % (DATABASE, MODEL_TABLE, window, DATABASE, EVIDENCE_TABLE,
+                        _score_where(day)))
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 5:
+            models.append({"hour_utc": int(f[0]), "station": f[1], "model": "iri",
+                           "kind": "any", "band": 0, "bearing_bin": int(f[2]),
+                           "dist_bin": int(f[3]), "muf_mhz": _num(f[4]), "open": None})
+    text = ch.run(
+        "/* reach:score_model */ SELECT toUInt32(hour_utc), station, model, kind, band, "
+        "bearing_bin, dist_bin, open FROM %s.%s WHERE %s AND model IN ('voacap', 'p533') AND "
+        "(station, hour_utc, bearing_bin, dist_bin, band, kind) IN (SELECT station, hour_utc, "
+        "bearing_bin, dist_bin, band, source FROM %s.%s WHERE %s) FORMAT TSV" % (
+            DATABASE, MODEL_TABLE, window, DATABASE, EVIDENCE_TABLE, _score_where(day)))
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 8:
+            models.append({"hour_utc": int(f[0]), "station": f[1], "model": f[2],
+                           "kind": f[3], "band": int(f[4]), "bearing_bin": int(f[5]),
+                           "dist_bin": int(f[6]), "muf_mhz": None,
+                           "open": None if _num(f[7]) is None else int(f[7])})
     return evidence, models
 
 
@@ -278,11 +297,12 @@ def score_days(chs, days, built_at, now, fails, dry_run=False, out=print,
         for r in rows:
             r["built_at_utc"] = int(built_at)
         if not rows:
-            out("%s %s: no scored evidence, nothing written" % (rs.SCORE_TABLE, stamp))
-            continue
-        out("%s %s: scored %d evidence bin-hours, %d model rows: %d rows%s" % (
-            rs.SCORE_TABLE, stamp, len(evidence), len(models), len(rows),
-            " (dry run, not written)" if dry_run else ""))
+            out("%s %s: no scored evidence, the day's rows dropped%s" % (
+                rs.SCORE_TABLE, stamp, " (dry run, not written)" if dry_run else ""))
+        else:
+            out("%s %s: scored %d evidence bin-hours, %d model rows: %d rows%s" % (
+                rs.SCORE_TABLE, stamp, len(evidence), len(models), len(rows),
+                " (dry run, not written)" if dry_run else ""))
         if dry_run:
             continue
         for host, ch in chs:
@@ -299,7 +319,10 @@ def score_days(chs, days, built_at, now, fails, dry_run=False, out=print,
 
 
 def _score_yesterday(chs, until, built_at, now, fails, out, retention_days):
-    """At the first run after 00:00 UTC (yesterday absent on some host), score yesterday."""
+    """At the first run at or after SCORE_FROM_H UTC (yesterday absent on some host), score
+    yesterday."""
+    if int(now) - until // 86400 * 86400 < SCORE_FROM_H * 3600:
+        return
     y = until // 86400 * 86400 - 86400
     stamp = _day_of(y).isoformat()
     for host, ch in chs:
