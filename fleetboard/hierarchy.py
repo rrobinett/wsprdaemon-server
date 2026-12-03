@@ -1,0 +1,150 @@
+"""Site > station > receiver, from the station map and the drift reports.
+
+The board today keys every row by a station-map name; v3 calls those rows
+receivers.  A station is a machine that files drift reports (its key is the
+report's station_key), or a machine one of those reports names as a radiod
+host, or a map receiver no report lists.  A site groups the stations of one
+callsign in one grid4.  assemble is pure: the map, the newest report per
+station and the hand-kept Info go in, a Fleet comes out, every dict and list
+sorted so the pages and tests see one order.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+
+from .info import Info
+from .sources import HostReport, ReceiverRef
+from .stations import Station
+
+ROLES = ("station", "transporter", "radio host")
+_STATUS_SUFFIX = "-status.local"
+
+
+@dataclass
+class ReceiverNode:
+    name: str                    # the station-map name (today's board row), the alarm key
+    reporter_ids: tuple[str, ...]
+    grid6: str
+    station: str                 # the station serving its clients
+    radio_host: str | None       # the radio host station, when not the serving station
+
+
+@dataclass
+class StationNode:
+    key: str
+    site: tuple[str, str]        # (callsign, grid4)
+    role: str                    # one of ROLES
+    report: HostReport | None    # None: inferred radio host, or a map station with no report
+    seen_through: str | None     # an inferred radio host: the transporter that names it
+    receivers: list[str]         # receiver names
+    display_name: str | None
+
+
+@dataclass
+class Fleet:
+    sites: dict[tuple[str, str], list[str]]    # site -> station keys
+    stations: dict[str, StationNode]
+    receivers: dict[str, ReceiverNode]
+    operators: dict[tuple[str, str], str] = field(default_factory=dict)  # site -> operator name
+
+
+def callsign_of(reporter_id: str) -> str:
+    """The callsign part of a reporter id: everything before the first / or -."""
+    return re.split(r"[/-]", reporter_id, maxsplit=1)[0]
+
+
+def _machine(radiod_id: str, info: Info) -> str:
+    """The station a radiod runs on: the hand-kept mapping, else the radiod
+    name less its -status.local, uppercased."""
+    rid = radiod_id.lower()
+    if rid in info.radio_host:
+        return info.radio_host[rid]
+    if rid.endswith(_STATUS_SUFFIX):
+        rid = rid[:-len(_STATUS_SUFFIX)]
+    return rid.upper()
+
+
+def _reporter_ids(s: Station) -> tuple[str, ...]:
+    """The union of a map station's reporter ids, first appearance first."""
+    return tuple(dict.fromkeys(r for rs in s.reporters.values() for r in rs))
+
+
+def _grid4(grids) -> str:
+    """The most common grid4 among grid6 values, ties alphabetical; "" when none."""
+    counts = Counter(g[:4] for g in grids if len(g) >= 4)
+    if not counts:
+        return ""
+    return min(counts, key=lambda g: (-counts[g], g))
+
+
+def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) -> Fleet:
+    # A radiod "names another machine" when its machine is not the reporting station.
+    def host_for(ref: ReceiverRef, key: str) -> str | None:
+        if not ref.radiod_id:
+            return None
+        m = _machine(ref.radiod_id, info)
+        return None if m.lower() == key.lower() else m
+
+    # Rule 1-2: each map receiver, and the report that serves it.
+    receivers: dict[str, ReceiverNode] = {}
+    for s in stations:
+        ids = _reporter_ids(s)
+        best = None   # (rank, key, ref)
+        for key, rep in hosts.items():
+            ref = next((r for r in rep.receivers if r.reporter_id in ids), None)
+            if ref is None:
+                continue
+            rank = (host_for(ref, key) is not None, rep.ingested)
+            if best is None or rank > best[0]:
+                best = (rank, key, ref)
+        if best is None:
+            # Rule 3: no report lists it; it stands as a station of its own.
+            receivers[s.name] = ReceiverNode(s.name, ids, s.grid6, s.name, None)
+        else:
+            _, key, ref = best
+            receivers[s.name] = ReceiverNode(s.name, ids, s.grid6 or ref.grid6, key,
+                                             host_for(ref, key))
+
+    # Every report, every rule-3 receiver and every radio host is a station.
+    keys = set(hosts) | {r.station for r in receivers.values()} \
+        | {r.radio_host for r in receivers.values() if r.radio_host}
+    serves = {k: sorted(n for n, r in receivers.items() if r.station == k) for k in keys}
+    hosted = {k: sorted(n for n, r in receivers.items() if r.radio_host == k) for k in keys}
+
+    # The transporter that names an inferred radio host: the first, alphabetically.
+    seen = {k: min(receivers[n].station for n in hosted[k]) for k in keys if hosted[k]}
+
+    def own_site(k: str) -> tuple[str, str]:
+        rep = hosts.get(k)
+        mine = serves[k] + hosted[k]
+        if rep is not None:
+            call = callsign_of(rep.reporter_id)
+        elif mine:
+            first = receivers[mine[0]].reporter_ids
+            call = callsign_of(first[0]) if first else k
+        else:
+            call = k
+        return call, _grid4(receivers[n].grid6 for n in mine)
+
+    nodes: dict[str, StationNode] = {}
+    for k in sorted(keys):
+        rep = hosts.get(k)
+        if hosted[k]:
+            role = "radio host"
+        elif serves[k] and all(receivers[n].radio_host for n in serves[k]):
+            role = "transporter"
+        else:
+            role = "station"
+        inferred = rep is None and k in seen
+        # Rule 6: an inferred radio host takes its transporter's site.
+        site = own_site(seen[k]) if inferred else own_site(k)
+        nodes[k] = StationNode(k, site, role, rep, seen[k] if inferred else None,
+                               serves[k], info.display.get(k))
+
+    sites: dict[tuple[str, str], list[str]] = {}
+    for k, n in nodes.items():
+        sites.setdefault(n.site, []).append(k)
+    return Fleet({s: sorted(sites[s]) for s in sorted(sites)}, nodes,
+                 {n: receivers[n] for n in sorted(receivers)}, dict(info.operator))
