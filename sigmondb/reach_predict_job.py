@@ -15,17 +15,18 @@ RUNS.  One program run per station-hour, at the reference set (reach_predict.REF
 MISSING IS NEVER CLOSED.  A bin the program left out, or whose single ITURHFProp process died,
   gets a row with null muf_mhz and reliability.  luf_mhz is always null.
 
-WHOLE OR NOT AT ALL.  A (station, month, model) is written only after all 24 hours ran.  A
-  program that fails for a whole hour (a VOACAP deck, or every path of a P.533 hour) fails the
-  set: one log line, nothing written for it, and the next run finds it still missing.  missing()
-  counts a set's keys, so a set cut short in the database also counts as missing.
+WHOLE OR NOT AT ALL.  A (station, month, model) is written only after all 24 hours ran.  The
+  program fails the set when a VOACAP deck fails, or when P.533 loses more than 10 % of an
+  hour's paths or 20 paths in a row: one log line, nothing written, and the next run finds it
+  still missing.  A failed write leaves it missing too.  missing() counts a set's keys, so a
+  set cut short in the database counts as missing; a month without the table is all missing.
 
 SUNSPOT NUMBER.  NOAA SWPC's predicted number for the month (reach_predict.predicted_ssn).  A
   month without one, or a fetch that fails, writes nothing for that month: one log line.
 
 LOAD.  At most `workers` (REACH_PREDICT_WORKERS, default 4) program processes at once, each at
-  niceness 10 or lower priority.  No run starts between :20 and :45 past an hour, when the hourly
-  jobs run; a run started before :20 finishes.
+  niceness 10 or lower priority.  No run starts, and no set is written, between :20 and :45 past
+  an hour, when the hourly jobs run; a run started before :20 finishes.
 
 MONTHS.  The current UTC month and, from the 25th, the next.
 """
@@ -53,6 +54,10 @@ QUIET_FROM_MIN, QUIET_TO_MIN = 20, 45
 DEFAULT_WORKERS = 4
 DEFAULT_MODELS_DIR = "/home/wsprdaemon/reach-models"
 SSN_FETCH_TIMEOUT_S = 60
+# P.533: a set fails when an hour loses more than this share of its paths, or after this many
+# failures in a row (a broken install fails fast instead of timing out path by path).
+P533_MAX_FAILED_SHARE = 0.10
+P533_MAX_CONSECUTIVE_FAILS = 20
 
 
 class RunFailed(Exception):
@@ -109,9 +114,15 @@ def _http_fetch(url):
         return r.read().decode()
 
 
+def _table_exists(ch):
+    return str(ch.command("EXISTS TABLE %s.%s" % (ddl.DATABASE, TABLE))).strip() == "1"
+
+
 def missing(ch, roster, month, models=MODELS):
     """[(station, model)] of roster x models whose month holds fewer than ROWS_PER_SET keys."""
     y, m = _month(month)
+    if not _table_exists(ch):
+        return [(s.station, md) for s in roster for md in models]
     res = ch.query("/* reach:predict_count */ SELECT station, model, count() FROM %s.%s FINAL "
                    "WHERE month = {month:Date} GROUP BY station, model" % (ddl.DATABASE, TABLE),
                    parameters={"month": datetime.date(y, m, 1)})
@@ -132,9 +143,29 @@ def _tasks(model, station, year, month, ssn):
 
 
 def _run_set(pool, slot_of, runner, model, station, year, month, ssn, clock, sleep):
-    """{utc_hour: {(bearing_bin, dist_bin, band): PathPred}}, and the count of failed paths;
-    (None, why) when a program failed for a whole hour."""
-    abort = threading.Event()
+    """({utc_hour: {(bearing_bin, dist_bin, band): PathPred}}, failed paths), or (None, why)
+    when the program failed: any VOACAP deck; for P.533 an hour losing more than
+    P533_MAX_FAILED_SHARE of its paths, or P533_MAX_CONSECUTIVE_FAILS failures in a row."""
+    abort, lock = threading.Event(), threading.Lock()
+    state = {"why": None, "run": 0, "per_hour": {h: 0 for h in range(N_HOURS)}}
+    max_per_hour = int(P533_MAX_FAILED_SHARE * N_BINS)
+
+    def failed(task, e):
+        with lock:
+            if model == "voacap":
+                why = "hour %02d: %s: %s" % (task.utc_hour, type(e).__name__, e)
+            else:
+                state["run"] += 1
+                state["per_hour"][task.utc_hour] += 1
+                why = None
+                if state["run"] >= P533_MAX_CONSECUTIVE_FAILS:
+                    why = "%d failures in a row (%s: %s)" % (state["run"], type(e).__name__, e)
+                elif state["per_hour"][task.utc_hour] > max_per_hour:
+                    why = "hour %02d: over %d of %d paths failed (%s: %s)" % (
+                        task.utc_hour, max_per_hour, N_BINS, type(e).__name__, e)
+            if why:
+                state["why"] = state["why"] or why
+                abort.set()
 
     def job(task):
         if abort.is_set():
@@ -142,27 +173,20 @@ def _run_set(pool, slot_of, runner, model, station, year, month, ssn, clock, sle
         wait_outside_quiet_window(clock, sleep)
         if abort.is_set():
             return None
-        return runner(task, slot_of())
+        try:
+            res = runner(task, slot_of())
+        except Exception as e:
+            failed(task, e)      # a single P.533 path: its bin stays null
+            return None
+        with lock:
+            state["run"] = 0
+        return res
 
     tasks = _tasks(model, station, year, month, ssn)
     futs = [(t, pool.submit(job, t)) for t in tasks]
     preds = {h: {} for h in range(N_HOURS)}
-    failed_per_hour = {h: 0 for h in range(N_HOURS)}
-    why = None
-    for t, f in futs:       # submission order: hour by hour
-        try:
-            res = f.result()
-        except Exception as e:
-            if model == "voacap":
-                why = why or "hour %02d: %s: %s" % (t.utc_hour, type(e).__name__, e)
-                abort.set()
-                continue
-            failed_per_hour[t.utc_hour] += 1        # one path: its bin stays null
-            if failed_per_hour[t.utc_hour] == N_BINS:
-                why = why or "hour %02d: every path failed (%s: %s)" % (
-                    t.utc_hour, type(e).__name__, e)
-                abort.set()
-            continue
+    for t, f in futs:
+        res = f.result()
         if res is None:
             continue
         if model == "voacap":
@@ -171,9 +195,9 @@ def _run_set(pool, slot_of, runner, model, station, year, month, ssn, clock, sle
             b, d = t.far[:2]
             for band, p in res.items():
                 preds[t.utc_hour][(b, d, band)] = p
-    if why:
-        return None, why
-    return preds, sum(failed_per_hour.values())
+    if state["why"]:
+        return None, state["why"]
+    return preds, sum(state["per_hour"].values())
 
 
 def _params(model, kind):
@@ -207,17 +231,25 @@ def _write(ch, station, model, month_date, ssn, preds, built_at):
     return total
 
 
-def fill(ch, roster, month, models=MODELS, runner=None, workers=None, fetch=None, out=print,
-         clock=time.time, sleep=time.sleep, now=None):
-    """Run and write every (station, model) of roster x models for 'YYYY-MM'.  Returns the rows
-    written.  Stations sharing a grid square share one set of runs."""
-    year, mon = _month(month)
+def month_ssn(month, fetch=None, out=print):
+    """The month's predicted sunspot number, or None with one log line."""
     try:
-        ssn = rp.predicted_ssn(month, fetch or _http_fetch)
+        return rp.predicted_ssn(month, fetch or _http_fetch)
     except (LookupError, OSError, ValueError) as e:
         out("view-from-here-predict %s: no sunspot number (%s: %s); nothing written"
             % (month, type(e).__name__, e))
-        return 0
+        return None
+
+
+def fill(ch, roster, month, models=MODELS, runner=None, workers=None, fetch=None, out=print,
+         clock=time.time, sleep=time.sleep, now=None, ssn=None):
+    """Run and write every (station, model) of roster x models for 'YYYY-MM'.  Returns the rows
+    written.  Stations sharing a grid square share one set of runs."""
+    year, mon = _month(month)
+    if ssn is None:
+        ssn = month_ssn(month, fetch, out)
+        if ssn is None:
+            return 0
     runner = ProgramRunner() if runner is None else runner
     workers = workers_from_env() if workers is None else max(1, int(workers))
     built_at = datetime.datetime.fromtimestamp(int(time.time() if now is None else now),
@@ -244,8 +276,14 @@ def fill(ch, roster, month, models=MODELS, runner=None, workers=None, fetch=None
                     out("%s %s %s: program failed (%s); nothing written" % (
                         month, names, model, info))
                     continue
+                wait_outside_quiet_window(clock, sleep)
                 for s in stations:
-                    n = _write(ch, s, model, month_date, ssn, preds, built_at)
+                    try:
+                        n = _write(ch, s, model, month_date, ssn, preds, built_at)
+                    except Exception as e:
+                        out("%s %s %s: write FAILED (%s: %s); the set stays missing" % (
+                            month, s.station, model, type(e).__name__, e))
+                        continue
                     total += n
                     out("%s %s %s: %d rows, SSN %d, %d failed paths, %.0f s" % (
                         month, s.station, model, n, ssn, info, clock() - t0))
@@ -278,11 +316,15 @@ def run(ch, now=None, month=None, station=None, models=MODELS, roster=None, dry_
             for st, md in todo:
                 out("%s %s %s: missing" % (mo, st, md))
             continue
+        ssn = month_ssn(mo, fetch_once, out)
+        if ssn is None:
+            fails += [(mo, st, md) for st, md in todo]
+            continue
         for md in models:
             sts = [s for s in roster if (s.station, md) in todo]
             if sts:
                 fill(ch, sts, mo, models=(md,), runner=runner, workers=workers,
-                     fetch=fetch_once, out=out, clock=clock, sleep=sleep, now=now)
+                     out=out, clock=clock, sleep=sleep, now=now, ssn=ssn)
         left = missing(ch, roster, mo, models)
         for st, md in left:
             out("%s %s %s: still missing" % (mo, st, md))
@@ -303,11 +345,14 @@ class ProgramRunner:
     Paths (environment, defaults under REACH_MODELS_DIR, default ~wsprdaemon/reach-models):
       REACH_VOACAPL     voacapl/inst/bin/voacapl
       REACH_ITSHFBC     itshfbc
-      REACH_ITURHFPROP  ITU-R-HF/ITURHFProp/Bin/ITURHFProp
-      REACH_P533_LIB    the directory of REACH_ITURHFPROP (LD_LIBRARY_PATH for libp533/libp372)
+      REACH_ITURHFPROP  ITU-R-HF/ITURHFProp/Linux/ITURHFProp
+      REACH_P533_LIB    ITU-R-HF/P533/Linux:ITU-R-HF/P372/Linux (LD_LIBRARY_PATH, prepended)
       REACH_P372_DATA   ITU-R-HF/P372/Data/
-      REACH_PREDICT_WORK  work/predict
-      REACH_PREDICT_TIMEOUT_S  seconds per process (default 600)
+      REACH_PREDICT_WORK  work/predict (created, with the slots' directories, as needed)
+      REACH_VOACAP_TIMEOUT_S  seconds per voacapl deck (default 120; a full deck takes ~0.6 s)
+      REACH_P533_TIMEOUT_S    seconds per ITURHFProp path (default 30; one takes ~0.17 s)
+    The command lines are Task 1's on wd30: `voacapl -s <itshfbc> X.dat X.out` (files in
+    <itshfbc>/run/) and `ITURHFProp -s <in> <out>`.
     Each process runs at niceness 10 at least (nice -n to reach 10 when this process runs
     below it; under the unit's Nice=10 it inherits 10).
     """
@@ -318,11 +363,13 @@ class ProgramRunner:
         self.voacapl = env.get("REACH_VOACAPL") or os.path.join(base, "voacapl/inst/bin/voacapl")
         self.itshfbc = env.get("REACH_ITSHFBC") or os.path.join(base, "itshfbc")
         self.iturhfprop = env.get("REACH_ITURHFPROP") or os.path.join(
-            base, "ITU-R-HF/ITURHFProp/Bin/ITURHFProp")
-        self.p533_lib = env.get("REACH_P533_LIB") or os.path.dirname(self.iturhfprop)
+            base, "ITU-R-HF/ITURHFProp/Linux/ITURHFProp")
+        self.p533_lib = env.get("REACH_P533_LIB") or ":".join(
+            os.path.join(base, "ITU-R-HF", lib, "Linux") for lib in ("P533", "P372"))
         self.p372_data = env.get("REACH_P372_DATA") or os.path.join(base, "ITU-R-HF/P372/Data/")
         self.work = env.get("REACH_PREDICT_WORK") or os.path.join(base, "work/predict")
-        self.timeout = float(env.get("REACH_PREDICT_TIMEOUT_S") or 600)
+        self.voacap_timeout = float(env.get("REACH_VOACAP_TIMEOUT_S") or 120)
+        self.p533_timeout = float(env.get("REACH_P533_TIMEOUT_S") or 30)
 
     def __call__(self, task, slot):
         if task.model == "voacap":
@@ -336,13 +383,13 @@ class ProgramRunner:
         inc = 10 - os.nice(0)
         return ["nice", "-n", str(inc)] if inc > 0 else []
 
-    def _exec(self, cmd, cwd, env=None):
+    def _exec(self, cmd, cwd, timeout, env=None):
         try:
             p = subprocess.run(self._nice() + cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                               timeout=self.timeout)
+                               timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise RunFailed("%s: no result in %.0f s" % (os.path.basename(cmd[0]), self.timeout))
+            raise RunFailed("%s: no result in %.0f s" % (os.path.basename(cmd[0]), timeout))
         except OSError as e:
             raise RunFailed("%s: %s" % (cmd[0], e))
         if p.returncode != 0:
@@ -394,7 +441,8 @@ class ProgramRunner:
                                     task.bands, rp.REF_POWER_KW, rp.REF_REQ_SNR_DBHZ,
                                     year=task.year))
         try:
-            self._exec([self.voacapl, tree, "vfh.dat", "vfh.out"], cwd=run)
+            self._exec([self.voacapl, "-s", tree, "vfh.dat", "vfh.out"], cwd=run,
+                       timeout=self.voacap_timeout)
         finally:
             text = self._read_and_clear((deck_path, out_path), out_path)
         preds = rp.parse_voacap(text)
@@ -417,7 +465,8 @@ class ProgramRunner:
         env["LD_LIBRARY_PATH"] = self.p533_lib + (
             ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         try:
-            self._exec([self.iturhfprop, in_path, out_path], cwd=d, env=env)
+            self._exec([self.iturhfprop, "-s", in_path, out_path], cwd=d,
+                       timeout=self.p533_timeout, env=env)
         finally:
             text = self._read_and_clear((in_path, out_path), out_path)
         if "Calculated Parameters" not in text:

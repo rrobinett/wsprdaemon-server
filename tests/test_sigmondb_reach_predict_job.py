@@ -3,6 +3,7 @@ its private table and CLI.  A fake ClickHouse and a fake runner; no program, net
 import datetime
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -36,8 +37,13 @@ class FakeCh:
         def __init__(self, rows):
             self.result_rows = rows
 
-    def __init__(self, keep=lambda r: False):
+    def __init__(self, keep=lambda r: False, table=True, fail_insert=lambda r: False,
+                 clock=None):
         self.keep = keep
+        self.table = table
+        self.fail_insert = fail_insert
+        self.clock = clock
+        self.insert_times = []
         self.keys = {}          # (month, station, model) -> set of key tuples
         self.rows = {}          # full key -> row dict, where kept
         self.inserts = 0
@@ -45,11 +51,18 @@ class FakeCh:
 
     def command(self, sql):
         self.log.append(sql)
+        if sql.startswith("EXISTS TABLE"):
+            assert sql == "EXISTS TABLE sigmondb.reach_prediction_monthly"
+            return 1 if self.table else 0
 
     def insert(self, table, data, column_names=None):
         assert table == "sigmondb.reach_prediction_monthly"
         assert list(column_names) == list(ddl.COLUMNS["reach_prediction_monthly"])
         self.inserts += 1
+        if self.clock is not None:
+            self.insert_times.append(self.clock())
+        if data and self.fail_insert(dict(zip(column_names, data[0]))):
+            raise RuntimeError("Code: 241. Memory limit exceeded")
         for t in data:
             r = dict(zip(column_names, t))
             k = (r["kind"], r["utc_hour"], r["band"], r["bearing_bin"], r["dist_bin"])
@@ -59,7 +72,7 @@ class FakeCh:
 
     def query(self, sql, parameters=None, **kw):
         self.log.append(sql)
-        assert "reach:predict_count" in sql
+        assert "reach:predict_count" in sql and self.table
         month = parameters["month"]
         return self._Res([(st, m, len(ks)) for (mo, st, m), ks in self.keys.items()
                           if mo == month])
@@ -209,12 +222,36 @@ def test_fill_skips_a_model_whose_program_crashes_for_an_hour():
     assert n == PER_SET
     assert pj.missing(ch, [STN], MONTH) == [("T1", "voacap")]
     assert any("voacap" in ln and "nothing written" in ln for ln in lines)
-    # P.533: every path of an hour failing is a crashed program, not 1,152 null bins
-    ch2 = FakeCh()
-    n = pj.fill(ch2, [STN], MONTH, models=("p533",),
-                runner=fake_runner(fail=lambda t: t.utc_hour == 7), workers=2,
+
+
+def test_p533_set_fails_when_an_hour_loses_over_10_percent():
+    lines = []
+    # 4 rings x 36 bearings = 144 of 1,152 paths (12.5 %), spread out: never 20 in a row
+    bad = lambda t: t.utc_hour == 7 and t.far[1] in (1, 10, 20, 30)   # noqa: E731
+    ch = FakeCh()
+    n = pj.fill(ch, [STN], MONTH, models=("p533",), runner=fake_runner(fail=bad), workers=2,
                 fetch=fetch, out=lines.append, clock=lambda: 0.0)
-    assert n == 0 and ch2.inserts == 0
+    assert n == 0 and ch.inserts == 0
+    assert any("p533" in ln and "program failed" in ln and "nothing written" in ln
+               for ln in lines)
+    # 3 rings (108 paths, 9.4 %): the set stands with those bins null
+    ok = lambda t: t.utc_hour == 7 and t.far[1] in (1, 10, 20)    # noqa: E731
+    ch = FakeCh(keep=lambda r: r["utc_hour"] == 7 and r["bearing_bin"] == 0)
+    n = pj.fill(ch, [STN], MONTH, models=("p533",), runner=fake_runner(fail=ok), workers=2,
+                fetch=fetch, out=lines.append, clock=lambda: 0.0)
+    assert n == PER_SET
+    nulls = {k[7] for k, r in ch.rows.items() if r["reliability"] is None}
+    assert nulls == {1, 10, 20}
+
+
+def test_p533_set_fails_fast_after_20_failures_in_a_row():
+    lines, calls = [], []
+    ch = FakeCh()
+    n = pj.fill(ch, [STN], MONTH, models=("p533",),
+                runner=fake_runner(calls, fail=lambda t: True), workers=1, fetch=fetch,
+                out=lines.append, clock=lambda: 0.0)
+    assert n == 0 and ch.inserts == 0 and len(calls) == 20
+    assert any("20 failures in a row" in ln for ln in lines)
 
 
 def test_runs_wait_outside_20_to_45():
@@ -238,6 +275,36 @@ def test_runs_wait_outside_20_to_45():
     assert starts[0] == 7 * 3600 + 19 * 60 + 50.0       # started before :20
     assert starts[1] == 7 * 3600 + 45 * 60              # waited for :45
     assert pj.in_quiet_window(7 * 3600 + 20 * 60) and not pj.in_quiet_window(7 * 3600 + 45 * 60)
+
+
+def test_set_is_written_outside_20_to_45():
+    t = [7 * 3600 + 19 * 60 + 50.0]
+
+    def clock():
+        return t[0]
+
+    def sleep(s):
+        t[0] += s
+
+    def runner(task, slot):
+        if task.utc_hour == 23 and task.bands == rp.VOACAP_BAND_GROUPS[1]:
+            t[0] += 30.0                   # the last run ends at 07:20:20
+        return fake_runner()(task, slot)
+    ch = FakeCh(clock=clock)
+    pj.fill(ch, [STN], MONTH, models=("voacap",), runner=runner, workers=1, fetch=fetch,
+            clock=clock, sleep=sleep)
+    assert len(ch.insert_times) == 24
+    assert min(ch.insert_times) == 7 * 3600 + 45 * 60
+
+
+def test_insert_error_leaves_the_set_missing_and_goes_on():
+    lines = []
+    ch = FakeCh(fail_insert=lambda r: r["station"] == "T1")
+    n = pj.fill(ch, [STN, STN2], MONTH, models=("voacap",), runner=fake_runner(), workers=1,
+                fetch=fetch, out=lines.append, clock=lambda: 0.0)
+    assert n == PER_SET
+    assert pj.missing(ch, [STN, STN2], MONTH, models=("voacap",)) == [("T1", "voacap")]
+    assert sum("T1 voacap: write FAILED" in ln for ln in lines) == 1
 
 
 def test_months_to_fill():
@@ -269,6 +336,33 @@ def test_run_fills_only_missing_and_dry_run_writes_nothing():
         pj.run(ch, now=now, roster=[STN], station="NOPE", out=lines.append)
 
 
+def test_dry_run_without_the_table_lists_everything():
+    ch = FakeCh(table=False)
+    lines = []
+    now = datetime.datetime(2026, 12, 26, tzinfo=datetime.timezone.utc).timestamp()
+    assert pj.run(ch, now=now, roster=[STN], dry_run=True, out=lines.append) == []
+    assert sorted(ln for ln in lines if "missing" in ln) == [
+        "2026-12 T1 p533: missing", "2026-12 T1 voacap: missing",
+        "2027-01 T1 p533: missing", "2027-01 T1 voacap: missing"]
+    assert ch.inserts == 0 and not [q for q in ch.log if "CREATE" in q]
+
+
+def test_run_resolves_the_ssn_once_per_month_and_skips_a_refused_month():
+    urls, lines, calls = [], [], []
+
+    def f(url):
+        urls.append(url)
+        return json.dumps([{"time-tag": "2026-12", "predicted_ssn": 81}])
+    now = datetime.datetime(2026, 12, 26, tzinfo=datetime.timezone.utc).timestamp()
+    ch = FakeCh()
+    fails = pj.run(ch, now=now, roster=[STN, STN2], models=("voacap",), out=lines.append,
+                   runner=fake_runner(calls), fetch=f, clock=lambda: 0.0, workers=1)
+    assert len(urls) == 1
+    assert sum("2027-01" in ln and "no sunspot number" in ln for ln in lines) == 1
+    assert fails == [("2027-01", "T1", "voacap"), ("2027-01", "T2", "voacap")]
+    assert len(calls) == 2 * 48 and {c.month for c in calls} == {12}
+
+
 def test_cli_verb_is_wired():
     p = cli.build_parser()
     a = p.parse_args(["view-from-here-predict", "--month", "2027-01", "--station", "T1",
@@ -290,8 +384,49 @@ def test_units():
 def test_real_runner_paths_from_env():
     r = pj.ProgramRunner(env={"REACH_MODELS_DIR": "/x"})
     assert r.voacapl == "/x/voacapl/inst/bin/voacapl" and r.itshfbc == "/x/itshfbc"
-    assert r.iturhfprop == "/x/ITU-R-HF/ITURHFProp/Bin/ITURHFProp"
+    assert r.iturhfprop == "/x/ITU-R-HF/ITURHFProp/Linux/ITURHFProp"
+    assert r.p533_lib == "/x/ITU-R-HF/P533/Linux:/x/ITU-R-HF/P372/Linux"
+    assert r.p372_data == "/x/ITU-R-HF/P372/Data/" and r.work == "/x/work/predict"
+    assert r.voacap_timeout == 120 and r.p533_timeout == 30
+    r = pj.ProgramRunner(env={"REACH_P533_TIMEOUT_S": "5", "REACH_VOACAP_TIMEOUT_S": "9"})
+    assert r.p533_timeout == 5 and r.voacap_timeout == 9
     r = pj.ProgramRunner(env={"REACH_VOACAPL": "/v", "REACH_PREDICT_WORK": "/w"})
     assert r.voacapl == "/v" and r.work == "/w"
     assert pj.workers_from_env({}) == 4 and pj.workers_from_env(
         {"REACH_PREDICT_WORKERS": "2"}) == 2
+
+
+def test_real_runner_argv(tmp_path, monkeypatch):
+    """The command lines Task 1 ran on wd30; no program runs."""
+    base = tmp_path / "rm"
+    (base / "itshfbc" / "run").mkdir(parents=True)
+    (base / "itshfbc" / "coeffs").mkdir()
+    (base / "itshfbc" / "run" / "gain01.dat").write_text("g")
+    seen = []
+
+    def fake_run(cmd, cwd=None, env=None, timeout=None, **kw):
+        seen.append((cmd, cwd, env, timeout))
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    monkeypatch.setattr(pj.subprocess, "run", fake_run)
+    monkeypatch.setattr(pj.os, "nice", lambda inc: 0)
+    r = pj.ProgramRunner(env={"REACH_MODELS_DIR": str(base)})
+    v = pj.Task("voacap", STN, 2026, 12, 0, 81, rp.VOACAP_BAND_GROUPS[0], None)
+    p = pj.Task("p533", STN, 2026, 12, 0, 81, rp.MODEL_BANDS, (5, 9, 55.36, -65.13))
+    for task in (v, p):
+        with pytest.raises(pj.RunFailed):
+            r(task, 2)
+    work = base / "work" / "predict"
+    tree = str(work / "itshfbc-2")
+    (vc, vcwd, _, vt), (pc, pcwd, penv, pt) = seen
+    assert vc == ["nice", "-n", "10", str(base / "voacapl/inst/bin/voacapl"), "-s", tree,
+                  "vfh.dat", "vfh.out"]
+    assert vcwd == tree + "/run" and vt == 120
+    assert os.path.islink(tree + "/coeffs") and not os.path.islink(tree + "/run")
+    assert os.path.isfile(tree + "/run/gain01.dat")
+    d = str(work / "p533-2")
+    assert pc == ["nice", "-n", "10", str(base / "ITU-R-HF/ITURHFProp/Linux/ITURHFProp"), "-s",
+                  d + "/vfh.in", d + "/vfh.out"]
+    assert pcwd == d and pt == 30
+    assert penv["LD_LIBRARY_PATH"].startswith(
+        "%s/ITU-R-HF/P533/Linux:%s/ITU-R-HF/P372/Linux" % (base, base))
+    assert os.listdir(d) == [] and os.listdir(tree + "/run") == ["gain01.dat"]

@@ -22,9 +22,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-# The run lock lives in ~/.local/state/sigmondb (cli.chirp_state_lock_dir); the workers' run
-# directories in ~/reach-models/work/predict (create it before the first run).
-ReadWritePaths=/home/wsprdaemon/.local/state/sigmondb /home/wsprdaemon/reach-models/work/predict
+# The run lock lives in ~/.local/state/sigmondb (cli.chirp_state_lock_dir); the job makes the
+# workers' run directories under ~/reach-models/work/predict itself.
+ReadWritePaths=/home/wsprdaemon/.local/state/sigmondb /home/wsprdaemon/reach-models/work
 Nice=10
 CPUWeight=idle
 IOSchedulingClass=idle
