@@ -74,6 +74,7 @@ div.row { border-left: 4px solid var(--grey); padding-left: 8px; margin: 3px 0; 
 div.row.v-ok { border-left-color: var(--ok); } div.row.v-warn { border-left-color: var(--warn); } div.row.v-off { border-left-color: var(--off); }
 tr.rx.v-ok td:first-child { border-left: 3px solid var(--ok); } tr.rx.v-warn td:first-child { border-left: 3px solid var(--warn); }
 tr.rx.v-off td:first-child { border-left: 3px solid var(--off); }
+.stale-board tr.rx td:first-child, .stale-board div.row { border-left-color: var(--grey); }
 .foot { font-size: 12.5px; color: var(--ink-3); display: grid; gap: 4px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -148,10 +149,12 @@ function renderBoard() {
     ? "This board is stale.  The server built it " + builtText + ", more than 15 minutes ago, so every row is greyed and none can be trusted as current."
     : "";
   $("fleetalarms").innerHTML = renderFleetAlarms(d.alarms);
-  if (!d.sites.length) { $("board").innerHTML = '<p class="empty">No sites on the board yet.</p>'; return; }
-  if (state.view === "lag") $("board").innerHTML = renderLag(d.stations, now);
-  else if (state.view === "grid") $("board").innerHTML = renderGrid(d.sites);
-  else $("board").innerHTML = groupBySite(d.sites, d.stations, d.receivers, d.alarms).map(g => renderSite(g, now)).join("");
+  if (state.view === "lag") $("board").innerHTML = renderLag(d.stations, now, stale);
+  else if (state.view === "grid") $("board").innerHTML = renderGrid(d.sites, stale);
+  else {
+    const groups = groupBySite(d.sites, d.stations, d.receivers, d.alarms);
+    $("board").innerHTML = groups.length ? groups.map(g => renderSite(g, now, stale)).join("") : '<p class="empty">No sites on the board yet.</p>';
+  }
 }
 
 document.querySelector(".tabs").addEventListener("click", e => {

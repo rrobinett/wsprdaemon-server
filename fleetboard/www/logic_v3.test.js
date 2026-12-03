@@ -97,3 +97,48 @@ test("renderSite: an unnamed operator", () => {
 test("esc covers the five characters", () => {
   assert.equal(L.esc(`&<>"'`), "&amp;&lt;&gt;&quot;&#39;");
 });
+
+test("renderSite with stale=true shows no verdict colour on any row", () => {
+  const g = L.groupBySite(sites, stations, receivers, alarms)[0];
+  const h = L.renderSite(g, NOW, true);
+  assert.ok(!/v-(ok|warn|off)/.test(h));
+  assert.ok(h.includes("v-grey"));
+  assert.ok(/v-(ok|off)/.test(L.renderSite(g, NOW, false)));
+  const grid = L.renderGrid(sites, true);
+  assert.ok(!/v-(ok|warn|off)/.test(grid));
+  assert.ok(!/v-(ok|warn|off)/.test(L.renderLag(stations, NOW, true)));
+});
+
+test("groupBySite keeps orphans in an unplaced group, never dropping them", () => {
+  const lone = st({station: "AC0G-X1", callsign: "ZZ9Z", grid4: "AA00", role: "station"});
+  const rx = Object.assign({}, receivers[0], {receiver: "LOST-RX", station: "NO-SUCH"});
+  const odd = {level: "galaxy", station: "AC0G-B2", receiver: null, check: "weird", subject: "", first_seen_utc: T,
+    last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T};
+  const miss = Object.assign({}, alarms[0], {station: "NO-SUCH", check: "unmatched_check"});
+  const g = L.groupBySite(sites, stations.concat([lone]), receivers.concat([rx]), alarms.concat([odd, miss]));
+  const last = g[g.length - 1];
+  assert.equal(last.site, null);
+  assert.deepEqual(last.stations.map(e => e.station.station), ["AC0G-X1"]);
+  assert.deepEqual(last.orphanReceivers.map(r => r.receiver), ["LOST-RX"]);
+  assert.deepEqual(last.orphanAlarms.map(a => a.check), ["weird", "unmatched_check"]);
+  const h = L.renderSite(last, NOW, false);
+  assert.ok(h.includes("Not placed under a site") && h.includes("AC0G-X1") && h.includes("LOST-RX") && h.includes("weird"));
+  assert.equal(L.groupBySite(sites, stations, receivers, alarms).filter(x => x.site === null).length, 0);
+});
+
+test("empty sites with stations still renders the stations", () => {
+  const g = L.groupBySite([], stations, receivers, alarms);
+  assert.equal(g.length, 1);
+  const h = L.renderSite(g[0], NOW, false);
+  assert.ok(h.includes("AC0G-B2") && h.includes("AC0G-ND"));
+});
+
+test("null release, empty site, non-numeric rank", () => {
+  const nr = st({station: "AC0G-N1", callsign: "AC0G", grid4: "EM38", role: "station", version_state: "unknown"});
+  const g = L.groupBySite(sites, [nr], [], []);
+  assert.ok(L.renderSite(g[0], NOW, false).includes("release not reported yet, unknown"));
+  assert.ok(L.renderSite({site: sites[0], stations: []}, NOW, false).includes("no stations reported"));
+  const order = L.groupBySite([{callsign: "B", grid4: "AA00", rank: null}, {callsign: "A", grid4: "AA00", rank: "x"},
+    {callsign: "C", grid4: "AA00", rank: 1}], [], [], []).map(x => x.site.callsign);
+  assert.deepEqual(order, ["C", "A", "B"]);
+});

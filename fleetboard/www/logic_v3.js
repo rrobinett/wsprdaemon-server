@@ -41,8 +41,13 @@ function parseJson(text) {
   } catch (e) { return {}; }
 }
 
+function rankOf(r) {
+  const n = r.rank === null || r.rank === undefined || r.rank === "" ? NaN : Number(r.rank);
+  return isFinite(n) ? n : Infinity;
+}
+
 function byRankThenName(key) {
-  return (a, b) => (Number(a.rank) - Number(b.rank)) || String(a[key]).localeCompare(String(b[key]));
+  return (a, b) => (rankOf(a) === rankOf(b) ? 0 : rankOf(a) < rankOf(b) ? -1 : 1) || String(a[key]).localeCompare(String(b[key]));
 }
 
 function staleness(builtAtUtc, nowMs) {
@@ -71,40 +76,40 @@ function maxBuiltAt(rows) {
 }
 
 // Sites in rank order; each holds its stations (rank order), each station its receivers and alarms.
+// Nothing is dropped: stations with no site, receivers with no station and alarms that match nothing
+// land in a final group whose site is null.
 function groupBySite(sites, stations, receivers, alarms) {
   const key = (callsign, grid4) => callsign + " " + grid4;
   const bySite = new Map();
   const out = [];
   for (const site of (sites || []).slice().sort(byRankThenName("callsign"))) {
-    const g = {site, stations: [], alarms: []};
+    const g = {site, stations: [], orphanReceivers: [], orphanAlarms: []};
     bySite.set(key(site.callsign, site.grid4), g);
     out.push(g);
   }
+  const unplaced = {site: null, stations: [], orphanReceivers: [], orphanAlarms: []};
   const byStation = new Map();
   for (const s of (stations || []).slice().sort(byRankThenName("station"))) {
-    const g = bySite.get(key(s.callsign, s.grid4));
-    if (!g) continue;
+    const g = bySite.get(key(s.callsign, s.grid4)) || unplaced;
     const entry = {station: s, receivers: [], alarms: []};
     g.stations.push(entry);
     byStation.set(s.station, entry);
   }
   const byReceiver = new Map();
   for (const r of (receivers || []).slice().sort(byRankThenName("receiver"))) {
-    const entry = byStation.get(r.station);
-    if (!entry) continue;
     const copy = Object.assign({}, r, {alarms: []});
+    const entry = byStation.get(r.station);
+    if (!entry) { unplaced.orphanReceivers.push(copy); continue; }
     entry.receivers.push(copy);
     byReceiver.set(r.station + "\n" + r.receiver, copy);
   }
   for (const a of alarms || []) {
-    if (a.level === "receiver") {
-      const r = byReceiver.get(a.station + "\n" + a.receiver);
-      if (r) r.alarms.push(a);
-    } else if (a.level === "station") {
-      const e = byStation.get(a.station);
-      if (e) e.alarms.push(a);
-    }
+    if (a.level === "fleet") continue;   // shown above the board
+    const target = a.level === "receiver" ? byReceiver.get(a.station + "\n" + a.receiver)
+      : a.level === "station" ? byStation.get(a.station) : null;
+    if (target) target.alarms.push(a); else unplaced.orphanAlarms.push(a);
   }
+  if (unplaced.stations.length || unplaced.orphanReceivers.length || unplaced.orphanAlarms.length) out.push(unplaced);
   return out;
 }
 
@@ -124,8 +129,9 @@ function gridGroups(sites) {
     ({grid4, sites: m.get(grid4).slice().sort(byRankThenName("callsign"))}));
 }
 
-function alarmLine(a) {
-  return '<div class="alarm' + (a.state === "acknowledged" ? " acked" : "") + '"><b>' + esc(a.check) + "</b>" +
+function alarmLine(a, withWhere) {
+  const where = withWhere ? esc(a.level) + " " + esc(a.station) + (a.receiver ? " " + esc(a.receiver) : "") + ": " : "";
+  return '<div class="alarm' + (a.state === "acknowledged" ? " acked" : "") + '">' + where + "<b>" + esc(a.check) + "</b>" +
     (a.subject ? " " + esc(a.subject) : "") + " (" + esc(a.state) + "), first seen " + esc(utcText(a.first_seen_utc)) + "</div>";
 }
 
@@ -146,16 +152,20 @@ function sourcesText(r) {
   return parts.length ? parts.join("; ") : NOT_REPORTED;
 }
 
+// A stale board shows no verdict colour: grey for every row.
+function vc(stale, v) { return "v-" + (stale ? "grey" : esc(v)); }
+
 const STATION_HEAD = ["Station", "Role", "Release", "Faults / drift", "Last report", "Feed", "Capacity", "Devices", "Clients"];
 
-function stationRows(e, nowMs) {
+function stationRows(e, nowMs, stale) {
   const s = e.station;
   const name = (s.display_name ? esc(s.display_name) + ' <span class="grid6">' + esc(s.station) + "</span>" : esc(s.station));
-  let h = '<tr class="row v-' + esc(s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + name + "</td><td>" + esc(s.role) + "</td>";
+  let h = '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + name + "</td><td>" + esc(s.role) + "</td>";
   if (s.role === "radio host" && s.seen_through) {
     h += '<td colspan="7" class="empty">seen through ' + esc(s.seen_through) + "; reports nothing itself</td></tr>";
   } else {
-    h += '<td class="mono">' + esc(cellText(s.release)) + " " + esc(s.version_state) + "</td>" +
+    h += '<td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
+      ", " + esc(s.version_state) + "</td>" +
       '<td class="mono">' + esc(faultsText(s)) + "</td>" +
       '<td class="mono">' + reportText(s, nowMs) + "</td>" +
       '<td class="mono">' + esc(cellText(s.feed)) + "</td>" +
@@ -165,37 +175,49 @@ function stationRows(e, nowMs) {
   }
   for (const a of e.alarms || []) h += '<tr class="sub"><td colspan="9">' + alarmLine(a) + "</td></tr>";
   for (const r of e.receivers || []) {
-    h += '<tr class="sub rx v-' + esc(r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
-      "<td>receiver</td>" +
-      '<td colspan="7">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
-    for (const a of r.alarms || []) h += '<tr class="sub"><td colspan="9"><div class="indent">' + alarmLine(a) + "</div></td></tr>";
+    h += receiverRows(r, stale);
   }
   return h;
 }
 
-// One site block as an escaped HTML string.
-function renderSite(g, nowMs) {
-  const site = g.site;
-  const op = site.operator_name ? "operator: " + esc(site.operator_name) : "operator not named";
-  return '<section class="site v-' + esc(site.worst) + '"><h2>' + esc(site.callsign) + " " + esc(site.grid4) + "</h2>" +
-    '<div class="meta">' + op + '</div><div class="tscroll"><table><thead><tr>' +
-    STATION_HEAD.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>" +
-    g.stations.map((e) => stationRows(e, nowMs)).join("") + "</tbody></table></div></section>";
+function receiverRows(r, stale, of) {
+  let h = '<tr class="sub rx ' + vc(stale, r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
+    "<td>receiver" + (of ? " of " + esc(r.station) : "") + "</td>" +
+    '<td colspan="7">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
+  for (const a of r.alarms || []) h += '<tr class="sub"><td colspan="9"><div class="indent">' + alarmLine(a) + "</div></td></tr>";
+  return h;
 }
 
-function renderLag(stations, nowMs) {
+// One site block as an escaped HTML string.  stale: the board is old, so every row goes grey.
+// A group whose site is null holds what matched no site.
+function renderSite(g, nowMs, stale) {
+  const site = g.site;
+  const head = site
+    ? "<h2>" + esc(site.callsign) + " " + esc(site.grid4) + '</h2><div class="meta">' +
+      (site.operator_name ? "operator: " + esc(site.operator_name) : "operator not named") + "</div>"
+    : '<h2>Not placed under a site</h2><div class="meta">These rows match no site on the board.</div>';
+  const orphanRx = g.orphanReceivers || [];
+  const body = !g.stations.length && !orphanRx.length ? '<p class="empty">no stations reported</p>'
+    : '<div class="tscroll"><table><thead><tr>' + STATION_HEAD.map((c) => "<th>" + esc(c) + "</th>").join("") +
+      "</tr></thead><tbody>" + g.stations.map((e) => stationRows(e, nowMs, stale)).join("") +
+      orphanRx.map((r) => receiverRows(r, stale, true)).join("") + "</tbody></table></div>";
+  const orphans = (g.orphanAlarms || []).map((a) => alarmLine(a, true)).join("");
+  return '<section class="site ' + vc(stale, site ? site.worst : "grey") + '">' + head + body + orphans + "</section>";
+}
+
+function renderLag(stations, nowMs, stale) {
   const rows = lagOrder(stations).map((s) =>
-    '<tr class="row v-' + esc(s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + esc(s.display_name || s.station) +
-    "</td><td>" + esc(s.callsign) + " " + esc(s.grid4) + '</td><td class="mono">' + esc(cellText(s.release)) +
+    '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + esc(s.display_name || s.station) +
+    "</td><td>" + esc(s.callsign) + " " + esc(s.grid4) + '</td><td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
     '</td><td class="mono">' + esc(s.version_state) + '</td><td class="mono">' + reportText(s, nowMs) + "</td></tr>");
   return '<div class="tscroll"><table><thead><tr>' +
     ["Station", "Site", "Release", "Version state", "Last report"].map((c) => "<th>" + c + "</th>").join("") +
     "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
 }
 
-function renderGrid(sites) {
+function renderGrid(sites, stale) {
   return gridGroups(sites).map((g) => "<section><h2>" + esc(g.grid4) + "</h2>" +
-    g.sites.map((s) => '<div class="row v-' + esc(s.worst) + '">' + esc(s.callsign) + " " + esc(s.grid4) + " &mdash; " +
+    g.sites.map((s) => '<div class="row ' + vc(stale, s.worst) + '">' + esc(s.callsign) + " " + esc(s.grid4) + " &mdash; " +
       (s.operator_name ? esc(s.operator_name) : "operator not named") + ", " + esc(s.n_stations) + " station" +
       (Number(s.n_stations) === 1 ? "" : "s") + "</div>").join("") + "</section>").join("");
 }
