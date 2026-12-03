@@ -1431,3 +1431,204 @@ def test_the_loop_HANDS_the_parallel_setting_to_forward_rows():
             wf._STOP = False
             wf.run_loop(cfg, ch_client_factory=lambda: object())
     assert seen["parallel"] == 5
+
+
+# ---------- settle + siblings: best SNR across hosts, not first arrival ----------
+#
+# wd30 2026-12-03: KFS merges four receivers decoded on three hosts.  OMNI's
+# rows land ~60 s before the others', so a fetch inside that gap posted
+# OMNI's report alone and the better one was skipped as already on wsprnet:
+# 8.6 % of KFS spots carried a worse SNR than KFS had measured.
+
+KFS = {"KFS/NW": {"call": "KFS", "grid": "CM87tj"},
+       "KFS/OMNI": {"call": "KFS", "grid": "CM87tj"}}
+SINCE = T0 + timedelta(minutes=2)
+
+
+def _kfs(rx, snr, ingested, **kw):
+    return _row(rx_sign=rx, rx_loc="CM87tj", rx_id=rx.split("/")[1],
+                snr=snr, ingested_at=ingested, version="4.0", **kw)
+
+
+def _posted_snrs(rows, overrides=KFS):
+    out = []
+    for _g, grp in wf.group_by_reporter(rows, overrides).items():
+        out += [r.snr for r in wf.dedup_for_wsprnet(grp)]
+    return out
+
+
+def test_a_LATE_BETTER_report_from_another_host_WINS():
+    omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    nw = _kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95))     # after cutoff
+    out, dropped, late = wf.pool_with_siblings([omni], [nw], since=SINCE,
+                                               overrides=KFS)
+    assert (dropped, late) == (0, 1)
+    assert _posted_snrs(out) == [-8.0]
+
+
+def test_a_late_report_BORROWS_the_fetched_rows_ingested_at():
+    """Its own ingested_at is past the cutoff; carried into the cursor it
+    would advance the watermark over rows this pass never fetched."""
+    omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    nw = _kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95))
+    out, _d, _l = wf.pool_with_siblings([omni], [nw], since=SINCE, overrides=KFS)
+    assert all(r.ingested_at == omni.ingested_at for r in out)
+
+
+def test_a_TIE_keeps_the_fetched_report():
+    omni = _kfs("KFS/OMNI", -15.0, SINCE + timedelta(seconds=30))
+    nw = _kfs("KFS/NW", -15.0, SINCE + timedelta(seconds=95))
+    out, _d, _l = wf.pool_with_siblings([omni], [nw], since=SINCE, overrides=KFS)
+    [winner] = wf.dedup_for_wsprnet(out)
+    assert winner.rx_sign == "KFS/OMNI"
+
+
+def test_a_spot_an_EARLIER_pass_handled_is_NOT_posted_again():
+    """The second half of the fix: next pass fetches the late report for
+    real, and must not put the same spot on wsprnet a second time."""
+    earlier = _kfs("KFS/OMNI", -20.0, SINCE - timedelta(seconds=30))
+    nw = _kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=30))
+    out, dropped, late = wf.pool_with_siblings([nw], [earlier], since=SINCE,
+                                               overrides=KFS)
+    assert (out, dropped, late) == ([], 1, 0)
+
+
+def test_two_passes_post_the_spot_ONCE_with_the_BEST_snr():
+    omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    nw = _kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95))
+    first, _d, _l = wf.pool_with_siblings([omni], [nw], since=SINCE,
+                                          overrides=KFS)
+    second, dropped, _l = wf.pool_with_siblings(
+        [nw], [omni], since=SINCE + timedelta(seconds=60), overrides=KFS)
+    assert _posted_snrs(first) + _posted_snrs(second) == [-8.0]
+    assert dropped == 1
+
+
+def test_a_late_report_of_a_spot_NOT_in_this_pass_waits():
+    omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    other = _kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95),
+                 tx_sign="K1ABC")
+    out, _d, late = wf.pool_with_siblings([omni], [other], since=SINCE,
+                                          overrides=KFS)
+    assert out == [omni] and late == 0
+
+
+def test_ANOTHER_SITES_report_never_joins_or_silences_ours():
+    """Same transmission, different reporter: it is not a sibling.  Pooling
+    across reporters is the 2,752 -> 388 defect in a new place."""
+    ours = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    theirs_late = _row(rx_sign="AC0G", snr=-3.0,
+                       ingested_at=SINCE + timedelta(seconds=95))
+    theirs_old = _row(rx_sign="N8UR", rx_loc="FN20", snr=-3.0,
+                      ingested_at=SINCE - timedelta(seconds=30))
+    out, dropped, late = wf.pool_with_siblings(
+        [ours], [theirs_late, theirs_old], since=SINCE, overrides=KFS)
+    assert (out, dropped, late) == ([ours], 0, 0)
+
+
+def test_two_VERSIONS_are_not_siblings():
+    """forward_rows posts them in separate transactions, so pooling them
+    would compare reports that are never deduped against each other."""
+    omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    nw = wf.replace(_kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95)),
+                    version="3.9")
+    out, _d, late = wf.pool_with_siblings([omni], [nw], since=SINCE,
+                                          overrides=KFS)
+    assert out == [omni] and late == 0
+
+
+def test_fetch_pending_bounds_by_UNTIL_only_when_given():
+    t = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    ch = _FakeCH([])
+    wf.fetch_pending(ch, since=t, batch_size=10)
+    assert "until" not in ch.sql and "until" not in ch.params
+    wf.fetch_pending(ch, since=t, batch_size=10, until=t + timedelta(minutes=5))
+    assert "ingested_at <= %(until)s" in ch.sql
+    assert ch.params["until"] == t + timedelta(minutes=5)
+
+
+def test_fetch_siblings_asks_for_BOTH_sides_and_NO_rx_sign_filter():
+    t = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    ch = _FakeCH([(t, t, "KFS/NW", "CM87tj", "NW", "W2NAF", "FN21",
+                   14.0971234, -8.0, 0, 37, 0.85, 0.3, 2, "4.0")])
+    got = wf.fetch_siblings(ch, [_row(time=t), _row(time=t)],
+                            since=t, until=t + timedelta(minutes=1))
+    assert got[0].rx_sign == "KFS/NW" and got[0].snr == -8.0
+    assert "ingested_at <= %(since)s OR ingested_at > %(until)s" in ch.sql
+    assert "rx_sign IN" not in ch.sql
+    assert ch.params["times"] == (t,)
+    assert wf.fetch_siblings(ch, [], since=t, until=t) == []
+
+
+def _settle_loop(tmp, rows, *, settle, sibs=None, sib_error=None):
+    seen = {"fetch": [], "sibs": 0, "fwd": None}
+
+    def fetch(client, **k):
+        seen["fetch"].append(k)
+        return rows
+
+    def siblings(*a, **k):
+        seen["sibs"] += 1
+        if sib_error:
+            raise sib_error
+        return sibs or []
+
+    def fwd(r, **k):
+        seen["fwd"] = r
+        return (len(r), 0, None)
+    cfg = wf.ForwarderConfig(this_host="wd20", pin_leader="wd20",
+                             watermark_path=Path(tmp) / "wm", once=True,
+                             settle_sec=settle)
+    wf.write_watermark(cfg.watermark_path, SINCE)
+    with mock.patch.object(wf, "fetch_pending", side_effect=fetch), \
+         mock.patch.object(wf, "fetch_siblings", side_effect=siblings), \
+         mock.patch.object(wf, "forward_rows", side_effect=fwd), \
+         mock.patch.object(wf, "load_declared_identities", return_value=KFS), \
+         mock.patch.object(wf, "load_reporter_overrides", return_value={}):
+        wf._STOP = False
+        wf.run_loop(cfg, ch_client_factory=lambda: object())
+    return seen, wf.read_watermark(Path(tmp) / "wm")
+
+
+def test_SETTLE_ZERO_is_exactly_the_old_behaviour():
+    with tempfile.TemporaryDirectory() as tmp:
+        seen, _wm = _settle_loop(tmp, [_row()], settle=0)
+    assert seen["fetch"][0]["until"] is None
+    assert seen["sibs"] == 0
+
+
+def test_the_loop_fetches_only_rows_OLDER_than_the_settle_time():
+    before = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as tmp:
+        seen, _wm = _settle_loop(tmp, [_row()], settle=120)
+    until = seen["fetch"][0]["until"]
+    assert before - timedelta(seconds=121) <= until <= \
+        datetime.now(timezone.utc) - timedelta(seconds=119)
+
+
+def test_the_loop_POSTS_the_pooled_rows_but_the_WATERMARK_follows_the_fetch():
+    omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
+    nw = _kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95))
+    with tempfile.TemporaryDirectory() as tmp:
+        seen, wm = _settle_loop(tmp, [omni], settle=120, sibs=[nw])
+    assert _posted_snrs(seen["fwd"]) == [-8.0]
+    assert wm == omni.ingested_at
+
+
+def test_a_FAILED_sibling_lookup_still_posts_the_fetch():
+    """A saving, never a gate."""
+    with tempfile.TemporaryDirectory() as tmp:
+        seen, wm = _settle_loop(tmp, [_row()], settle=120,
+                                sib_error=RuntimeError("ch down"))
+    assert seen["fwd"] == [_row()]
+    assert wm == T0
+
+
+def test_the_settle_default_covers_the_measured_KFS_spread_and_env_sets_it():
+    assert wf.DEFAULT_SETTLE_SEC > 63          # wd30 2026-12-03, KFS
+    seen = {}
+    with mock.patch.dict("os.environ", {"WSPRNET_FORWARDER_SETTLE_SEC": "0"}), \
+         mock.patch.object(wf, "run_loop",
+                           side_effect=lambda cfg: seen.setdefault("c", cfg) and 0):
+        wf.main(["--this-host", "x"])
+    assert seen["c"].settle_sec == 0

@@ -55,14 +55,14 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("wsprnet_forwarder")
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 DEFAULT_LEADER_URL = "http://gw1.wsprdaemon.org/wsprnet-leader.txt"
 DEFAULT_WATERMARK_PATH = Path("/var/lib/wsprdaemon/wsprnet_forwarder/watermark")
@@ -137,6 +137,27 @@ DEFAULT_BATCH = 20000         # rows pulled per fetch, before dedup
 # cycle.  wsprnet stores the spot's OWN timestamp, so nothing is distorted
 # by the delay — only its appearance is later.  Set 0 to post every poll.
 DEFAULT_POST_INTERVAL_SEC = 300
+
+# ⚡ HOW LONG A ROW WAITS FOR ITS SIBLINGS.  A site whose receivers are
+# decoded on DIFFERENT hosts sends one spot's reports in different tars,
+# which reach us at different times.  Measured on wd30 2026-12-03 for the
+# KFS merge (four receivers, three hosts): KFS/OMNI's rows land ~148 s after
+# the cycle, the other three's ~210 s -- a 63 s spread.  Before 1.3.0 a
+# fetch that fell inside that gap posted OMNI's report ALONE, and the
+# better report that arrived a minute later was skipped as "already on
+# wsprnet": 3,812 of 44,579 KFS spots (8.6 %) went to wsprnet with a lower
+# SNR than KFS had measured, by up to 45 dB.  First arrival won, not best.
+#
+# The fix has two halves, both in `pool_with_siblings`:
+#   * fetch only rows ingested at least this long ago, then pull their
+#     siblings that arrived SINCE that cutoff into the best-SNR pick, so a
+#     report up to this late still wins if it is better;
+#   * drop a row whose sibling was already handled by an EARLIER pass, so
+#     a late report never posts the same spot a second time.
+# Must exceed the arrival spread between one site's hosts.  The cost is
+# latency only -- wsprnet stores the spot's own time.  0 restores 1.2.0
+# behaviour exactly: no delay, no sibling query.
+DEFAULT_SETTLE_SEC = 120
 
 # Byte-identical to wd-upload-wsprnet and hs_uploader.transports.wsprnet.
 _BOUNDARY = b"--------WD4MeptBoundary"
@@ -241,6 +262,7 @@ SELECT_COLUMNS = ("time, ingested_at, rx_sign, rx_loc, rx_id, tx_sign, tx_loc, "
 
 
 def fetch_pending(ch_client, *, since: datetime, batch_size: int,
+                  until: Optional[datetime] = None,
                   db: str = "wsprdaemon", table: str = "spots") -> List[SpotRow]:
     """Rows newer than ``since`` that a station asked us to forward.
 
@@ -249,15 +271,54 @@ def fetch_pending(ch_client, *, since: datetime, batch_size: int,
     33 of the enhanced spot line, and the server parses it — so nothing
     here needs a schema migration, and a station that has not opted in
     is invisible to this query.
+
+    `until`, when given, also bounds ingested_at from above (the settle
+    cutoff, see DEFAULT_SETTLE_SEC).  The watermark still only ever moves
+    to the newest row FETCHED, so rows past `until` are not skipped: the
+    next pass's `since` is below them.
     """
     sql = (
         f"SELECT {SELECT_COLUMNS} FROM {db}.{table} "
         f"WHERE proxy_upload = 1 AND ingested_at > %(since)s "
-        f"ORDER BY ingested_at, time, rx_sign, frequency_mhz "
+        + ("AND ingested_at <= %(until)s " if until is not None else "")
+        + f"ORDER BY ingested_at, time, rx_sign, frequency_mhz "
         f"LIMIT %(lim)s"
     )
+    params = {"since": since, "lim": batch_size}
+    if until is not None:
+        params["until"] = until
+    return _to_spot_rows(ch_client.execute(sql, params))
+
+
+def fetch_siblings(ch_client, rows: List[SpotRow], *, since: datetime,
+                   until: datetime, db: str = "wsprdaemon",
+                   table: str = "spots") -> List[SpotRow]:
+    """Opted-in rows from the same minutes as `rows` but OUTSIDE their window.
+
+    Two kinds come back, told apart by ingested_at:
+      * `<= since`: an earlier pass already handled them;
+      * `>  until`: they arrived after this pass's settle cutoff.
+    `pool_with_siblings` uses the first to avoid posting a spot twice and
+    the second to let a late, better report win.  No rx_sign filter: a
+    merged site's receivers carry different rx_signs (KFS/NW, KFS/OMNI) and
+    only `reporter_for` knows they post as one.
+    """
+    times = sorted({r.time for r in rows})
+    if not times:
+        return []
+    sql = (
+        f"SELECT {SELECT_COLUMNS} FROM {db}.{table} "
+        f"WHERE proxy_upload = 1 AND time IN %(times)s "
+        f"AND (ingested_at <= %(since)s OR ingested_at > %(until)s) "
+        f"ORDER BY ingested_at, time, rx_sign, frequency_mhz"
+    )
+    return _to_spot_rows(ch_client.execute(
+        sql, {"times": tuple(times), "since": since, "until": until}))
+
+
+def _to_spot_rows(result) -> List[SpotRow]:
     out: List[SpotRow] = []
-    for r in ch_client.execute(sql, {"since": since, "lim": batch_size}):
+    for r in result:
         (t, ing, rxs, rxl, rxid, txs, txl, fmhz,
          snr, drift, power, sync, dt, code, ver) = r
         if not txs or not rxs:
@@ -318,11 +379,10 @@ def dedup_for_wsprnet(rows: List[SpotRow]) -> List[SpotRow]:
     best: Dict[Tuple, Tuple[int, SpotRow, float]] = {}
     passthrough: List[Tuple[int, SpotRow]] = []
     for pos, row in enumerate(rows):
-        if not row.tx_sign or not row.frequency_mhz:
+        key = _dedup_key(row)
+        if key is None:
             passthrough.append((pos, row))
             continue
-        key = (row.time.strftime("%y%m%d"), row.time.strftime("%H%M"),
-               row.tx_sign, round(row.frequency_mhz, 4))
         snr = row.snr if row.snr is not None else float("-inf")
         prev = best.get(key)
         if prev is None or snr > prev[2]:
@@ -330,6 +390,69 @@ def dedup_for_wsprnet(rows: List[SpotRow]) -> List[SpotRow]:
     merged = [(p, r) for (p, r, _s) in best.values()] + passthrough
     merged.sort(key=lambda pr: pr[0])
     return [r for _p, r in merged]
+
+
+def _dedup_key(row: SpotRow) -> Optional[Tuple]:
+    """dedup_for_wsprnet's key, or None for a row it passes through."""
+    if not row.tx_sign or not row.frequency_mhz:
+        return None
+    return (row.time.strftime("%y%m%d"), row.time.strftime("%H%M"),
+            row.tx_sign, round(row.frequency_mhz, 4))
+
+
+def pool_with_siblings(rows: List[SpotRow], siblings: List[SpotRow], *,
+                       since: datetime, overrides: Dict[str, Dict[str, str]]
+                       ) -> Tuple[List[SpotRow], int, int]:
+    """Make one spot's reports meet, whichever pass each arrived in.
+
+    `rows` is this pass's fetch; `siblings` is what `fetch_siblings` found
+    for the same minutes outside it.  "Same spot" is the key forward_rows
+    itself uses: the reporter group (call, grid, version) plus
+    dedup_for_wsprnet's key.  Returns (rows to forward, dropped, late).
+
+    * A row whose spot an EARLIER pass already handled (a sibling with
+      ingested_at <= since) is dropped.  It arrived too late to win, and
+      posting it would put the spot on wsprnet twice.
+    * A sibling that arrived AFTER the cutoff joins the pool for a spot
+      this pass is posting, so forward_rows' best-SNR pick sees it.  It
+      goes after every fetched row, so a tie keeps the fetched one, and it
+      carries the ingested_at of the fetched row it competes with: the
+      watermark and the duplicate-cutoff point must stay inside this
+      pass's window.  The next pass fetches it for real and drops it by
+      the first rule.
+    * A late sibling of a spot not in this pass waits for its own pass.
+    """
+    def ident(row):
+        call, grid = reporter_for(row, overrides)
+        key = _dedup_key(row)
+        return None if key is None else (call, grid, wsprnet_version(row), key)
+
+    done = set()
+    late: Dict[Tuple, List[SpotRow]] = {}
+    for s in siblings:
+        k = ident(s)
+        if k is None:
+            continue
+        if s.ingested_at <= since:
+            done.add(k)
+        else:
+            late.setdefault(k, []).append(s)
+
+    kept: List[SpotRow] = []
+    anchor: Dict[Tuple, datetime] = {}
+    dropped = 0
+    for r in rows:
+        k = ident(r)
+        if k is not None and k in done:
+            dropped += 1
+            continue
+        kept.append(r)
+        if k is not None:
+            anchor.setdefault(k, r.ingested_at)
+
+    extra = [replace(s, ingested_at=anchor[k])
+             for k, group in late.items() if k in anchor for s in group]
+    return kept + extra, dropped, len(extra)
 
 
 # ── MEPT rendering ───────────────────────────────────────────────────────────
@@ -871,6 +994,8 @@ class ForwarderConfig:
     once: bool = False
     # Skip spots wspr.rx shows wsprnet already holds (see WsprRxLookup).
     skip_known: bool = True
+    # Wait this long for a spot's late sibling reports (see DEFAULT_SETTLE_SEC).
+    settle_sec: int = DEFAULT_SETTLE_SEC
 
 
 def _interruptible_sleep(seconds: float) -> None:
@@ -902,6 +1027,8 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
     on_wsprnet = WsprRxLookup(client) if cfg.skip_known else None
     logger.info("skip spots already on wsprnet (wspr.rx): %s",
                 "ON" if on_wsprnet else "OFF")
+    logger.info("settle: rows wait %d s for sibling reports%s", cfg.settle_sec,
+                "" if cfg.settle_sec else " (OFF — first arrival wins)")
     since = read_watermark(cfg.watermark_path)
     if since is None:
         since = datetime.now(timezone.utc) - timedelta(
@@ -958,7 +1085,11 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         last_post = now
 
         try:
-            rows = fetch_pending(client, since=since, batch_size=cfg.batch)
+            until = (datetime.now(timezone.utc)
+                     - timedelta(seconds=cfg.settle_sec)
+                     if cfg.settle_sec > 0 else None)
+            rows = fetch_pending(client, since=since, batch_size=cfg.batch,
+                                 until=until)
         except Exception as exc:                    # noqa: BLE001
             logger.error("ClickHouse query failed: %s", exc)
             rows = []
@@ -970,8 +1101,28 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                 # Station declarations first, operator file on top.
                 overrides = load_declared_identities(client)
                 overrides.update(load_reporter_overrides(cfg.reporters_path))
+                # ⛔ `high` above is from the FETCH, never from `to_post`:
+                # late siblings ride along with a borrowed ingested_at and
+                # must not move the cursor past rows not yet fetched.
+                to_post = rows
+                if until is not None:
+                    try:
+                        sibs = fetch_siblings(client, rows, since=since,
+                                              until=until)
+                        to_post, dropped, n_late = pool_with_siblings(
+                            rows, sibs, since=since, overrides=overrides)
+                        if dropped or n_late:
+                            logger.info(
+                                "siblings: %d late report(s) pooled for "
+                                "best SNR, %d row(s) dropped as already "
+                                "handled by an earlier pass", n_late, dropped)
+                    except Exception as exc:        # noqa: BLE001
+                        # A saving, never a gate: post what we fetched,
+                        # exactly as 1.2.0 did.
+                        logger.warning("sibling lookup failed (%s) — posting "
+                                       "this pass without it", exc)
                 posted, failed, stopped_at = forward_rows(
-                    rows, url=cfg.url, version=VERSION,
+                    to_post, url=cfg.url, version=VERSION,
                     overrides=overrides, timeout=cfg.http_timeout,
                     max_per_upload=cfg.max_per_upload,
                     on_wsprnet=on_wsprnet,
@@ -1102,6 +1253,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                        or DEFAULT_PARALLEL_POSTS),
                    help="reporters POSTed concurrently (1 = one at a time). "
                         "Env: WSPRNET_FORWARDER_PARALLEL_POSTS")
+    p.add_argument("--settle-sec", type=int,
+                   default=int(os.environ.get(
+                       "WSPRNET_FORWARDER_SETTLE_SEC")
+                       or DEFAULT_SETTLE_SEC),
+                   help="post a row only once it is this many seconds old, "
+                        "and let a spot's later reports from other hosts "
+                        "compete for best SNR (0 = 1.2.0 behaviour). "
+                        "Env: WSPRNET_FORWARDER_SETTLE_SEC")
     p.add_argument("--once", action="store_true")
     p.add_argument("-v", "--verbose", action="count", default=0)
     a = p.parse_args(argv)
@@ -1124,7 +1283,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         poll_sec=a.poll_sec, batch=a.batch,
         post_interval_sec=max(0, a.post_interval_sec),
         parallel_posts=max(1, a.parallel_posts),
-        dry_run=a.dry_run, once=a.once, skip_known=a.skip_known)
+        dry_run=a.dry_run, once=a.once, skip_known=a.skip_known,
+        settle_sec=max(0, a.settle_sec))
     logger.info("wsprnet_forwarder %s on %s → %s (leader: %s)",
                 VERSION, cfg.this_host, cfg.url,
                 cfg.pin_leader or cfg.leader_url)

@@ -574,6 +574,33 @@ last two needed a night of it, and the fourth hid the third:
   at the slowest measured rate, and the hold-off even with
   `post_interval_sec=0` or a full batch.
 
+### Best SNR across hosts (`WSPRNET_FORWARDER_SETTLE_SEC`, default 120, v1.3.0)
+
+A merged site whose receivers are decoded on DIFFERENT hosts delivers one
+spot's reports in different tars, at different times.  Before 1.3.0 a fetch
+that fell between them posted the first report alone, and the better one was
+then skipped as already on wsprnet.  Measured on wd30 2026-12-03 for KFS (four
+receivers, three hosts; KFS/OMNI lands ~148 s after the cycle, the rest
+~210 s): 3,812 of 44,579 spots (8.6 %) went out with a worse SNR than KFS had
+measured, by up to 45 dB.
+
+- Each pass fetches only rows ingested at least `settle_sec` ago, then
+  `fetch_siblings` pulls the same minutes' rows outside the window.
+  `pool_with_siblings` adds siblings that arrived after the cutoff to the
+  best-SNR pick (a tie keeps the fetched row) and drops a fetched row whose
+  spot an earlier pass already handled (a sibling with `ingested_at <= since`),
+  so a late report is never posted a second time.
+- **⛔ The watermark follows the FETCH, never the pooled rows.**  A late sibling
+  carries the `ingested_at` of the fetched row it competes with, so neither
+  the cursor nor the duplicate-cutoff point can move past rows not yet fetched.
+- Siblings are the same (call, grid, version) group plus the dedup key, which
+  is exactly what forward_rows dedups on.  Another site's report of the same
+  transmission is never a sibling.
+- A failed sibling lookup posts the fetch as 1.2.0 did.  `settle_sec = 0`
+  restores 1.2.0 behaviour exactly: no delay and no sibling query.
+- Replayed on wd30 against 2 h of real data for KFS (3,535 spots): 0 not
+  best, 0 posted twice, 0 missing.
+
 ### Skipping what wsprnet already holds (`WSPRNET_FORWARDER_SKIP_KNOWN`, default on)
 
 A POST that times out on our side usually lands on wsprnet anyway.  The
