@@ -64,12 +64,40 @@ class DriftRow:
 
 
 @dataclass(frozen=True)
+class ReceiverRef:
+    reporter_id: str
+    grid6: str = ""             # may be ""
+    radiod_id: str = ""         # e.g. "ac0g-b1-a-status.local"; never published
+
+
+@dataclass(frozen=True)
+class HostReport:
+    """The newest drift report of one station (the row's hostname)."""
+    station: str                # station_key(row)
+    reporter_id: str
+    receivers: tuple[ReceiverRef, ...]
+    release: str | None
+    baseline: str
+    n_fault: int
+    n_drift: int
+    time: datetime              # the station's own clock, naive UTC
+    ingested: datetime          # the server's clock, naive UTC
+
+
+def station_key(row: dict) -> str:
+    """The station a drift report belongs to: its `station` field when set, else
+    its hostname.  The one place that choice lives."""
+    return row.get("station") or row["hostname"]
+
+
+@dataclass(frozen=True)
 class Activity:
     last_arrival: dict[Key, datetime] = field(default_factory=dict)
     days_active: dict[Key, frozenset[date]] = field(default_factory=dict)
     usual_gap_s: dict[Key, float] = field(default_factory=dict)
     hourly: dict[Key, dict[datetime, int]] = field(default_factory=dict)
     drift: dict[str, DriftRow] = field(default_factory=dict)  # reporter_id -> latest row
+    hosts: dict[str, HostReport] = field(default_factory=dict)  # station -> newest report
 
 
 def _lit(t: datetime) -> str:
@@ -131,6 +159,13 @@ def queries(now: datetime) -> dict[str, str]:
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"ORDER BY reporter_id, ingested_at DESC LIMIT 1 BY reporter_id"
     )
+    out["drift_hosts"] = (
+        f"SELECT hostname, reporter_id, receivers_json, release, baseline, "
+        f"n_fault, n_drift, time, ingested_at FROM {DRIFT_TABLE} "
+        f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
+        f"AND hostname != '' "
+        f"ORDER BY hostname, ingested_at DESC LIMIT 1 BY hostname"
+    )
     out["drift_future"] = (
         f"SELECT reporter_id AS reporter, count() FROM {DRIFT_TABLE} "
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY "
@@ -146,6 +181,18 @@ def _json_list(text) -> tuple:
     except (TypeError, ValueError):
         return ()
     return tuple(x for x in v if isinstance(x, dict)) if isinstance(v, list) else ()
+
+
+def _receivers(text) -> tuple[ReceiverRef, ...]:
+    """The receivers a drift report lists, first of each reporter_id; a receiver
+    without a reporter_id is skipped."""
+    seen: dict[str, ReceiverRef] = {}
+    for d in _json_list(text):
+        rid = d.get("reporter_id")
+        if not isinstance(rid, str) or not rid or rid in seen:
+            continue
+        seen[rid] = ReceiverRef(rid, str(d.get("grid6") or ""), str(d.get("radiod_id") or ""))
+    return tuple(seen.values())
 
 
 def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activity:
@@ -178,8 +225,19 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         drift[rep] = DriftRow(t, ing, int(n_fault), int(n_drift),
                               _json_list(faults), _json_list(reminders),
                               release=rel or None, baseline=base or "")
+    hosts: dict[str, HostReport] = {}
+    for host, rep, rj, rel, base, n_fault, n_drift, t, ing in results.get("drift_hosts", []):
+        if t is None or ing is None:
+            continue
+        t, ing = _naive_utc(t), _naive_utc(ing)
+        if now is not None and (t - now).total_seconds() > DRIFT_FUTURE_S:
+            continue
+        key = station_key({"hostname": host})
+        hosts[key] = HostReport(key, rep or "", _receivers(rj), rel or None, base or "",
+                                int(n_fault), int(n_drift), t, ing)
     return Activity(
         drift=drift,
+        hosts=hosts,
         last_arrival=last,
         days_active={k: frozenset(v) for k, v in days.items()},
         usual_gap_s=gap,
