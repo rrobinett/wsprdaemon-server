@@ -14,15 +14,19 @@ every receiver of the station is off the air) or receiver (the rest).
 worst runs off > warn > ok > grey.  Rank orders each table as board.build
 orders the board: off, then open alarms (most first), then the healthy, then
 grey, ties by name; an acknowledged-only row ranks with the healthy.
+
+Every station-supplied string gets a shape check before it goes out: names and
+callsigns (_public_name), release tags, baselines and grid4.  A value of the
+wrong shape is hashed (names) or published as NULL or "".
 """
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import replace
 from datetime import datetime
 
 from .alarms import LIVE
+from .alias import alias
 from .board import _public_alarm, _unix
 from .checks import DRIFT_STALE_S, INGEST_STATION
 from .release import version_state
@@ -53,14 +57,30 @@ SCHEMAS_V3 = {
 _SEVERITY = {"off": 3, "warn": 2, "ok": 1, "grey": 0}
 _STATION_CHECKS = ("drift_fault", "test_restore")
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_-]*")
+_RELEASE = re.compile(r"v\d+(\.\d+){1,3}")
+_BASELINES = ("blessed", "candidate", "none")
+_GRID4 = re.compile(r"[A-R]{2}[0-9]{2}")
 
 
-def _public_name(name: str | None) -> str | None:
+def _public_release(v: str | None) -> str | None:
+    """A station-supplied release tag, published only in its plain vN.N form."""
+    return v if isinstance(v, str) and _RELEASE.fullmatch(v) else None
+
+
+def _public_baseline(v: str | None) -> str | None:
+    return v if v in _BASELINES else None
+
+
+def _public_grid4(v: str) -> str:
+    return v if isinstance(v, str) and _GRID4.fullmatch(v) else ""
+
+
+def _public_name(name: str | None, alias_key: bytes) -> str | None:
     """A station or receiver name as published: a plain name passes; anything
-    with a dot, colon or space (a hostname, an address) becomes HOST-<8 hex>."""
-    if name is None or _PLAIN_NAME.fullmatch(name):
+    with a dot, colon or space (a hostname, an address) becomes HOST-<8 hex of a keyed HMAC>."""
+    if not name or _PLAIN_NAME.fullmatch(name):
         return name
-    return "HOST-" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
+    return alias("HOST", name, alias_key)
 
 
 def _worst(verdicts, default: str = "grey") -> str:
@@ -106,10 +126,15 @@ def _levels(fleet, live):
 
 
 def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
-             latest_release: str | None) -> dict[str, list[dict]]:
+             latest_release: str | None, *, alias_key: bytes = b"") -> dict[str, list[dict]]:
     """fleet: hierarchy.assemble's Fleet.  board_rows: board.build's fleet_board
     rows.  live_alarms: the live Alarm objects.  now: the check time (naive UTC).
-    latest_release: the newest blessed tag, None when unknown."""
+    latest_release: the newest blessed tag, None when unknown.
+    alias_key: the private HMAC key for HOST- aliases (alias.load_key); an alias
+    needed with an empty key raises ValueError."""
+    def pub(name):
+        return _public_name(name, alias_key)
+
     live = sorted((a for a in live_alarms if a.state in LIVE),
                   key=lambda a: (a.station, a.check, a.subject, a.first_seen))
     levels = _levels(fleet, live)
@@ -150,8 +175,8 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
         if level == "station" and is_open:
             st_warn.add(station)
         subject, numbers = _public_alarm(a)
-        arows.append({"level": level, "station": _public_name(station),
-                      "receiver": _public_name(receiver),
+        arows.append({"level": level, "station": pub(station),
+                      "receiver": pub(receiver),
                       "check": a.check, "subject": subject,
                       "first_seen_utc": _unix(a.first_seen), "last_seen_utc": _unix(a.last_seen),
                       "state": a.state, "numbers": numbers, "built_at_utc": built_at})
@@ -168,7 +193,7 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     verdict_of = {r["receiver"]: r["verdict"] for r in rrows}
     for r in rrows:
         for c in ("receiver", "station", "radio_host"):
-            r[c] = _public_name(r[c])
+            r[c] = pub(r[c])
 
     srows = []
     for key, node in fleet.stations.items():
@@ -182,11 +207,12 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
         seen = None if rep is None else (rep.ingested or rep.time)
         srows.append({
             "station": key, "display_name": node.display_name,
-            "callsign": node.site[0], "grid4": node.site[1], "role": node.role,
+            "callsign": pub(node.site[0]), "grid4": _public_grid4(node.site[1]),
+            "role": node.role,
             "feed": None if rep is None else "drift",
             "seen_through": node.seen_through,
-            "release": None if rep is None else rep.release,
-            "baseline": None if rep is None else rep.baseline,
+            "release": None if rep is None else _public_release(rep.release),
+            "baseline": None if rep is None else _public_baseline(rep.baseline),
             "version_state": "unreported" if rep is None
             else version_state(rep.release, rep.baseline, latest_release),
             "n_fault": None if rep is None else rep.n_fault,
@@ -202,8 +228,8 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
           grey=lambda r: r["worst"] == "grey" or r["station"] in unreported_host)
     by_station = {r["station"]: r for r in srows}
     for r in srows:
-        r["station"] = _public_name(r["station"])
-        r["seen_through"] = _public_name(r["seen_through"])
+        r["station"] = pub(r["station"])
+        r["seen_through"] = pub(r["seen_through"])
 
     xrows = []
     for (call, grid4), keys in fleet.sites.items():
@@ -217,6 +243,8 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     _rank(xrows, lambda r: (r["callsign"], r["grid4"]))
     for r in xrows:
         del r["n_open"], r["n_acked"]
+        # Ranked and looked up by the raw key; published in public shape.
+        r["callsign"], r["grid4"] = pub(r["callsign"]), _public_grid4(r["grid4"])
 
     return {"fleet_site": xrows, "fleet_station": srows,
             "fleet_receiver": rrows, "fleet_alarm_v3": arows}

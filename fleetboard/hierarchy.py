@@ -10,11 +10,11 @@ sorted so the pages and tests see one order.
 """
 from __future__ import annotations
 
-import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .alias import alias
 from .info import Info
 from .sources import HostReport, ReceiverRef
 from .stations import Station
@@ -56,18 +56,18 @@ def callsign_of(reporter_id: str) -> str:
     return re.split(r"[/-]", reporter_id, maxsplit=1)[0]
 
 
-def _machine(radiod_id: str, info: Info) -> str:
+def _machine(radiod_id: str, info: Info, alias_key: bytes) -> str:
     """The station a radiod runs on: the hand-kept mapping, else the radiod
     name less its -status.local, uppercased.  Any other radiod name (an
-    address, a plain .local host) becomes RADIO-<8 hex of its sha256>, so no
-    reach leaks into a public row."""
+    address, a plain .local host) becomes RADIO-<8 hex of a keyed HMAC>, so
+    no reach leaks into a public row."""
     rid = radiod_id.lower()
     if rid in info.radio_host:
         return info.radio_host[rid]
     m = _STATUS_NAME.fullmatch(rid)
     if m:
         return m.group(1).upper()
-    return "RADIO-" + hashlib.sha256(rid.encode("utf-8", "replace")).hexdigest()[:8]
+    return alias("RADIO", rid, alias_key)
 
 
 def _reporter_ids(s: Station) -> tuple[str, ...]:
@@ -83,12 +83,15 @@ def _grid4(grids) -> str:
     return min(counts, key=lambda g: (-counts[g], g))
 
 
-def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) -> Fleet:
+def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info, *,
+             alias_key: bytes = b"") -> Fleet:
+    """alias_key: the private HMAC key for RADIO- aliases (alias.load_key); an
+    alias needed with an empty key raises ValueError."""
     # A radiod "names another machine" when its machine is not the reporting station.
     def host_for(ref: ReceiverRef, key: str) -> str | None:
         if not ref.radiod_id:
             return None
-        m = _machine(ref.radiod_id, info)
+        m = _machine(ref.radiod_id, info, alias_key)
         return None if m.lower() == key.lower() else m
 
     # Rule 1-2: each map receiver, and the report that serves it.

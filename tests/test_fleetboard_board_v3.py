@@ -2,6 +2,8 @@
 rows.  Fixtures follow the real 2026-12-03 rows, grid squares only."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 import sys
@@ -12,13 +14,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fleetboard.alarms import Alarm  # noqa: E402
 from fleetboard.board import _unix  # noqa: E402
-from fleetboard.board_v3 import SCHEMAS_V3, build_v3  # noqa: E402
-from fleetboard.hierarchy import assemble  # noqa: E402
+from fleetboard.board_v3 import SCHEMAS_V3, build_v3 as _build_v3  # noqa: E402
+from fleetboard.hierarchy import assemble as _assemble  # noqa: E402
 from fleetboard.info import Info  # noqa: E402
 from fleetboard.sources import HostReport, ReceiverRef  # noqa: E402
 from fleetboard.stations import Station  # noqa: E402
 
 NOW = datetime(2026, 12, 3, 12, 0)
+KEY = b"test-alias-key"
+
+
+def assemble(*a, **k):
+    return _assemble(*a, alias_key=KEY, **k)
+
+
+def build_v3(*a, **k):
+    return _build_v3(*a, alias_key=KEY, **k)
 BUILT = 1796299200.0
 T0 = NOW - timedelta(hours=2)
 
@@ -137,21 +148,75 @@ FLEET_ODD = assemble(MAP, ODD_HOSTS, INFO)
 NAME_COLS = ("station", "seen_through", "radio_host", "receiver")
 
 
+ODD_REPORTS = dict(ODD_HOSTS, **{
+    "X1": host("X1", "10.0.0.5", []),
+    "X2": host("X2", "host.example.com", [rx("ZZ/1", "", "zz99xx")], release="v3.95.7; rm -rf"),
+    "X3": HostReport("X3", "AC0G/X3", (), "v3.96", "weird", 0, 0, NOW, NOW)})
+FLEET_ODDER = assemble(MAP + [st("ZZ-1", "zz99xx", "ZZ/1")], ODD_REPORTS, INFO)
+
+_PLAIN = r"[A-Za-z0-9][A-Za-z0-9/_-]*"
+_NONE = (None,)
+RULES = {
+    "station": _PLAIN, "seen_through": _PLAIN, "radio_host": _PLAIN, "receiver": _PLAIN,
+    "callsign": _PLAIN, "grid4": r"([A-R]{2}[0-9]{2})?", "grid6": r"[A-Za-z0-9]{0,6}",
+    "release": r"v\d+(\.\d+){1,3}", "baseline": r"blessed|candidate|none",
+    "role": r"station|transporter|radio host", "feed": r"drift",
+    "version_state": r"current|behind|ahead|candidate|unknown|unjudged|unreported",
+    "worst": r"off|warn|ok|grey", "verdict": r"off|warn|ok|grey",
+    "level": r"fleet|station|receiver", "state": r"open|acknowledged", "check": r"[a-z_]+",
+    "capacity": None, "devices": None, "clients": None, "archive": None,
+}
+JSON_COLS = ("numbers", "sources", "spots_vs_usual")
+FREE_TEXT = ("display_name", "operator_name", "subject")  # ops-kept or passed through _public_alarm
+
+
+def _check_columns(t):
+    for n, rows in t.items():
+        types = dict(SCHEMAS_V3[n])
+        for r in rows:
+            for c, v in r.items():
+                if types[c] not in ("String", "Nullable(String)"):
+                    continue
+                if c in JSON_COLS:
+                    json.loads(v)
+                elif c in FREE_TEXT:
+                    assert v is None or isinstance(v, str)
+                else:
+                    assert c in RULES, (n, c)
+                    rule = RULES[c]
+                    assert v is None if rule is None else (v is None or re.fullmatch(rule, v)), (n, c, v)
+
+
 def test_nothing_private_leaks():
-    for fleet in (FLEET, FLEET_ODD):
+    for fleet in (FLEET, FLEET_ODD, FLEET_ODDER):
         t = build_v3(fleet, BOARD_ROWS, LIVE_ALL_KINDS + [alarm("foo.example.com", "client_quiet", "wspr")],
                      NOW, BUILT, "v3.95.6")
         text = json.dumps(t)
         assert not re.search(r"\.local", text, re.IGNORECASE) and "host_key" not in text
         assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", text)
-        for n in t:
-            for r in t[n]:
-                for c in NAME_COLS:
-                    assert r.get(c) is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/_-]*", r[c]), (n, c, r[c])
+        assert "example.com" not in text and "rm -rf" not in text and "weird" not in text
+        _check_columns(t)
     t = build_v3(FLEET, BOARD_ROWS, LIVE_ALL_KINDS, NOW, BUILT, "v3.95.6")
     for r in t["fleet_receiver"]:
         assert len(r["grid6"]) <= 6
     assert set(t) == set(SCHEMAS_V3) and all(set(r) == {c for c, _ in SCHEMAS_V3[n]} for n in t for r in t[n])
+
+
+def _hashed(name):
+    return "HOST-" + hmac.new(KEY, name.encode(), hashlib.sha256).hexdigest()[:8]
+
+
+def test_station_supplied_strings_are_shape_checked():
+    t = build_v3(FLEET_ODDER, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")
+    for rid, key in (("10.0.0.5", "X1"), ("host.example.com", "X2")):
+        s = row(t["fleet_station"], station=key)
+        assert s["callsign"] == _hashed(rid)
+        assert row(t["fleet_site"], callsign=_hashed(rid))["grid4"] == s["grid4"]
+    assert row(t["fleet_station"], station="X2")["release"] is None
+    assert row(t["fleet_station"], station="X2")["grid4"] == ""
+    assert row(t["fleet_station"], station="X3")["baseline"] is None
+    assert row(t["fleet_station"], station="X3")["release"] == "v3.96"
+    assert row(t["fleet_site"], callsign="AC0G", grid4="EM38")["operator_name"] == "Michael Hauan"
 
 
 # Beyond the brief's six: the clarified edge cases.
@@ -195,9 +260,8 @@ def test_ranks_and_built_at_everywhere():
 
 
 def test_hostname_station_key_publishes_hashed():
-    import hashlib
     t = build_v3(FLEET_ODD, BOARD_ROWS, [], NOW, BUILT, None)
-    h = "HOST-" + hashlib.sha256(b"foo.example.com").hexdigest()[:8]
+    h = _hashed("foo.example.com")
     assert row(t["fleet_station"], station=h)["feed"] == "drift"
     assert row(t["fleet_receiver"], receiver="W3USR-02")["station"] == h
     assert all(r["radio_host"] is None or r["radio_host"].startswith(("RADIO-", "AC0G-"))
@@ -219,3 +283,11 @@ def test_lifted_off_air_is_one_row():
     assert json.loads(r["numbers"]) == {"n": 1}
     live[0].state = "open"
     assert build_v3(FLEET, BOARD_ROWS, live, NOW, BUILT, None)["fleet_alarm_v3"][0]["state"] == "open"
+
+
+def test_alias_needed_with_empty_key_raises():
+    import pytest
+    with pytest.raises(ValueError):
+        _build_v3(FLEET_ODD, BOARD_ROWS, [], NOW, BUILT, None)
+    # No alias needed: an empty key is fine.
+    assert _build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, None)["fleet_station"]
