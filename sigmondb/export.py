@@ -72,6 +72,9 @@ Each job rebuilds a day for a while after it ends; the export waits until the la
     run at D + 1 d + 05:25: lag 7 h.
   reach_evidence_hourly, reach_model_hourly: view-from-here (:40) plans its hours as iono-cells
     does, so day D's last touch is the run at D + 1 d + 05:40: lag 7 h.
+  reach_score_daily: view-from-here scores day D at its first run after 00:00 UTC, and tries
+    again each hour until a run succeeds; lag 7 h, as for its inputs.  Its time column is a
+    Date (`day`): the day's rows are those with day = D, and "hours" counts 1.
   iono_model_hourly: iono-model covers every hour from (current hour - 48 h), so day D last
     changes in the run at D + 2 d + 23:20: lag 49 h.
   meteor_spot: publish rebuilds the previous and current UTC day (24 h), as for
@@ -122,7 +125,7 @@ DATABASE = publish.DATABASE
 # BUILT BY THEIR OWN JOBS.  Each job's window sets its lag.
 JOB_TABLES = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hourly",
               "iono_bandclock_hourly", "meteor_spot", "reach_evidence_hourly",
-              "reach_model_hourly")
+              "reach_model_hourly", "reach_score_daily")
 HISTORY_TABLES = publish.HISTORY_TABLES + JOB_TABLES
 SNAPSHOT_TABLES = publish.TABLES
 EXPORT_TABLES = SNAPSHOT_TABLES + HISTORY_TABLES
@@ -131,6 +134,7 @@ _CELLS_LAG_H = iono_cells.LOOKBACK_H + 1.0
 JOB_LAG_H = {"iono_cell_hourly": _CELLS_LAG_H, "iono_source_hourly": _CELLS_LAG_H,
              "iono_bandclock_hourly": _CELLS_LAG_H,
              "reach_evidence_hourly": _CELLS_LAG_H, "reach_model_hourly": _CELLS_LAG_H,
+             "reach_score_daily": _CELLS_LAG_H,
              "iono_model_hourly": iono_model.LOOKBACK_H + 1.0,
              "meteor_spot": meteor.LOOKBACK_H + 1.0,
              "iono_driver": DRIVER_SWPC_DAYS * 24 + 1.0}
@@ -195,20 +199,28 @@ def _is_datetime(table, col):
     return dict(publish.SCHEMAS[table])[col].startswith("DateTime")
 
 
+def _is_date(table, col):
+    return dict(publish.SCHEMAS[table])[col] == "Date"
+
+
 def _time_col(table):
     """The column that dates a history table's rows: hour_utc, or `time` (iono_driver,
-    meteor_spot)."""
+    meteor_spot), or `day` (reach_score_daily, a Date)."""
     return publish.HISTORY_TIME_COLUMN.get(table, "hour_utc")
 
 
 def _unix(table, expr, col):
     """expr (an aggregate of col) as unix seconds: DateTime columns through toUInt32; the
     Float64 ones of publish's own tables unchanged, so their statements stay as they were."""
+    if _is_date(table, col):
+        return "toUInt32(toDateTime(%s, 'UTC'))" % expr
     return "toUInt32(%s)" % expr if _is_datetime(table, col) else expr
 
 
 def _day_where(d, table):
     c = _time_col(table)
+    if _is_date(table, c):
+        return "%s = toDate('%s')" % (c, day_name(d))
     if _is_datetime(table, c):
         return "%s >= toDateTime(%d, 'UTC') AND %s < toDateTime(%d, 'UTC')" % (
             c, int(d), c, int(d) + DAY_S)
@@ -230,7 +242,9 @@ def history_state_sql(table, d):
     """[rows, distinct hours, first time, last time, first built_at, last built_at] of day d,
     times as unix seconds."""
     c = _time_col(table)
-    hours = ("uniqExact(toStartOfHour(%s))" % c if c != "hour_utc" else "uniqExact(hour_utc)")
+    hours = ("uniqExact(hour_utc)" if c == "hour_utc" else
+             "uniqExact(toStartOfHour(toDateTime(%s, 'UTC')))" % c if _is_date(table, c) else
+             "uniqExact(toStartOfHour(%s))" % c)
     return ("SELECT count(), %s, %s, %s, %s, %s FROM %s.%s WHERE %s FORMAT TSV"
             % (hours, _unix(table, "min(%s)" % c, c), _unix(table, "max(%s)" % c, c),
                _unix(table, "min(built_at_utc)", "built_at_utc"),

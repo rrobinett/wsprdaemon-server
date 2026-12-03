@@ -676,10 +676,11 @@ WD30_PUBLIC_2026_12_02 = {
     "chirp_menu", "chirp_reject_local", "chirps", "groups", "heard", "heard_listen_hourly",
     "heard_path_hourly", "hfdl_heard", "iono_bandclock_hourly", "iono_cell_hourly",
     "iono_driver", "iono_model_hourly", "iono_source_hourly", "ionosphere_hourly",
-    "meteor_spot", "receivers", "reach_evidence_hourly", "reach_model_hourly", "station_names", "t3_calibration", "transmitter_offsets",
+    "meteor_spot", "receivers", "reach_evidence_hourly", "reach_model_hourly", "reach_score_daily", "station_names", "t3_calibration", "transmitter_offsets",
     "transmitters", "trust"}
 NEW = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hourly",
-       "iono_bandclock_hourly", "meteor_spot", "reach_evidence_hourly", "reach_model_hourly")
+       "iono_bandclock_hourly", "meteor_spot", "reach_evidence_hourly", "reach_model_hourly",
+       "reach_score_daily")
 
 
 def test_every_public_table_publish_knows_goes_out_and_nothing_else():

@@ -855,6 +855,9 @@ def cmd_view_from_here(a):
     0 with one line when another run holds the lock."""
     import os
     from sigmondb import iono_cells, reach_job
+    if a.rescore != (a.rescore_since is not None):
+        print("view-from-here: --rescore and --since YYYY-MM-DD go together", file=sys.stderr)
+        return 2
     user, password = os.environ.get("CH_PUB_USER"), os.environ.get("CH_PUB_PASSWORD")
     hosts = (os.environ.get("CH_PUB_HOSTS") or "").split()
     if not (user and password and hosts):
@@ -876,7 +879,9 @@ def cmd_view_from_here(a):
     try:
         since = None if a.day_from is None else int(a.day_from)
         fails = reach_job.run(src, hosts, user, password, since=since, dry_run=a.dry_run,
-                              timeout=a.timeout, out=lambda s: print(s, flush=True))
+                              timeout=a.timeout, out=lambda s: print(s, flush=True),
+                              rescore_since=None if a.rescore_since is None
+                              else int(a.rescore_since))
     finally:
         os.close(lock)
     if fails:
@@ -1408,6 +1413,11 @@ def build_parser():
     s.add_argument("--timeout", type=float, default=600.0, help="seconds per HTTP request")
     s.add_argument("--from", dest="day_from", metavar="YYYY-MM-DD", type=_utc_day,
                    help="backfill: rebuild every completed hour from this UTC day on")
+    s.add_argument("--rescore", action="store_true",
+                   help="build no hours; score every day from --since to yesterday into "
+                        "reach_score_daily, replacing each day")
+    s.add_argument("--since", dest="rescore_since", metavar="YYYY-MM-DD", type=_utc_day,
+                   help="with --rescore: the first UTC day to score")
     s.add_argument("--dry-run", action="store_true",
                    help="read and compute every hour; write nothing; one line per "
                         "station-hour (counts only)")

@@ -362,6 +362,18 @@ SCHEMAS = {
         ("muf_mhz", "Nullable(Float32)"), ("reliability", "Nullable(Float32)"),
         ("luf_mhz", "Nullable(Float32)"), ("open", "Nullable(UInt8)"),
         ("built_at_utc", "DateTime('UTC')")],
+    # The daily scorecard (sigmondb/reach_score.py), built by reach_job (cli view-from-here)
+    # for yesterday at the first run after 00:00 UTC, never by publish(); replace_days by
+    # `day`.  Not in ALL_TABLES.  One row per (day, station, band, model, source); source
+    # 'all' sums the sources.  open_threshold: the reliability at which VOACAP and P.533 call
+    # a band open (reach_predict.OPEN_RELIABILITY).
+    "reach_score_daily": [
+        ("day", "Date"), ("station", "LowCardinality(String)"), ("band", "UInt8"),
+        ("model", "LowCardinality(String)"), ("source", "LowCardinality(String)"),
+        ("agreed", "UInt32"), ("too_pessimistic", "UInt32"), ("too_optimistic", "UInt32"),
+        ("both_heard_and_missed", "UInt32"), ("bins_with_evidence", "UInt32"),
+        ("no_model", "UInt32"), ("open_threshold", "Float32"),
+        ("built_at_utc", "DateTime('UTC')")],
     # Built by sigmondb/meteor.py inside cli publish, never by publish(); it shares
     # replace_days with its own time column and partition key.  Not in ALL_TABLES.
     # mode: 'MSK144' | 'FSK441' | 'JT6M' | 'JTMS' | 'FSK315' (meteor.MODES).
@@ -380,8 +392,11 @@ HISTORY_PARTITION_BY = {"iono_driver": "toDate(time)", "meteor_spot": "toDate(ti
                         "iono_source_hourly": "toDate(hour_utc)",
                         "iono_bandclock_hourly": "toDate(hour_utc)",
                         "reach_evidence_hourly": "toDate(hour_utc)",
-                        "reach_model_hourly": "toDate(hour_utc)"}
-HISTORY_TIME_COLUMN = {"iono_driver": "time", "meteor_spot": "time"}
+                        "reach_model_hourly": "toDate(hour_utc)",
+                        "reach_score_daily": "day"}
+# A Date time column (reach_score_daily.day) holds "YYYY-MM-DD" in the rows; replace_days and
+# partition_id read it as the unix seconds of that UTC day.
+HISTORY_TIME_COLUMN = {"iono_driver": "time", "meteor_spot": "time", "reach_score_daily": "day"}
 HISTORY_ORDER = {
     "heard_path_hourly": "hour_utc, kind, tx_id, rx_id, freq_hz, tx_lat, tx_lon, rx_lat, rx_lon",
     "heard_listen_hourly": "hour_utc, rx_id, band",
@@ -394,6 +409,7 @@ HISTORY_ORDER = {
     "iono_bandclock_hourly": "source, region, hour_utc, band",
     "reach_evidence_hourly": "station, hour_utc, source, band, bearing_bin, dist_bin",
     "reach_model_hourly": "station, hour_utc, model, kind, band, bearing_bin, dist_bin",
+    "reach_score_daily": "day, station, model, source, band",
 }
 
 # What read_source() takes from wd30's sigmondb, each table read FINAL.
@@ -1328,7 +1344,10 @@ def _history_create_sql(name, table, schema, database=DATABASE, if_not_exists=Fa
 
 
 def partition_id(t):
-    """The UTC day of unix time t as the history tables' partition id, YYYYMMDD."""
+    """The UTC day of unix time t (or of a "YYYY-MM-DD" day) as the history tables' partition
+    id, YYYYMMDD."""
+    if isinstance(t, str):
+        return datetime.strptime(t, "%Y-%m-%d").strftime("%Y%m%d")
     return datetime.fromtimestamp(int(t), timezone.utc).strftime("%Y%m%d")
 
 
@@ -1390,8 +1409,13 @@ def replace_days(ch, table, rows, days, retention_days=HISTORY_RETENTION_DAYS, n
                            % (table, " ".join(lost)))
     now = now_utc() if now is None else now
     cutoff = int(now) // 86400 * 86400 - int(retention_days) * 86400
-    old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE %s < %d FORMAT TSV"
-                 % (live, tcol, cutoff))
+    if dict(schema).get(tcol) == "Date":
+        bound = "toDate('%s')" % datetime.fromtimestamp(cutoff, timezone.utc).strftime(
+            "%Y-%m-%d")
+    else:
+        bound = "%d" % cutoff
+    old = ch.run("SELECT DISTINCT _partition_id FROM %s WHERE %s < %s FORMAT TSV"
+                 % (live, tcol, bound))
     for pid in sorted(p.strip() for p in old.splitlines() if p.strip()):
         if not pid.isdigit():
             raise PublishError("%s: unexpected partition id %r" % (table, pid[:40]))

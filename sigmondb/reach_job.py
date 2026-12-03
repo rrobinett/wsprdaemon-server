@@ -28,13 +28,25 @@ evidence written without HFDL would replace the day whole and wipe the HFDL rows
 IRI is read the same way, host by host; one host failing while another answers is no failure.
 When none answers, reach_model_hourly is left alone (its stored rows stay) and the run records
 one failure; that differs from an hour the model simply lacks, which logs "no IRI for <hour>".
+
+THE SCORECARD (reach_score.py, reach_score_daily).  After the hours are written, each run asks
+every public host whether reach_score_daily holds yesterday (UTC).  The first run after 00:00
+UTC finds it absent on some host and scores it: it reads yesterday's scored evidence and the
+model rows of the same bin-hours from the first host that answers, and writes the day whole to
+every host (replace_days by day), with one line.  Later runs find it present and do nothing.
+A run with any failure scores nothing and says so; the next run finds the day still absent and
+tries again.  So does a day with no scored evidence at all (nothing is written for it).  The
+00 UTC run builds yesterday's 18-23 UTC hours before it scores; the 03 UTC rebuild of
+yesterday does not rescore it.  rescore_since (cli --rescore --since) builds no hours and
+scores every day from that one to yesterday, present or not.
 """
 import time
 
 from sigmondb import iono_cells as ic
 from sigmondb import publish
 from sigmondb import ddl, reach, reach_evidence as ev, reach_model as rm
-from sigmondb.reach_predict import OPEN_RELIABILITY
+from sigmondb import reach_score as rs
+from sigmondb.reach_predict import BAND_FREQ_MHZ, OPEN_RELIABILITY
 
 EVIDENCE_TABLE = "reach_evidence_hourly"
 MODEL_TABLE = "reach_model_hourly"
@@ -162,7 +174,7 @@ def cached_model_rows(ch, roster, hour):
     reliability >= OPEN_RELIABILITY, else 0, and None when reliability is None: missing is
     never closed.  An hour of a month without cache gives []; a failed read raises."""
     t = time.gmtime(int(hour))
-    names = ", ".join("'%s'" % s.station.replace("'", "") for s in roster)
+    names = ", ".join(ev._q(s.station) for s in roster)
     text = ch.run("/* reach:cache */ SELECT station, model, kind, band, bearing_bin, dist_bin, "
                   "muf_mhz, reliability, luf_mhz FROM %s.reach_prediction_monthly FINAL "
                   "WHERE month = '%04d-%02d-01' AND utc_hour = %d AND station IN (%s) "
@@ -180,12 +192,149 @@ def cached_model_rows(ch, roster, hour):
     return rows
 
 
+_SCORE_SOURCES = ", ".join("'%s'" % s for s in rs.SCORED_SOURCES)
+
+
+def _score_where(day):
+    return ("hour_utc >= toDateTime(%d) AND hour_utc < toDateTime(%d) AND source IN (%s) AND "
+            "(heard_scored > 0 OR missed_scored > 0)" % (int(day), int(day) + 86400,
+                                                          _SCORE_SOURCES))
+
+
+def read_score_day(ch, day):
+    """(evidence, models) of the UTC day starting at unix `day`, from one public host: the
+    scored evidence rows (heard_scored or missed_scored above 0, sources reach_score scores),
+    and the scored models' rows at the same (station, hour, bearing bin, distance bin)."""
+    text = ch.run("/* reach:score_evidence */ SELECT toUInt32(hour_utc), station, source, band, "
+                  "bearing_bin, dist_bin, heard_scored, missed_scored FROM %s.%s WHERE %s "
+                  "FORMAT TSV" % (DATABASE, EVIDENCE_TABLE, _score_where(day)))
+    evidence = []
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 8:
+            evidence.append({"hour_utc": int(f[0]), "station": f[1], "source": f[2],
+                             "band": int(f[3]), "bearing_bin": int(f[4]),
+                             "dist_bin": int(f[5]), "heard_scored": int(f[6]),
+                             "missed_scored": int(f[7])})
+    models = []
+    if evidence:
+        text = ch.run(
+            "/* reach:score_model */ SELECT toUInt32(hour_utc), station, model, kind, band, "
+            "bearing_bin, dist_bin, muf_mhz, open FROM %s.%s WHERE hour_utc >= toDateTime(%d) "
+            "AND hour_utc < toDateTime(%d) AND model IN (%s) AND (station, hour_utc, "
+            "bearing_bin, dist_bin) IN (SELECT station, hour_utc, bearing_bin, dist_bin FROM "
+            "%s.%s WHERE %s) FORMAT TSV" % (
+                DATABASE, MODEL_TABLE, int(day), int(day) + 86400,
+                ", ".join("'%s'" % m for m in rs.SCORED_MODELS), DATABASE, EVIDENCE_TABLE,
+                _score_where(day)))
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) == 9:
+                models.append({"hour_utc": int(f[0]), "station": f[1], "model": f[2],
+                               "kind": f[3], "band": int(f[4]), "bearing_bin": int(f[5]),
+                               "dist_bin": int(f[6]), "muf_mhz": _num(f[7]),
+                               "open": None if _num(f[8]) is None else int(f[8])})
+    return evidence, models
+
+
+def scored_days(ch, days):
+    """The days (YYYY-MM-DD) among `days` (unix day starts) that reach_score_daily holds on
+    one host; empty when the table does not exist there."""
+    if ch.run("EXISTS TABLE %s.%s" % (DATABASE, rs.SCORE_TABLE)).strip() != "1":
+        return set()
+    text = ch.run("/* reach:score_have */ SELECT DISTINCT toString(day) FROM %s.%s WHERE day IN "
+                  "(%s) FORMAT TSV" % (DATABASE, rs.SCORE_TABLE, ", ".join(
+                      "'%s'" % _day_of(d).isoformat() for d in days)))
+    return {x.strip() for x in text.splitlines() if x.strip()}
+
+
+def _first_answer(chs, what, fn, out):
+    """fn(ch) on each public host in turn; (result, True) from the first that answers.  A host
+    that fails is logged, not counted: the caller fails only when none answers."""
+    for host, ch in chs:
+        try:
+            return fn(ch), True
+        except Exception as e:
+            out("%s %s: read FAILED: %s" % (host, what, ch.scrub(
+                str(e) if isinstance(e, (publish.PublishError, ReadError))
+                else "%s: %s" % (type(e).__name__, e))))
+    return None, False
+
+
+def score_days(chs, days, built_at, now, fails, dry_run=False, out=print,
+               retention_days=publish.HISTORY_RETENTION_DAYS):
+    """Score each UTC day in `days` (unix day starts) and write it whole to every host.
+    Appends failures to `fails`."""
+    for day in days:
+        stamp = _day_of(day).isoformat()
+        got, ok = _first_answer(chs, "%s %s" % (rs.SCORE_TABLE, stamp),
+                                lambda ch: read_score_day(ch, day), out)
+        if not ok:
+            fails.append(("source", "%s %s" % (rs.SCORE_TABLE, stamp), "no public host answered"))
+            out("%s %s: read FAILED on every host, not scored" % (rs.SCORE_TABLE, stamp))
+            continue
+        evidence, models = got
+        rows = rs.score_day(evidence, models, BAND_FREQ_MHZ)
+        for r in rows:
+            r["built_at_utc"] = int(built_at)
+        if not rows:
+            out("%s %s: no scored evidence, nothing written" % (rs.SCORE_TABLE, stamp))
+            continue
+        out("%s %s: scored %d evidence bin-hours, %d model rows: %d rows%s" % (
+            rs.SCORE_TABLE, stamp, len(evidence), len(models), len(rows),
+            " (dry run, not written)" if dry_run else ""))
+        if dry_run:
+            continue
+        for host, ch in chs:
+            try:
+                n = publish.replace_days(ch, rs.SCORE_TABLE, rows, [day],
+                                         retention_days=retention_days, now=now,
+                                         database=DATABASE)
+                out("%s %s %s: %d rows" % (host, rs.SCORE_TABLE, stamp, n))
+            except Exception as e:
+                msg = ch.scrub(str(e) if isinstance(e, publish.PublishError)
+                               else "%s: %s" % (type(e).__name__, e))
+                fails.append((host, rs.SCORE_TABLE, msg))
+                out("%s %s: FAILED: %s" % (host, rs.SCORE_TABLE, msg))
+
+
+def _score_yesterday(chs, until, built_at, now, fails, out, retention_days):
+    """At the first run after 00:00 UTC (yesterday absent on some host), score yesterday."""
+    y = until // 86400 * 86400 - 86400
+    stamp = _day_of(y).isoformat()
+    for host, ch in chs:
+        try:
+            if stamp not in scored_days(ch, [y]):
+                break
+        except Exception:
+            break
+    else:
+        return
+    if fails:
+        out("%s %s: not scored, this run failed; the next run tries again" % (
+            rs.SCORE_TABLE, stamp))
+        return
+    score_days(chs, [y], built_at, now, fails, out=out, retention_days=retention_days)
+
+
 def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=print,
         timeout=120.0, urlopen=None, roster=None,
-        retention_days=publish.HISTORY_RETENTION_DAYS):
-    """One run.  Returns the failures as (host or 'source', table or day, message)."""
+        retention_days=publish.HISTORY_RETENTION_DAYS, rescore_since=None):
+    """One run.  Returns the failures as (host or 'source', table or day, message).
+    rescore_since (unix, a UTC day): build no hours; score each day from it to yesterday."""
     now = publish.now_utc() if now is None else now
     built_at = int(now)
+    if rescore_since is not None:
+        chs = [(h, publish.ChHttp(h, user, password, timeout=timeout, urlopen=urlopen))
+               for h in hosts]
+        fails = []
+        yesterday = int(now) // 86400 * 86400 - 86400
+        days = list(range(int(rescore_since) // 86400 * 86400, yesterday + 1, 86400))
+        if not days:
+            out("view-from-here: --since is after yesterday, nothing to rescore")
+        score_days(chs, days, built_at, now, fails, dry_run=dry_run, out=out,
+                   retention_days=retention_days)
+        return fails
     roster = reach.load_roster() if roster is None else roster
     hours, until = ic.plan_hours(now, since)
     if not hours:
@@ -202,16 +351,7 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
         out("%s %s: FAILED: %s" % (host, what, msg))
 
     def first_answer(what, fn):
-        """fn(ch) on each public host in turn; (result, True) from the first that answers.  A
-        host that fails is logged, not counted: the run fails only when none answers."""
-        for host, ch in chs:
-            try:
-                return fn(ch), True
-            except Exception as e:
-                out("%s %s: read FAILED: %s" % (host, what, ch.scrub(
-                    str(e) if isinstance(e, (publish.PublishError, ReadError))
-                    else "%s: %s" % (type(e).__name__, e))))
-        return None, False
+        return _first_answer(chs, what, fn, out)
 
     gs_pos, ok = first_answer("transmitters (HFDL ground stations)", read_gs_positions)
     if not ok:
@@ -302,4 +442,6 @@ def run(src, hosts, user, password, now=None, since=None, dry_run=False, out=pri
                         host, table, _day_of(day), n, len(todo), len(keep)))
                 except Exception as e:
                     host_failed(host, ch, table, e)
+    if not dry_run:
+        _score_yesterday(chs, until, built_at, now, fails, out, retention_days)
     return fails
