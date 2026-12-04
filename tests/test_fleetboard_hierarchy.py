@@ -268,3 +268,10 @@ def test_gridless_station_stays_blank_with_no_or_two_sites():
              "X1C": host("X1C", "X1/C", [])}
     f = assemble([], hosts, Info({}, {}, {}))
     assert f.stations["X1C"].site == ("X1", "")
+
+
+def test_hand_kept_site_name_governs():
+    m = [st("KPH1", "CM88mc", "KPH1"), Station("KPH2", "CM88mc", {"wspr_spots": ("KA9Q_2",), "ft8": ("KPH2",)})]
+    f = assemble(m, {}, Info({}, {}, {}, {"KPH1": "KPH", "KPH2": "KPH"}))
+    assert list(f.sites) == [("KPH", "CM88")]
+    assert f.sites[("KPH", "CM88")] == ["KPH1", "KPH2"]

@@ -77,3 +77,20 @@ def test_operator_callsign_ignores_case():
     i = load_info(parse_info_lines([
         '{"kind": "site", "callsign": "ac0g", "grid4": "EM38", "operator_name": "Michael Hauan"}']))
     assert i.operator == {("AC0G", "EM38"): "Michael Hauan"}
+
+
+def test_station_row_may_name_its_site():
+    i = load_info(parse_info_lines([
+        '{"kind": "station", "station": "KPH1", "site": "kph"}',
+        '{"kind": "station", "station": "sigma", "display_name": "AC0G-SIGMA"}']))
+    assert i.site_name == {"KPH1": "KPH"}
+    assert i.display == {"sigma": "AC0G-SIGMA"}
+
+
+def test_station_row_needs_a_fact_and_a_site_shape():
+    for line in ('{"kind": "station", "station": "KPH1"}',
+                 '{"kind": "station", "station": "KPH1", "site": ""}',
+                 '{"kind": "station", "station": "KPH1", "site": "KPH/1"}',
+                 '{"kind": "station", "station": "KPH1", "display_name": ""}'):
+        with pytest.raises(ValueError):
+            parse_info_lines([line])

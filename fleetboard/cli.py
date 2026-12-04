@@ -82,7 +82,9 @@ def read_info(client):
         "FROM fleet.station_info")
     rows = []
     for kind, key, callsign, grid4, operator_name, display_name, radiods in res.result_rows:
+        # A station row keeps its site name in the callsign column.
         rows.append({"kind": kind, "callsign": callsign, "grid4": grid4,
+                     "site": callsign if kind == "station" else "",
                      "operator_name": operator_name, "station": key,
                      "display_name": display_name, "radiods": list(radiods or ())})
     return load_info(rows)
@@ -146,7 +148,7 @@ def cmd_load_info(a):
         site = r["kind"] == "site"
         rows.append([r["kind"],
                      "%s %s" % (r["callsign"], r["grid4"]) if site else r["station"],
-                     r.get("callsign", ""), r.get("grid4", ""), r.get("operator_name", ""),
+                     r.get("callsign", r.get("site", "")), r.get("grid4", ""), r.get("operator_name", ""),
                      r.get("display_name", ""), list(r.get("radiods") or ()), now])
     client = connect(a.conf)
     for s in ddl.statements():

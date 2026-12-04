@@ -4,9 +4,10 @@ The board today keys every row by a station-map name; v3 calls those rows
 receivers.  A station is a machine that files drift reports (its key is the
 report's station_key), or a machine one of those reports names as a radiod
 host, or a map receiver no report lists.  A site groups the stations of one
-callsign in one grid4.  assemble is pure: the map, the newest report per
-station and the hand-kept Info go in, a Fleet comes out, every dict and list
-sorted so the pages and tests see one order.
+site name (a callsign, or a name of its own like KPH) in one grid4.  assemble
+is pure: the map, the newest report per station and the hand-kept Info go in,
+a Fleet comes out, every dict and list sorted so the pages and tests see one
+order.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ class ReceiverNode:
 @dataclass
 class StationNode:
     key: str
-    site: tuple[str, str]        # (callsign, grid4)
+    site: tuple[str, str]        # (site name, grid4): usually a callsign
     role: str                    # one of ROLES
     report: HostReport | None    # None: inferred radio host, or a map station with no report
     seen_through: str | None     # an inferred radio host: the transporter that names it
@@ -135,7 +136,10 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
     def own_site(k: str) -> tuple[str, str]:
         rep = hosts.get(k)
         mine = serves[k] + hosted[k]
-        if rep is not None:
+        if k in info.site_name:
+            # Hand-kept: the site's own name governs (KPH, whatever the reporters carry).
+            call = info.site_name[k]
+        elif rep is not None:
             call = callsign_of(rep.reporter_id)
         elif mine:
             first = receivers[mine[0]].reporter_ids
