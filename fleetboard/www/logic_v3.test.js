@@ -180,3 +180,26 @@ test("an empty grid4 or callsign reads not reported yet, escaped, in every view"
   const odd = L.renderLag([st({station: "Z", callsign: "A<B", grid4: "EM38", release: "v3.96"})], NOW, false);
   assert.ok(odd.includes("<td>A&lt;B EM38</td>"), odd);
 });
+
+test("renderSite: drift faults fold into one closed disclosure row; other alarms stay open", () => {
+  const more = alarms.concat([Object.assign({}, alarms[0], {subject: "y"}),
+    {level: "station", station: "AC0G-B2", receiver: null, check: "off_air", subject: "", first_seen_utc: T,
+      last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T}]);
+  const h = L.renderSite(L.groupBySite(sites, stations, receivers, more)[0], NOW, false);
+  const det = h.match(/<details class="faults"><summary>([^<]*)<\/summary>([\s\S]*?)<\/details>/);
+  assert.ok(det, "drift faults sit inside a <details> element");
+  assert.ok(!/<details[^>]*\sopen/.test(h), "closed by default");
+  assert.equal(det[1], "2 drift faults");
+  assert.equal((det[2].match(/drift_fault/g) || []).length, 2);
+  assert.equal((h.match(/drift_fault/g) || []).length, 2, "no drift fault outside the fold");
+  const outside = h.replace(det[0], "");
+  assert.ok(outside.includes("<b>off_air</b>"), "other alarms stay visible");
+  assert.ok(outside.includes("<b>silent</b>"));
+});
+
+test("renderSite: one drift fault reads singular; none adds no fold", () => {
+  const h1 = L.renderSite(L.groupBySite(sites, stations, receivers, alarms)[0], NOW, false);
+  assert.ok(h1.includes("<summary>1 drift fault</summary>"));
+  const h0 = L.renderSite(L.groupBySite(sites, stations, receivers, alarms.slice(1))[0], NOW, false);
+  assert.ok(!h0.includes("<details"));
+});

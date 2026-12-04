@@ -139,6 +139,18 @@ function alarmLine(a, withWhere) {
     (a.subject ? " " + esc(a.subject) : "") + " (" + esc(a.state) + "), first seen " + esc(utcText(a.first_seen_utc)) + "</div>";
 }
 
+// Alarm rows under a station or receiver.  Drift faults can run to dozens, so they fold into
+// one closed <details> row; every other alarm stays in view.
+function alarmRows(alarms, indent) {
+  const row = (x) => '<tr class="sub"><td colspan="9">' + (indent ? '<div class="indent">' + x + "</div>" : x) + "</td></tr>";
+  const shown = [], folded = [];
+  for (const a of alarms || []) (a.check === "drift_fault" ? folded : shown).push(a);
+  let h = shown.map((a) => row(alarmLine(a))).join("");
+  if (folded.length) h += row('<details class="faults"><summary>' + folded.length + " drift fault" +
+    (folded.length === 1 ? "" : "s") + "</summary>" + folded.map((a) => alarmLine(a)).join("") + "</details>");
+  return h;
+}
+
 function faultsText(s) {
   if (s.n_fault === null || s.n_fault === undefined) return NOT_REPORTED;
   return s.n_fault + " fault, " + cellText(s.n_drift) + " drift";
@@ -177,7 +189,7 @@ function stationRows(e, nowMs, stale) {
       '<td class="mono">' + esc(cellText(s.devices)) + "</td>" +
       '<td class="mono">' + esc(cellText(s.clients)) + "</td></tr>";
   }
-  for (const a of e.alarms || []) h += '<tr class="sub"><td colspan="9">' + alarmLine(a) + "</td></tr>";
+  h += alarmRows(e.alarms, false);
   for (const r of e.receivers || []) {
     h += receiverRows(r, stale);
   }
@@ -188,7 +200,7 @@ function receiverRows(r, stale, of) {
   let h = '<tr class="sub rx ' + vc(stale, r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
     "<td>receiver" + (of ? " of " + esc(r.station) : "") + "</td>" +
     '<td colspan="7">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
-  for (const a of r.alarms || []) h += '<tr class="sub"><td colspan="9"><div class="indent">' + alarmLine(a) + "</div></td></tr>";
+  h += alarmRows(r.alarms, true);
   return h;
 }
 

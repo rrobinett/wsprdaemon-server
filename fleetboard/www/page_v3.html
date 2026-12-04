@@ -57,6 +57,9 @@ tr.v-off td:first-child { border-left-color: var(--off); }
 .empty { color: var(--ink-3); font-style: italic; }
 .alarm { border-left: 3px solid var(--warn); padding-left: 10px; }
 .alarm.acked { border-left-color: var(--grey); color: var(--ink-2); }
+details.faults summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
+details.faults summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+details.faults[open] summary { margin-bottom: 4px; }
 .site { display: grid; gap: 6px; }
 .site h2 { margin: 0; }
 .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
