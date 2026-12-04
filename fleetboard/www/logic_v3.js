@@ -140,13 +140,14 @@ function alarmLine(a, withWhere) {
 }
 
 // Alarm rows under a station or receiver.  Drift faults can run to dozens, so they fold into
-// one closed <details> row; every other alarm stays in view.
-function alarmRows(alarms, indent) {
+// one closed <details> row; every other alarm stays in view.  fold names the row, so the page
+// can reopen it after its once-a-minute redraw.
+function alarmRows(alarms, indent, fold) {
   const row = (x) => '<tr class="sub"><td colspan="9">' + (indent ? '<div class="indent">' + x + "</div>" : x) + "</td></tr>";
   const shown = [], folded = [];
   for (const a of alarms || []) (a.check === "drift_fault" ? folded : shown).push(a);
   let h = shown.map((a) => row(alarmLine(a))).join("");
-  if (folded.length) h += row('<details class="faults"><summary>' + folded.length + " drift fault" +
+  if (folded.length) h += row('<details class="faults" data-fold="' + esc(fold) + '"><summary>' + folded.length + " drift fault" +
     (folded.length === 1 ? "" : "s") + "</summary>" + folded.map((a) => alarmLine(a)).join("") + "</details>");
   return h;
 }
@@ -189,7 +190,7 @@ function stationRows(e, nowMs, stale) {
       '<td class="mono">' + esc(cellText(s.devices)) + "</td>" +
       '<td class="mono">' + esc(cellText(s.clients)) + "</td></tr>";
   }
-  h += alarmRows(e.alarms, false);
+  h += alarmRows(e.alarms, false, s.station);
   for (const r of e.receivers || []) {
     h += receiverRows(r, stale);
   }
@@ -200,7 +201,7 @@ function receiverRows(r, stale, of) {
   let h = '<tr class="sub rx ' + vc(stale, r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
     "<td>receiver" + (of ? " of " + esc(r.station) : "") + "</td>" +
     '<td colspan="7">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
-  h += alarmRows(r.alarms, true);
+  h += alarmRows(r.alarms, true, r.station + " " + r.receiver);
   return h;
 }
 

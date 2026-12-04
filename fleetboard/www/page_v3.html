@@ -111,6 +111,7 @@ const $ = id => document.getElementById(id);
 let state = parseHash(location.hash);
 let res = { data: null, error: null, lastGoodMs: null };
 let loaded = false;
+const openFolds = new Set();   // drift-fault folds the reader opened; kept across redraws
 
 async function refresh() {
   res = await loadAll((u, o) => fetch(u, o), { asOfMs: res.lastGoodMs }, Date.now());
@@ -158,6 +159,7 @@ function renderBoard() {
     const groups = groupBySite(d.sites, d.stations, d.receivers, d.alarms);
     $("board").innerHTML = groups.length ? groups.map(g => renderSite(g, now, stale)).join("") : '<p class="empty">No sites on the board yet.</p>';
   }
+  document.querySelectorAll("details.faults").forEach(d => { if (openFolds.has(d.dataset.fold)) d.open = true; });
 }
 
 document.querySelector(".tabs").addEventListener("click", e => {
@@ -167,6 +169,11 @@ document.querySelector(".tabs").addEventListener("click", e => {
   history.replaceState(null, "", formatHash(state));
   render();
 });
+document.addEventListener("toggle", e => {
+  const d = e.target;
+  if (!d.matches || !d.matches("details.faults")) return;
+  if (d.open) openFolds.add(d.dataset.fold); else openFolds.delete(d.dataset.fold);
+}, true);
 window.addEventListener("hashchange", () => { state = parseHash(location.hash); render(); });
 
 refresh();

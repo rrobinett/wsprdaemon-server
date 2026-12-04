@@ -186,7 +186,7 @@ test("renderSite: drift faults fold into one closed disclosure row; other alarms
     {level: "station", station: "AC0G-B2", receiver: null, check: "off_air", subject: "", first_seen_utc: T,
       last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T}]);
   const h = L.renderSite(L.groupBySite(sites, stations, receivers, more)[0], NOW, false);
-  const det = h.match(/<details class="faults"><summary>([^<]*)<\/summary>([\s\S]*?)<\/details>/);
+  const det = h.match(/<details class="faults"[^>]*><summary>([^<]*)<\/summary>([\s\S]*?)<\/details>/);
   assert.ok(det, "drift faults sit inside a <details> element");
   assert.ok(!/<details[^>]*\sopen/.test(h), "closed by default");
   assert.equal(det[1], "2 drift faults");
@@ -202,4 +202,12 @@ test("renderSite: one drift fault reads singular; none adds no fold", () => {
   assert.ok(h1.includes("<summary>1 drift fault</summary>"));
   const h0 = L.renderSite(L.groupBySite(sites, stations, receivers, alarms.slice(1))[0], NOW, false);
   assert.ok(!h0.includes("<details"));
+});
+
+test("each drift-fault fold carries its station (and receiver) as data-fold, escaped", () => {
+  const rxa = {level: "receiver", station: "AC0G-B2", receiver: "AC0G-B1A", check: "drift_fault", subject: "z",
+    first_seen_utc: T, last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T};
+  const h = L.renderSite(L.groupBySite(sites, stations, receivers, alarms.concat([rxa]))[0], NOW, false);
+  assert.ok(h.includes('<details class="faults" data-fold="AC0G-B2">'));
+  assert.ok(h.includes('<details class="faults" data-fold="AC0G-B2 AC0G-B1A">'));
 });
