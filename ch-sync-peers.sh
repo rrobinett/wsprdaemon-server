@@ -17,6 +17,11 @@
 #     between hosts (e.g. psk.spots.ingested_at) are the same row.
 #   * Other engines (pskreporter.rx on WD10 is a plain MergeTree): hash of the full
 #     row, so distinct rows with equal keys are all kept.
+#   * If any of the peer's key columns does not exist in the local table (WD30's
+#     pskreporter.rx key ends in a MATERIALIZED row_hash that WD10's table lacks),
+#     the identity falls back to a hash of the full row over the columns both
+#     tables share.  Before 1.0.5 the local count then failed unnoticed, the host
+#     looked empty, and the whole chunk was copied again on every run.
 #
 # Copies are therefore idempotent and safe to repeat; the local tables are all
 # ReplacingMergeTree, so anything copied twice collapses on merge.
@@ -40,7 +45,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.4"
+VERSION="1.0.5"
 CONF="/etc/wsprdaemon/ch-sync-peers.conf"
 CH_CONF="/etc/wsprdaemon/clickhouse.conf"
 LOG="/var/log/wsprdaemon/ch-sync-peers.log"
@@ -219,18 +224,40 @@ for table in $TABLES; do
         rm -f /tmp/ch-sync-peers.err.$$
         if [[ -z "$meta" ]]; then vlog "SKIP $table <- $peer: not present on peer"; continue; fi
         peer_engine="${meta%%$'\t'*}"; peer_key="${meta#*$'\t'}"
+        # Columns readable locally (MATERIALIZED included: SELECT can name them).
+        local_all_cols=" $(ch "SELECT arrayStringConcat(groupArray(name), ' ') FROM system.columns WHERE database = '$(sql_str "$db")' AND table = '$(sql_str "$tbl")'") " || { log "ERROR $table: cannot read local columns"; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
         if [[ "$peer_engine" == Replacing* && -n "$peer_key" ]]; then
             ident="cityHash64(${peer_key})"
+            for kc in ${peer_key//,/ }; do
+                if [[ ! "$kc" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "$local_all_cols" != *" $kc "* ]]; then
+                    vlog "$table <- $peer: peer key column '$kc' not usable locally; identity = full row"
+                    ident="cityHash64(${cols})"
+                    break
+                fi
+            done
         else
-            ident="cityHash64(*)"
+            # Explicit list, not *: the same columns on both sides even when one
+            # table has extra columns.
+            ident="cityHash64(${cols})"
         fi
         tcol="${TABLE_TIME_COL[$table]:-time}"
         where_win="${tcol} >= toDateTime(${CH_SINCE}) AND ${tcol} < toDateTime(${CH_UNTIL})"
         hour_expr="toUnixTimestamp(toStartOfHour(${tcol}, 'UTC'))"
 
+        # Capture each result first: a failed query inside `< <(...)` is invisible
+        # to the loop, and an empty lc means "copy the whole chunk".
         declare -A lc=() pc=()
-        while IFS=$'\t' read -r h c; do [[ -n "$h" ]] && lc[$h]=$c; done < <(ch "SELECT ${hour_expr} AS h, uniqExact(${ident}) AS c FROM ${table} WHERE ${where_win} GROUP BY h FORMAT TSV") || { log "ERROR $table: local hour counts failed"; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
-        while IFS=$'\t' read -r h c; do [[ -n "$h" ]] && pc[$h]=$c; done < <(ch "SELECT ${hour_expr} AS h, uniqExact(${ident}) AS c FROM $(rem "$peer" "$table") WHERE ${where_win} GROUP BY h FORMAT TSV") || { log "ERROR $table <- $peer: peer hour counts failed"; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
+        if ! lres=$(ch "SELECT ${hour_expr} AS h, uniqExact(${ident}) AS c FROM ${table} WHERE ${where_win} GROUP BY h FORMAT TSV" 2>/tmp/ch-sync-peers.err.$$); then
+            log "ERROR $table: local hour counts failed: $(head -c 300 /tmp/ch-sync-peers.err.$$ | tr '\n' ' ')"
+            rm -f /tmp/ch-sync-peers.err.$$; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); unset lc pc; continue
+        fi
+        if ! pres=$(ch "SELECT ${hour_expr} AS h, uniqExact(${ident}) AS c FROM $(rem "$peer" "$table") WHERE ${where_win} GROUP BY h FORMAT TSV" 2>/tmp/ch-sync-peers.err.$$); then
+            log "ERROR $table <- $peer: peer hour counts failed: $(head -c 300 /tmp/ch-sync-peers.err.$$ | tr '\n' ' ')"
+            rm -f /tmp/ch-sync-peers.err.$$; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); unset lc pc; continue
+        fi
+        rm -f /tmp/ch-sync-peers.err.$$
+        while IFS=$'\t' read -r h c; do [[ -n "$h" ]] && lc[$h]=$c; done <<< "$lres"
+        while IFS=$'\t' read -r h c; do [[ -n "$h" ]] && pc[$h]=$c; done <<< "$pres"
 
         hours=$(printf '%s\n' "${!lc[@]}" "${!pc[@]}" | sort -un)
         n_hours=0; n_copy=0; n_rows=0
