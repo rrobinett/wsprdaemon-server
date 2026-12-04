@@ -20,6 +20,7 @@ from .stations import Station
 
 ROLES = ("station", "transporter", "radio host")
 _STATUS_SUFFIX = "-status.local"
+PLACEHOLDER_CALL = "N0CALL"
 
 
 @dataclass
@@ -51,8 +52,10 @@ class Fleet:
 
 
 def callsign_of(reporter_id: str) -> str:
-    """The callsign part of a reporter id: everything before the first / or -."""
-    return re.split(r"[/-]", reporter_id, maxsplit=1)[0]
+    """The callsign part of a reporter id: everything before the first /, - or _,
+    upper-cased.  Callsigns ignore case, so w7wkr and W7WKR name one site, and no
+    callsign holds an underscore, so KA9Q_2 belongs to KA9Q."""
+    return re.split(r"[/_-]", reporter_id, maxsplit=1)[0].upper()
 
 
 def _stem(radiod_id: str) -> str:
@@ -75,6 +78,9 @@ def _grid4(grids) -> str:
 
 
 def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) -> Fleet:
+    # N0CALL is the placeholder callsign of a station nobody has set up; the
+    # image-build rig's test guests report under it.  None belongs on the board.
+    hosts = {k: r for k, r in hosts.items() if callsign_of(r.reporter_id) != PLACEHOLDER_CALL}
     # Station keys merge ignoring case; the reporting station's spelling wins.
     reporting = {k.lower(): k for k in hosts}
 
@@ -152,6 +158,18 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
         site = own_site(seen[k]) if inferred else own_site(k)
         nodes[k] = StationNode(k, site, role, rep, seen[k] if inferred else None,
                                serves[k], info.display.get(k))
+
+    # A station with no grid joins its callsign's site when the callsign has
+    # exactly one; with none or several, it keeps its blank grid and the page
+    # says "grid not reported yet" rather than guess.
+    gridded: dict[str, set[str]] = {}
+    for n in nodes.values():
+        if n.site[1]:
+            gridded.setdefault(n.site[0], set()).add(n.site[1])
+    for n in nodes.values():
+        grids = gridded.get(n.site[0], ())
+        if not n.site[1] and len(grids) == 1:
+            n.site = (n.site[0], next(iter(grids)))
 
     sites: dict[tuple[str, str], list[str]] = {}
     for k, n in nodes.items():

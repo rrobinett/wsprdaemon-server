@@ -71,3 +71,9 @@ def test_info_refuses_trailing_newline_non_dict_and_missing_kind():
         parse_info_lines(['[]'])
     with pytest.raises(ValueError, match="line 1: unknown kind"):
         parse_info_lines(['{"station": "X"}'])
+
+
+def test_operator_callsign_ignores_case():
+    i = load_info(parse_info_lines([
+        '{"kind": "site", "callsign": "ac0g", "grid4": "EM38", "operator_name": "Michael Hauan"}']))
+    assert i.operator == {("AC0G", "EM38"): "Michael Hauan"}

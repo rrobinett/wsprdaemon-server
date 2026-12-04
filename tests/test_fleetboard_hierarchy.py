@@ -233,3 +233,38 @@ def test_unmapped_odd_radiod_names_stay_with_their_station():
     f = assemble(MAP, {"X": host("X", "X1", [rx("W2NAF", "W2NAF-Status.LOCAL")]),
                        "W2NAF": host("W2NAF", "W2NAF", [])}, Info({}, {}, {}))
     assert f.receivers["W2NAF"].radio_host == "W2NAF" and f.receivers["W2NAF"].station == "X"
+
+
+def test_callsign_case_and_underscore():
+    assert [callsign_of(r) for r in ("w7wkr", "W7WKR-K1", "KA9Q_2", "ac0g/b1a")] == \
+        ["W7WKR", "W7WKR", "KA9Q", "AC0G"]
+
+
+def test_callsign_case_never_splits_a_site():
+    m = [st("W7WKR-2", "CN98pi", "W7WKR-2"), st("W7WKR-K1", "", "w7wkr")]
+    f = assemble(m, {}, Info({}, {}, {}))
+    assert list(f.sites) == [("W7WKR", "CN98")]
+    assert f.sites[("W7WKR", "CN98")] == ["W7WKR-2", "W7WKR-K1"]
+
+
+def test_gridless_station_joins_its_callsigns_only_site():
+    hosts = {"W7WKR-2": host("W7WKR-2", "W7WKR-2", [rx("W7WKR-2", "", "CN98pi")]),
+             "W7WKR-1": host("W7WKR-1", "W7WKR-1", [])}
+    f = assemble([st("W7WKR-2", "CN98pi", "W7WKR-2")], hosts, Info({}, {}, {}))
+    assert f.stations["W7WKR-2"].site == ("W7WKR", "CN98")
+    assert f.stations["W7WKR-1"].site == ("W7WKR", "CN98")
+
+
+def test_placeholder_callsign_reports_stay_off_the_board():
+    hosts = dict(HOSTS, **{"N0CALL-T1": host("N0CALL-T1", "N0CALL", [rx("N0CALL", "", "EM38ww")])})
+    f = assemble(MAP, hosts, INFO_B1)
+    assert "N0CALL-T1" not in f.stations
+    assert not any(s[0] == "N0CALL" for s in f.sites)
+
+
+def test_gridless_station_stays_blank_with_no_or_two_sites():
+    hosts = {"X1A": host("X1A", "X1/A", [rx("X1/A", "", "EM38ww")]),
+             "X1B": host("X1B", "X1/B", [rx("X1/B", "", "FN20xx")]),
+             "X1C": host("X1C", "X1/C", [])}
+    f = assemble([], hosts, Info({}, {}, {}))
+    assert f.stations["X1C"].site == ("X1", "")

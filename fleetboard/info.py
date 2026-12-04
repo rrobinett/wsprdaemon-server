@@ -88,7 +88,7 @@ def load_info(rows: list[dict]) -> Info:
     radio_host: dict[str, str] = {}
     for r in rows:   # later rows of the same key win
         if r["kind"] == "site":
-            operator[(r["callsign"], r["grid4"])] = r["operator_name"]
+            operator[(r["callsign"].upper(), r["grid4"])] = r["operator_name"]
         elif r["kind"] == "station":
             display[r["station"]] = r["display_name"]
         else:

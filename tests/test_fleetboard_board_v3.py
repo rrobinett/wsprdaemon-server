@@ -207,8 +207,8 @@ def test_station_supplied_strings_are_shape_checked():
     t = build_v3(FLEET_ODDER, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")
     for rid, key in (("10.0.0.5", "X1"), ("host.example.com", "X2")):
         s = row(t["fleet_station"], station=key)
-        assert s["callsign"] == _hashed(rid)
-        assert row(t["fleet_site"], callsign=_hashed(rid))["grid4"] == s["grid4"]
+        assert s["callsign"] == _hashed(rid.upper())   # callsigns publish upper-cased
+        assert row(t["fleet_site"], callsign=_hashed(rid.upper()))["grid4"] == s["grid4"]
     assert row(t["fleet_station"], station="X2")["release"] is None
     assert row(t["fleet_station"], station="X2")["grid4"] == ""
     assert row(t["fleet_station"], station="X3")["baseline"] is None
