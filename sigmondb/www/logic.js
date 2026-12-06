@@ -1,7 +1,7 @@
 // Page logic for the public transmitter map.  No DOM, no modules.
 // The page inlines this file; node tests load it with require.
 
-const ENDPOINTS = ["https://db2.wspr.live/", "https://wd1.wsprdaemon.org/", "https://wd2.wsprdaemon.org/"];
+const ENDPOINTS = ["https://wd1.wsprdaemon.org/", "https://wd2.wsprdaemon.org/"];
 const TABLES_READ = ["transmitters", "groups", "heard", "ionosphere_hourly", "receivers", "trust", "transmitter_offsets"];
 const CACHE_MAX_AGE_MS = 3600000;
 

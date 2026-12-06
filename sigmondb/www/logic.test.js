@@ -115,7 +115,7 @@ test("query falls back and keeps the last answer", async () => {
   const urls = [];
   const f1 = (url) => {
     urls.push(url);
-    if (url.startsWith("https://db2.wspr.live/")) return Promise.reject(new Error("down"));
+    if (url.startsWith("https://wd1.wsprdaemon.org/")) return Promise.reject(new Error("down"));
     return okResp([{x: 1}]);
   };
   const r = await L.loadAll(f1, null, 1000);
@@ -123,7 +123,7 @@ test("query falls back and keeps the last answer", async () => {
   assert.equal(r.error, null);
   assert.equal(r.asOfMs, 1000);
   for (const t of L.TABLES_READ) assert.deepEqual(r.data[t], [{x: 1}]);
-  assert.ok(urls.some((u) => u.startsWith("https://wd1.wsprdaemon.org/?query=" +
+  assert.ok(urls.some((u) => u.startsWith("https://wd2.wsprdaemon.org/?query=" +
     encodeURIComponent("SELECT * FROM sigmondb_public.heard FORMAT JSON"))));
   assert.ok(!urls.some((u) => u.includes("wd30")));
 
@@ -163,7 +163,7 @@ test("loadAll times out a silent endpoint and falls through", async () => {
   assert.equal(L.FETCH_TIMEOUT_MS, 10000);
   let signalled = false;
   const f = (url, opts) => {
-    if (url.startsWith("https://db2.wspr.live/")) {
+    if (url.startsWith("https://wd1.wsprdaemon.org/")) {
       opts.signal.addEventListener("abort", () => { signalled = true; });
       return new Promise(() => {});
     }
@@ -192,8 +192,8 @@ test("optional table missing on every endpoint loads empty and is named", async 
   assert.deepEqual(again.missing, ["heard"]);
 });
 
-test("code 60 on db2 but data on wd1 gives wd1's data", async () => {
-  const f = (url) => url.startsWith("https://db2.wspr.live/") ? chResp("60") : okResp([{x: 2}]);
+test("code 60 on wd1 but data on wd2 gives wd2's data", async () => {
+  const f = (url) => url.startsWith("https://wd1.wsprdaemon.org/") ? chResp("60") : okResp([{x: 2}]);
   const r = await L.loadAll(f, null, 0);
   assert.equal(r.error, null);
   assert.deepEqual(r.data.heard, [{x: 2}]);
@@ -206,15 +206,15 @@ test("a table is missing only if every endpoint that answered said 60", async ()
   const r = await L.loadAll(f, null, 0);
   assert.equal(r.error, null);
   assert.deepEqual(r.missing, ["groups"]);
-  // db2 is unreachable while wd1 and wd2 say 60: a failed read, not missing.
+  // wd1 is unreachable while wd2 says 60: a failed read, not missing.
   const dn = (url) => tableOf(url) !== "groups" ? okResp([{x: 1}])
-    : url.startsWith("https://db2.wspr.live/") ? Promise.reject(new Error("down")) : chResp("60");
+    : url.startsWith("https://wd1.wsprdaemon.org/") ? Promise.reject(new Error("down")) : chResp("60");
   const rd = await L.loadAll(dn, null, 0);
   assert.equal(rd.data, null);
   assert.match(rd.error, /groups/);
-  // db2 sends another 404 (no code 60): a failed endpoint, so groups is not missing and the load fails.
+  // wd1 sends another 404 (no code 60): a failed endpoint, so groups is not missing and the load fails.
   const g = (url) => tableOf(url) !== "groups" ? okResp([{x: 1}])
-    : url.startsWith("https://db2.wspr.live/") ? chResp(null) : chResp("60");
+    : url.startsWith("https://wd1.wsprdaemon.org/") ? chResp(null) : chResp("60");
   const r2 = await L.loadAll(g, null, 0);
   assert.equal(r2.data, null);
   assert.match(r2.error, /groups/);

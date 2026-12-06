@@ -1,7 +1,7 @@
 // Page logic for the public fleet board, v3.  No DOM, no modules.
 // The page inlines this file; node tests load it with require.
 
-const ENDPOINTS = ["https://db2.wspr.live/", "https://wd1.wsprdaemon.org/", "https://wd2.wsprdaemon.org/"];
+const ENDPOINTS = ["https://wd1.wsprdaemon.org/", "https://wd2.wsprdaemon.org/"];
 const FETCH_TIMEOUT_MS = 10000;
 const STALE_AFTER_S = 900;          // a board built more than 15 minutes ago greys out
 const TABLES_V3 = ["fleet_site", "fleet_station", "fleet_receiver", "fleet_alarm_v3"];
