@@ -212,3 +212,19 @@ test("each drift-fault fold carries its station (and receiver) as data-fold, esc
   assert.ok(h.includes('<details class="faults" data-fold="AC0G-B2">'));
   assert.ok(h.includes('<details class="faults" data-fold="AC0G-B2 AC0G-B1A">'));
 });
+
+test("sourcesText: name: state, expected sources only; off says when data last came", () => {
+  const src = JSON.stringify({codar: {expected: true, last_arrival_utc: T - 60, state: "ok"},
+    ft8: {expected: false, last_arrival_utc: null, state: "-"},
+    hfdl: {expected: true, last_arrival_utc: T - 120, state: "quiet"}});
+  assert.equal(L.sourcesText({verdict: "warn", sources: src}, NOW), "codar: ok; hfdl: quiet");
+  assert.equal(L.sourcesText({verdict: "off", sources: src}, (T + 9 * 86400) * 1000), "last data 9 d ago (codar, hfdl)");
+  assert.equal(L.sourcesText({verdict: "ok", sources: "{}"}, NOW), "not reported yet");
+});
+
+test("receiver row: verdict in words, radio host, then sources", () => {
+  const g = L.groupBySite(sites, stations, receivers, alarms)[0];
+  const h = L.renderSite(g, NOW);
+  assert.ok(/ft8: ok/.test(h), h);
+  assert.ok(!/ft8 ok/.test(h));
+});

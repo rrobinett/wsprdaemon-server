@@ -163,11 +163,23 @@ function reportText(s, nowMs) {
   return Number(s.stale) === 1 ? '<span class="dim">' + esc(age) + ' <b class="stalemark">stale</b></span>' : esc(age);
 }
 
-function sourcesText(r) {
+// "codar: ok; ft8: ok", listing only the sources this receiver is expected to send.  An off-air
+// receiver says when its data last arrived instead: its sources hold no alarm of their own, so
+// each would still read "ok".
+function sourcesText(r, nowMs) {
   const src = parseJson(r.sources);
-  const parts = Object.keys(src).sort().map((k) => k.replace(/_/g, " ") + " " + cellText(src[k] && src[k].state));
-  return parts.length ? parts.join("; ") : NOT_REPORTED;
+  const names = Object.keys(src).sort().filter((k) => src[k] && src[k].expected !== false && src[k].state !== "-");
+  if (!names.length) return NOT_REPORTED;
+  const label = (k) => k.replace(/_/g, " ");
+  if (r.verdict === "off") {
+    const last = Math.max(...names.map((k) => Number(src[k].last_arrival_utc) || 0));
+    const when = last > 0 && nowMs ? "last data " + ageText(nowMs / 1000 - last) + " ago" : "no data";
+    return when + " (" + names.map(label).join(", ") + ")";
+  }
+  return names.map((k) => label(k) + ": " + cellText(src[k].state)).join("; ");
 }
+
+const VERDICT_WORD = {ok: "ok", warn: "warning", off: "off the air", grey: "no history yet"};
 
 // A stale board shows no verdict colour: grey for every row.
 function vc(stale, v) { return "v-" + (stale ? "grey" : esc(v)); }
@@ -190,15 +202,16 @@ function stationRows(e, nowMs, stale) {
   }
   h += alarmRows(e.alarms, false, s.station);
   for (const r of e.receivers || []) {
-    h += receiverRows(r, stale);
+    h += receiverRows(r, stale, false, nowMs);
   }
   return h;
 }
 
-function receiverRows(r, stale, of) {
+function receiverRows(r, stale, of, nowMs) {
   let h = '<tr class="sub rx ' + vc(stale, r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
     "<td>receiver" + (of ? " of " + esc(r.station) : "") + "</td>" +
-    '<td colspan="3">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
+    '<td colspan="3">' + esc(VERDICT_WORD[r.verdict] || r.verdict) + (r.radio_host ? " &middot; radio host " + esc(r.radio_host) : "") +
+    " &middot; " + esc(sourcesText(r, nowMs)) + "</td></tr>";
   h += alarmRows(r.alarms, true, r.station + " " + r.receiver);
   return h;
 }
@@ -215,7 +228,7 @@ function renderSite(g, nowMs, stale) {
   const body = !g.stations.length && !orphanRx.length ? '<p class="empty">no stations reported</p>'
     : '<div class="tscroll"><table><thead><tr>' + STATION_HEAD.map((c) => "<th>" + esc(c) + "</th>").join("") +
       "</tr></thead><tbody>" + g.stations.map((e) => stationRows(e, nowMs, stale)).join("") +
-      orphanRx.map((r) => receiverRows(r, stale, true)).join("") + "</tbody></table></div>";
+      orphanRx.map((r) => receiverRows(r, stale, true, nowMs)).join("") + "</tbody></table></div>";
   const orphans = (g.orphanAlarms || []).map((a) => alarmLine(a, true)).join("");
   return '<section class="site ' + vc(stale, site ? site.worst : "grey") + '">' + head + body + orphans + "</section>";
 }
@@ -305,5 +318,5 @@ async function loadAll(fetchFn, last, nowMs, timeoutMs = FETCH_TIMEOUT_MS) {
 
 if (typeof module !== "undefined") {
   module.exports = {ENDPOINTS, STALE_AFTER_S, esc, cellText, parseHash, formatHash, parseJson, staleness, ageText, utcText,
-    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll};
+    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll, sourcesText};
 }
