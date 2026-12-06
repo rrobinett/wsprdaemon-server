@@ -74,11 +74,12 @@ test("parseHash / formatHash", () => {
   for (const v of ["site", "lag", "grid"]) assert.equal(L.parseHash(L.formatHash({view: v})).view, v);
 });
 
-test("renderSite: escaped, no .local, unreported capacity says so", () => {
+test("renderSite: escaped, no .local, no empty capacity columns", () => {
   const g = L.groupBySite(sites, stations, receivers, alarms)[0];
   const h = L.renderSite(g, NOW);
   assert.ok(!h.includes(".local"));
-  assert.ok(h.includes("not reported yet"));
+  for (const c of ["Feed", "Capacity", "Devices", "Clients"]) assert.ok(!h.includes("<th>" + c + "</th>"), c);
+  assert.ok(h.includes("<th>Config faults / drift</th>") && h.includes("<th>Last config report</th>"));
   assert.ok(h.includes("AC0G EM38"));
   assert.ok(h.includes("operator: Michael"));
   assert.ok(h.includes("B2 &lt;b&gt;box&lt;/b&gt;"));
@@ -181,7 +182,7 @@ test("an empty grid4 or callsign reads not reported yet, escaped, in every view"
   assert.ok(odd.includes("<td>A&lt;B EM38</td>"), odd);
 });
 
-test("renderSite: drift faults fold into one closed disclosure row; other alarms stay open", () => {
+test("renderSite: config faults fold into one closed disclosure row; other alarms stay open", () => {
   const more = alarms.concat([Object.assign({}, alarms[0], {subject: "y"}),
     {level: "station", station: "AC0G-B2", receiver: null, check: "off_air", subject: "", first_seen_utc: T,
       last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T}]);
@@ -189,7 +190,7 @@ test("renderSite: drift faults fold into one closed disclosure row; other alarms
   const det = h.match(/<details class="faults"[^>]*><summary>([^<]*)<\/summary>([\s\S]*?)<\/details>/);
   assert.ok(det, "drift faults sit inside a <details> element");
   assert.ok(!/<details[^>]*\sopen/.test(h), "closed by default");
-  assert.equal(det[1], "2 drift faults");
+  assert.equal(det[1], "2 config faults");
   assert.equal((det[2].match(/drift_fault/g) || []).length, 2);
   assert.equal((h.match(/drift_fault/g) || []).length, 2, "no drift fault outside the fold");
   const outside = h.replace(det[0], "");
@@ -197,9 +198,9 @@ test("renderSite: drift faults fold into one closed disclosure row; other alarms
   assert.ok(outside.includes("<b>silent</b>"));
 });
 
-test("renderSite: one drift fault reads singular; none adds no fold", () => {
+test("renderSite: one config fault reads singular; none adds no fold", () => {
   const h1 = L.renderSite(L.groupBySite(sites, stations, receivers, alarms)[0], NOW, false);
-  assert.ok(h1.includes("<summary>1 drift fault</summary>"));
+  assert.ok(h1.includes("<summary>1 config fault</summary>"));
   const h0 = L.renderSite(L.groupBySite(sites, stations, receivers, alarms.slice(1))[0], NOW, false);
   assert.ok(!h0.includes("<details"));
 });

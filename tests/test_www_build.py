@@ -147,7 +147,7 @@ def test_fleetboard_v3_marker_replaced_once_and_no_script_close_in_logic(fleetbo
     assert "</script" not in logic
     assert v3.count("function groupBySite") == 1
     assert v3.count("</script>") == 2  # logic, page script
-    assert "Capacity, devices, clients and archive arrive with each station's heartbeat." in v3
+    assert "This is software configuration, not clock or oscillator drift." in v3
 
 
 def test_fleetboard_no_argument_writes_both_into_dist(tmp_path):

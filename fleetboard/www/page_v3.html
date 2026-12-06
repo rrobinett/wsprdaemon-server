@@ -99,7 +99,7 @@ tr.rx.v-off td:first-child { border-left: 3px solid var(--off); }
   <main id="board" class="wrap-inner" aria-live="polite"></main>
   <footer class="foot">
     <div id="builtat">The board has not loaded yet.</div>
-    <div>Capacity, devices, clients and archive arrive with each station's heartbeat.</div>
+    <div>Config faults / drift come from each station's daily configuration check (<code>smd align --report</code>), which compares its software, services and settings with its release.  A fault changes how the station behaves and wants fixing; drift is a harmless local difference.  This is software configuration, not clock or oscillator drift.  Last config report is when that check last reached the server; after 48 hours it is marked stale.</div>
   </footer>
 </div>
 <!-- LOGIC -->
@@ -111,7 +111,7 @@ const $ = id => document.getElementById(id);
 let state = parseHash(location.hash);
 let res = { data: null, error: null, lastGoodMs: null };
 let loaded = false;
-const openFolds = new Set();   // drift-fault folds the reader opened; kept across redraws
+const openFolds = new Set();   // config-fault folds the reader opened; kept across redraws
 
 async function refresh() {
   res = await loadAll((u, o) => fetch(u, o), { asOfMs: res.lastGoodMs }, Date.now());

@@ -139,22 +139,22 @@ function alarmLine(a, withWhere) {
     (a.subject ? " " + esc(a.subject) : "") + " (" + esc(a.state) + "), first seen " + esc(utcText(a.first_seen_utc)) + "</div>";
 }
 
-// Alarm rows under a station or receiver.  Drift faults can run to dozens, so they fold into
+// Alarm rows under a station or receiver.  Config faults (drift_fault) can run to dozens, so they fold into
 // one closed <details> row; every other alarm stays in view.  fold names the row, so the page
 // can reopen it after its once-a-minute redraw.
 function alarmRows(alarms, indent, fold) {
-  const row = (x) => '<tr class="sub"><td colspan="9">' + (indent ? '<div class="indent">' + x + "</div>" : x) + "</td></tr>";
+  const row = (x) => '<tr class="sub"><td colspan="5">' + (indent ? '<div class="indent">' + x + "</div>" : x) + "</td></tr>";
   const shown = [], folded = [];
   for (const a of alarms || []) (a.check === "drift_fault" ? folded : shown).push(a);
   let h = shown.map((a) => row(alarmLine(a))).join("");
-  if (folded.length) h += row('<details class="faults" data-fold="' + esc(fold) + '"><summary>' + folded.length + " drift fault" +
+  if (folded.length) h += row('<details class="faults" data-fold="' + esc(fold) + '"><summary>' + folded.length + " config fault" +
     (folded.length === 1 ? "" : "s") + "</summary>" + folded.map((a) => alarmLine(a)).join("") + "</details>");
   return h;
 }
 
 function faultsText(s) {
   if (s.n_fault === null || s.n_fault === undefined) return NOT_REPORTED;
-  return s.n_fault + " fault, " + cellText(s.n_drift) + " drift";
+  return s.n_fault + " fault" + (Number(s.n_fault) === 1 ? "" : "s") + ", " + cellText(s.n_drift) + " drift";
 }
 
 function reportText(s, nowMs) {
@@ -172,23 +172,21 @@ function sourcesText(r) {
 // A stale board shows no verdict colour: grey for every row.
 function vc(stale, v) { return "v-" + (stale ? "grey" : esc(v)); }
 
-const STATION_HEAD = ["Station", "Role", "Release", "Faults / drift", "Last report", "Feed", "Capacity", "Devices", "Clients"];
+// Capacity, devices, clients and archive stay off the page until a feed fills them (they arrive
+// with station status in Phase 3); feed only ever said "drift", so it is not shown either.
+const STATION_HEAD = ["Station", "Role", "Release", "Config faults / drift", "Last config report"];
 
 function stationRows(e, nowMs, stale) {
   const s = e.station;
   const name = (s.display_name ? esc(s.display_name) + ' <span class="grid6">' + esc(s.station) + "</span>" : esc(s.station));
   let h = '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + name + "</td><td>" + esc(s.role) + "</td>";
   if (s.role === "radio host" && s.seen_through) {
-    h += '<td colspan="7" class="empty">seen through ' + esc(s.seen_through) + "; reports nothing itself</td></tr>";
+    h += '<td colspan="3" class="empty">seen through ' + esc(s.seen_through) + "; reports nothing itself</td></tr>";
   } else {
     h += '<td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
       ", " + esc(s.version_state) + "</td>" +
       '<td class="mono">' + esc(faultsText(s)) + "</td>" +
-      '<td class="mono">' + reportText(s, nowMs) + "</td>" +
-      '<td class="mono">' + esc(cellText(s.feed)) + "</td>" +
-      '<td class="mono">' + esc(cellText(s.capacity)) + "</td>" +
-      '<td class="mono">' + esc(cellText(s.devices)) + "</td>" +
-      '<td class="mono">' + esc(cellText(s.clients)) + "</td></tr>";
+      '<td class="mono">' + reportText(s, nowMs) + "</td></tr>";
   }
   h += alarmRows(e.alarms, false, s.station);
   for (const r of e.receivers || []) {
@@ -200,7 +198,7 @@ function stationRows(e, nowMs, stale) {
 function receiverRows(r, stale, of) {
   let h = '<tr class="sub rx ' + vc(stale, r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
     "<td>receiver" + (of ? " of " + esc(r.station) : "") + "</td>" +
-    '<td colspan="7">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
+    '<td colspan="3">' + esc(r.verdict) + (r.radio_host ? "; radio host " + esc(r.radio_host) : "") + "; " + esc(sourcesText(r)) + "</td></tr>";
   h += alarmRows(r.alarms, true, r.station + " " + r.receiver);
   return h;
 }
@@ -229,7 +227,7 @@ function renderLag(stations, nowMs, stale) {
     "</td><td>" + siteText(s.callsign, s.grid4) + '</td><td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
     '</td><td class="mono">' + esc(s.version_state) + '</td><td class="mono">' + reportText(s, nowMs) + "</td></tr>");
   return '<div class="tscroll"><table><thead><tr>' +
-    ["Station", "Site", "Release", "Version state", "Last report"].map((c) => "<th>" + c + "</th>").join("") +
+    ["Station", "Site", "Release", "Version state", "Last config report"].map((c) => "<th>" + c + "</th>").join("") +
     "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
 }
 
