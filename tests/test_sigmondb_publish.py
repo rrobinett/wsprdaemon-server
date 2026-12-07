@@ -453,7 +453,7 @@ def test_build_all_reads_final_and_t3_calibration_is_empty():
     tables = publish.build_all(publish.read_source(src), BUILT)
     assert list(tables) == list(publish.TABLES)
     assert tables["t3_calibration"] == []
-    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     assert all(" FINAL" in s for s in src.sql if not s.startswith("/* agg:"))
     for t in publish.TABLES:
         for r in tables[t]:
@@ -481,7 +481,7 @@ def _core_tables():
 
 def _tables():
     return dict(_core_tables(), groups=[], heard=[], chirps=[], chirp_reject_local=[],
-                chirp_menu=[], hfdl_heard=[], station_names=[])
+                chirp_menu=[], hfdl_heard=[], station_names=[], hfdl_aircraft=[])
 
 
 def test_first_run_creates_then_renames():
@@ -750,7 +750,7 @@ def test_publish_creates_new_tables():
 
 CORE = ("transmitter_offsets", "trust", "receivers", "transmitters", "t3_calibration")
 CHIRP = {"chirps", "chirp_reject_local", "chirp_menu"}
-PAGE = {"hfdl_heard", "station_names"}
+PAGE = {"hfdl_heard", "station_names", "hfdl_aircraft"}
 
 
 class _AggFails(FakeSource):

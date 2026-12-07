@@ -107,3 +107,89 @@ def test_station_names_drop_and_log_a_name_that_is_not_a_plain_label():
     rows = publish.build_station_names(src, BUILT, out=logs.append)
     assert [r["reporter_id"] for r in rows] == ["A", "F"]
     assert logs == ["station_names: dropped 4 row(s) whose name is not a plain label"]
+
+
+# hfdl_aircraft: the aircraft each station decoded, for the HFDL page's "Aircraft heard" layer.
+def _ac(rid="AC0G/S", icao="A1B2C3", n=40, first=(1, 5), last=(3, 59), lat=41.2345,
+        lon=-71.987, npos=30, pos=(3, 58)):
+    return dict(reporter_id=rid, ac_icao=icao, n=n,
+                first_t=datetime(2026, 12, 1, *first), last_t=datetime(2026, 12, 1, *last),
+                lat=lat, lon=lon, npos=npos, pos_t=datetime(2026, 12, 1, *pos))
+
+
+def _utc(*hm):
+    return datetime(2026, 12, 1, *hm).replace(tzinfo=publish.timezone.utc).timestamp()
+
+
+def test_hfdl_aircraft_publishes_no_icao_address_and_rounds_positions():
+    rows = publish.build_hfdl_aircraft({"agg:hfdl_aircraft": [_ac()]}, BUILT)
+    assert len(rows) == 1
+    r = rows[0]
+    assert "A1B2C3" not in repr(rows) and "ac_icao" not in r
+    assert (r["lat"], r["lon"]) == (41.2, -72.0)
+    assert (r["n"], r["first_utc"], r["last_utc"], r["pos_utc"]) == (
+        40, _utc(1, 5), _utc(3, 59), _utc(3, 58))
+    assert set(r) == {c for c, _t in publish.SCHEMAS["hfdl_aircraft"]}
+    assert "ac_icao" not in {c for c, _t in publish.SCHEMAS["hfdl_aircraft"]}
+
+
+def test_hfdl_aircraft_one_label_per_aircraft_across_stations_numbered_by_first_heard():
+    rows = publish.build_hfdl_aircraft({"agg:hfdl_aircraft": [
+        _ac(rid="W2NAF", icao="BBBBBB", first=(2, 0)),
+        _ac(rid="AC0G/S", icao="BBBBBB", first=(2, 30)),
+        _ac(rid="AC0G/S", icao="AAAAAA", first=(1, 0))]}, BUILT)
+    lab = {(r["reporter_id"], r["first_utc"]): r["aircraft"] for r in rows}
+    assert lab[("AC0G/S", _utc(1, 0))] == "a1"          # heard first anywhere
+    assert lab[("W2NAF", _utc(2, 0))] == lab[("AC0G/S", _utc(2, 30))] == "a2"
+
+
+def test_hfdl_aircraft_without_a_position_keeps_its_count_and_no_place():
+    r = publish.build_hfdl_aircraft({"agg:hfdl_aircraft": [
+        _ac(npos=0, lat=0.0, lon=0.0)]}, BUILT)[0]
+    assert (r["lat"], r["lon"], r["pos_utc"]) == (None, None, None) and r["n"] == 40
+
+
+def test_hfdl_aircraft_drops_rows_without_a_reporter_or_an_address():
+    rows = publish.build_hfdl_aircraft({"agg:hfdl_aircraft": [
+        _ac(rid=""), _ac(icao=""), _ac(lat=float("nan"))]}, BUILT)
+    assert len(rows) == 1 and rows[0]["lat"] is None and rows[0]["lon"] is None
+
+
+def test_hfdl_aircraft_query_reads_24_h_of_decoded_aircraft_frames_and_honours_set_asides():
+    cols, sql = publish.PAGE_AGG_QUERIES["hfdl_aircraft"]
+    assert sql.startswith("/* agg:hfdl_aircraft */")
+    assert "FROM sigmondb.hfdl_frame FINAL" in sql and "direction = 'air_to_ground'" in sql
+    assert "INTERVAL 24 HOUR" in sql and "ac_icao != ''" in sql
+    assert "set_aside" in sql and "'hfdl'" in sql
+    assert "round(" in sql
+    # The newest position is the one decoded last: aircraft-reported position times run up
+    # to hours into the future on wd30 (41 of ~4,900 on 2026-12-07), so they never order.
+    assert "pos_time" not in sql
+    assert "argMaxIf(assumeNotNull(lat), time," in sql
+    assert cols == ("reporter_id", "ac_icao", "n", "first_t", "last_t", "lat", "lon", "npos",
+                    "pos_t")
+
+
+def test_hfdl_aircraft_is_a_snapshot_page_table_that_fails_alone(monkeypatch):
+    assert "hfdl_aircraft" in publish.TABLES and "hfdl_aircraft" not in publish.HISTORY_TABLES
+    base = {"solution": [], "transmitter": [], "receiver": [], "waveform": [],
+            "agg:hfdl_heard": [_heard()], "agg:hfdl_aircraft": [_ac()]}
+    assert len(publish.build_all(base, BUILT, out=lambda s: None)["hfdl_aircraft"]) == 1
+
+    def boom(*a, **k):
+        raise ValueError("odd row")
+    monkeypatch.setattr(publish, "build_hfdl_aircraft", boom)
+    logs = []
+    t = publish.build_all(base, BUILT, out=logs.append)
+    assert "hfdl_aircraft" not in t and "hfdl_heard" in t
+    assert any("hfdl_aircraft: build FAILED" in s for s in logs)
+
+
+def test_hfdl_aircraft_numbers_by_the_earliest_decode_at_any_station_not_the_last_row():
+    rows = publish.build_hfdl_aircraft({"agg:hfdl_aircraft": [
+        _ac(rid="AC0G/S", icao="BBBBBB", first=(0, 30)),
+        _ac(rid="W2NAF", icao="BBBBBB", first=(2, 0)),
+        _ac(rid="W2NAF", icao="AAAAAA", first=(1, 0))]}, BUILT)
+    lab = {(r["reporter_id"], r["first_utc"]): r["aircraft"] for r in rows}
+    assert lab[("AC0G/S", _utc(0, 30))] == lab[("W2NAF", _utc(2, 0))] == "a1"
+    assert lab[("W2NAF", _utc(1, 0))] == "a2"

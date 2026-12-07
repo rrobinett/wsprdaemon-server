@@ -55,6 +55,15 @@ hfdl_heard: the live HFDL map's arrivals, one row per (reporter, HFDL ground sta
   set-aside window stay out.  No position: the page places a reporter through station_names
   or web.receiver_grid, and a ground station through transmitters.
 
+hfdl_aircraft: the aircraft each station decoded over the last 24 h of sigmondb.hfdl_frame
+  (air_to_ground), one row per (reporter, aircraft): frame count, first and last decode, and
+  the position its newest positioned frame carried, rounded to 0.1 degree, with that frame's
+  decode time (pos_utc).  PRIVACY: as heard_path_hourly, no ICAO address, flight,
+  registration or message text leaves wd30; an aircraft goes out as a label ("a1", "a2", ...)
+  numbered by first decode in this build, shared by every station that heard it and
+  meaningless in the next build.  Rows inside an active 'hfdl' or 'all' set-aside window stay
+  out.  The live HFDL page's "Aircraft heard" layer reads it.
+
 station_names: each reporter's station name and grid6 square from fleet.station_map, for
   the sources a public page reads (STATION_NAME_SOURCES).  PRIVACY: grid6 only, as in
   receivers; a value that is not a 6-character Maidenhead square stays out.  A name must
@@ -185,7 +194,7 @@ from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 DATABASE = "sigmondb_public"
 TABLES = ("transmitter_offsets", "trust", "receivers", "transmitters", "groups", "heard",
           "t3_calibration", "chirps", "chirp_reject_local", "chirp_menu", "hfdl_heard",
-          "station_names")
+          "station_names", "hfdl_aircraft")
 # Kept by UTC day, never swapped whole: replace_days(), and the module docstring.
 HFDL_HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
 HISTORY_TABLES = HFDL_HISTORY_TABLES + ("ionosphere_hourly",)
@@ -265,6 +274,10 @@ SCHEMAS = {
     "station_names": [
         ("source", "String"), ("reporter_id", "String"), ("name", "String"),
         ("grid6", "String"), ("built_at_utc", "Float64")],
+    "hfdl_aircraft": [
+        ("reporter_id", "String"), ("aircraft", "String"), ("n", "UInt32"),
+        ("first_utc", "Float64"), ("last_utc", "Float64"), ("lat", NF64), ("lon", NF64),
+        ("pos_utc", NF64), ("built_at_utc", "Float64")],
     "heard_path_hourly": [
         ("hour_utc", "Float64"), ("source", "String"), ("kind", "String"),
         ("tx_id", "String"), ("tx_lat", "Float64"), ("tx_lon", "Float64"),
@@ -513,6 +526,22 @@ PAGE_AGG_QUERIES = {
         "/* agg:station_names */ SELECT source, reporter, name, grid6 FROM fleet.station_map "
         "WHERE grid6 != '' AND source IN (" +
         ", ".join("'%s'" % x for x in STATION_NAME_SOURCES) + ")"),
+    # The ICAO address only labels an aircraft inside one build (build_hfdl_aircraft) and
+    # never leaves the publisher.  pos_t: when we decoded its newest position.  Not the
+    # aircraft's own position time, which runs hours into the future on some aircraft.
+    "hfdl_aircraft": (
+        ("reporter_id", "ac_icao", "n", "first_t", "last_t", "lat", "lon", "npos", "pos_t"),
+        "/* agg:hfdl_aircraft */ SELECT reporter_id, ac_icao, count() AS n, "
+        "min(time) AS first_t, max(time) AS last_t, "
+        "round(argMaxIf(assumeNotNull(lat), time, "
+        "lat IS NOT NULL AND lon IS NOT NULL), 1) AS rlat, "
+        "round(argMaxIf(assumeNotNull(lon), time, "
+        "lat IS NOT NULL AND lon IS NOT NULL), 1) AS rlon, "
+        "countIf(lat IS NOT NULL AND lon IS NOT NULL) AS npos, "
+        "maxIf(time, lat IS NOT NULL AND lon IS NOT NULL) AS pos_t "
+        "FROM sigmondb.hfdl_frame FINAL WHERE direction = 'air_to_ground' AND ac_icao != '' "
+        "AND time >= now() - INTERVAL 24 HOUR AND " + not_set_aside("hfdl") +
+        " GROUP BY reporter_id, ac_icao"),
 }
 
 
@@ -1118,6 +1147,42 @@ def build_hfdl_heard(source, built_at):
     return sorted(out, key=lambda r: (r["reporter_id"], r["tx_id"]))
 
 
+def _round1(x):
+    """x rounded to 0.1, or None when missing or not a number."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(x) else round(x, 1)
+
+
+def build_hfdl_aircraft(source, built_at):
+    """hfdl_aircraft rows from agg:hfdl_aircraft: one per (reporter, aircraft) decoded in the
+    last 24 h.  PRIVACY: no ICAO address leaves; each aircraft gets a label ("a1", "a2", ...)
+    numbered by when any station first heard it in this build, the same at every station and
+    meaningless in the next build.  Its last reported position goes out rounded to 0.1 degree
+    (as heard_path_hourly), or none when its frames carried none."""
+    rows = [r for r in source.get("agg:hfdl_aircraft") or ()
+            if r.get("reporter_id") and r.get("ac_icao")]
+    first = {}
+    for r in rows:
+        t = _unix(r["first_t"])
+        first[r["ac_icao"]] = min(t, first.get(r["ac_icao"], t))
+    label = {icao: "a%d" % (i + 1) for i, icao in enumerate(
+        sorted(first, key=lambda k: (first[k], k)))}
+    out = []
+    for r in rows:
+        lat, lon = _round1(r.get("lat")), _round1(r.get("lon"))
+        placed = int(r.get("npos") or 0) > 0 and lat is not None and lon is not None
+        out.append({"reporter_id": r["reporter_id"], "aircraft": label[r["ac_icao"]],
+                    "n": int(r["n"]), "first_utc": _unix(r["first_t"]),
+                    "last_utc": _unix(r["last_t"]),
+                    "lat": lat if placed else None, "lon": lon if placed else None,
+                    "pos_utc": _unix(r["pos_t"]) if placed else None,
+                    "built_at_utc": built_at})
+    return sorted(out, key=lambda r: (r["reporter_id"], int(r["aircraft"][1:])))
+
+
 def normal_grid6(g):
     """g as a 6-character Maidenhead square ("FN31pr"), or None when it is not one: a longer
     square would say more than grid6, and a shorter one is not what the page reads."""
@@ -1197,6 +1262,9 @@ def build_all(source, built_at, out=print):
                   lambda: (build_chirp_menu(source, built_at, out),), out)
     if "agg:hfdl_heard" in source:
         _optional(extra, ("hfdl_heard",), lambda: (build_hfdl_heard(source, built_at),), out)
+    if "agg:hfdl_aircraft" in source:
+        _optional(extra, ("hfdl_aircraft",),
+                  lambda: (build_hfdl_aircraft(source, built_at),), out)
     if "agg:station_names" in source:
         _optional(extra, ("station_names",),
                   lambda: (build_station_names(source, built_at, out),), out)

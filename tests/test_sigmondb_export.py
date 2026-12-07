@@ -678,7 +678,8 @@ WD30_PUBLIC_2026_12_02 = {
     "iono_driver", "iono_model_hourly", "iono_source_hourly", "ionosphere_hourly",
     "meteor_spot", "receivers", "reach_evidence_hourly", "reach_model_hourly",
     "reach_score_daily", "station_names", "t3_calibration", "transmitter_offsets",
-    "transmitters", "trust"} | {"reach_prediction_monthly"}    # plan 2's final wave adds it
+    "transmitters", "trust"} | {"reach_prediction_monthly"} \
+    | {"hfdl_aircraft"}                  # plan 2's final wave; the HFDL page's aircraft (12-07)
 NEW = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hourly",
        "iono_bandclock_hourly", "meteor_spot", "reach_evidence_hourly", "reach_model_hourly",
        "reach_score_daily")
