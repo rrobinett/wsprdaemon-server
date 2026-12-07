@@ -382,7 +382,7 @@ PROBE_SCRIPT = """<script>
 import socket as _socket
 from concurrent.futures import ThreadPoolExecutor as _Pool
 
-_PROBE_TIMEOUT = 3.0   # South Pole (KC4AAA-1/-2) answers in 0.9-1.9 s over satellite; 0.8 read them down (rob/claude 2026-12-07)
+_PROBE_TIMEOUT = 8.0   # South Pole (KC4AAA-1/-2) answers in 0.9-4 s over satellite; 0.8 then 3.0 read them down (rob/claude 2026-12-07)
 
 def _port_alive(port):
     """True only if something ANSWERS behind the tunnel.
