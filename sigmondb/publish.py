@@ -58,10 +58,10 @@ hfdl_heard: the live HFDL map's arrivals, one row per (reporter, HFDL ground sta
 hfdl_aircraft: the aircraft each station decoded over the last 24 h of sigmondb.hfdl_frame
   (air_to_ground), one row per (reporter, aircraft): frame count, first and last decode, and
   the position its newest positioned frame carried, rounded to 0.1 degree, with that frame's
-  decode time (pos_utc).  PRIVACY: as heard_path_hourly, no ICAO address, flight,
-  registration or message text leaves wd30; an aircraft goes out as a label ("a1", "a2", ...)
-  numbered by first decode in this build, shared by every station that heard it and
-  meaningless in the next build.  Rows inside an active 'hfdl' or 'all' set-aside window stay
+  decode time (pos_utc); every time floored to 10 minutes.  PRIVACY: as heard_path_hourly, no
+  ICAO address, flight, registration or message text leaves wd30; an aircraft goes out as a
+  label ("a1", "a2", ...) numbered by first decode in this build, shared by every station
+  that heard it; the next build numbers afresh.  Rows inside an active 'hfdl' or 'all' set-aside window stay
   out.  The live HFDL page's "Aircraft heard" layer reads it.
 
 station_names: each reporter's station name and grid6 square from fleet.station_map, for
@@ -1156,12 +1156,23 @@ def _round1(x):
     return None if math.isnan(x) else round(x, 1)
 
 
+AIRCRAFT_TIME_S = 600   # hfdl_aircraft's times floor to 10 minutes (build_hfdl_aircraft)
+
+
+def _floor_s(t, step=AIRCRAFT_TIME_S):
+    return math.floor(_unix(t) / step) * step
+
+
 def build_hfdl_aircraft(source, built_at):
     """hfdl_aircraft rows from agg:hfdl_aircraft: one per (reporter, aircraft) decoded in the
     last 24 h.  PRIVACY: no ICAO address leaves; each aircraft gets a label ("a1", "a2", ...)
-    numbered by when any station first heard it in this build, the same at every station and
-    meaningless in the next build.  Its last reported position goes out rounded to 0.1 degree
-    (as heard_path_hourly), or none when its frames carried none."""
+    numbered by when any station first heard it in this build, the same at every station; the
+    next build numbers afresh.  Every time goes out floored to AIRCRAFT_TIME_S, so a label
+    cannot be carried across builds by an exact first-decode time, nor a row matched to an
+    outside track by the second.  (Aircraft broadcast in the clear and count as public, as in
+    the live-maps design; a determined reader can still link rows by position and count.)
+    Its last reported position goes out rounded to 0.1 degree (as heard_path_hourly), or none
+    when its frames carried none."""
     rows = [r for r in source.get("agg:hfdl_aircraft") or ()
             if r.get("reporter_id") and r.get("ac_icao")]
     first = {}
@@ -1175,10 +1186,10 @@ def build_hfdl_aircraft(source, built_at):
         lat, lon = _round1(r.get("lat")), _round1(r.get("lon"))
         placed = int(r.get("npos") or 0) > 0 and lat is not None and lon is not None
         out.append({"reporter_id": r["reporter_id"], "aircraft": label[r["ac_icao"]],
-                    "n": int(r["n"]), "first_utc": _unix(r["first_t"]),
-                    "last_utc": _unix(r["last_t"]),
+                    "n": int(r["n"]), "first_utc": _floor_s(r["first_t"]),
+                    "last_utc": _floor_s(r["last_t"]),
                     "lat": lat if placed else None, "lon": lon if placed else None,
-                    "pos_utc": _unix(r["pos_t"]) if placed else None,
+                    "pos_utc": _floor_s(r["pos_t"]) if placed else None,
                     "built_at_utc": built_at})
     return sorted(out, key=lambda r: (r["reporter_id"], int(r["aircraft"][1:])))
 

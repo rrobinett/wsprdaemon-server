@@ -127,8 +127,10 @@ def test_hfdl_aircraft_publishes_no_icao_address_and_rounds_positions():
     r = rows[0]
     assert "A1B2C3" not in repr(rows) and "ac_icao" not in r
     assert (r["lat"], r["lon"]) == (41.2, -72.0)
+    # Times floor to 10 minutes, so a label cannot be matched across builds by an exact
+    # first-decode time, nor a row to an outside track by the second.
     assert (r["n"], r["first_utc"], r["last_utc"], r["pos_utc"]) == (
-        40, _utc(1, 5), _utc(3, 59), _utc(3, 58))
+        40, _utc(1, 0), _utc(3, 50), _utc(3, 50))
     assert set(r) == {c for c, _t in publish.SCHEMAS["hfdl_aircraft"]}
     assert "ac_icao" not in {c for c, _t in publish.SCHEMAS["hfdl_aircraft"]}
 
