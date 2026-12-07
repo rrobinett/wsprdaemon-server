@@ -21,10 +21,12 @@ wrong shape is hashed (names) or published as NULL or "".
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import replace
 from datetime import datetime
 
+from .actions import actions as station_actions
 from .alarms import LIVE
 from .alias import alias
 from .board import _public_alarm, _unix
@@ -39,6 +41,7 @@ SCHEMAS_V3 = {
                       ("seen_through", "Nullable(String)"), ("release", "Nullable(String)"),
                       ("baseline", "Nullable(String)"), ("version_state", "String"),
                       ("n_fault", "Nullable(UInt32)"), ("n_drift", "Nullable(UInt32)"),
+                      ("actions", "String"), ("n_local", "Nullable(UInt32)"),
                       ("last_report_utc", "Nullable(Float64)"), ("stale", "UInt8"),
                       ("capacity", "Nullable(String)"), ("devices", "Nullable(String)"),
                       ("clients", "Nullable(String)"), ("archive", "Nullable(String)"),
@@ -214,6 +217,10 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
         if key in st_warn and _SEVERITY[worst] < _SEVERITY["warn"]:
             worst = "warn"
         seen = None if rep is None else (rep.ingested or rep.time)
+        vstate = "unreported" if rep is None else version_state(rep.release, rep.baseline, latest_release)
+        lines, n_local = ([], None) if rep is None else station_actions(
+            _public_release(rep.release), vstate, latest_release, rep.faults, rep.counts, rep.n_drift,
+            baseline=rep.baseline)
         srows.append({
             "station": key, "display_name": node.display_name,
             "callsign": pub(node.site[0]), "grid4": _public_grid4(node.site[1]),
@@ -222,10 +229,10 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
             "seen_through": node.seen_through,
             "release": None if rep is None else _public_release(rep.release),
             "baseline": None if rep is None else _public_baseline(rep.baseline),
-            "version_state": "unreported" if rep is None
-            else version_state(rep.release, rep.baseline, latest_release),
+            "version_state": vstate,
             "n_fault": None if rep is None else rep.n_fault,
             "n_drift": None if rep is None else rep.n_drift,
+            "actions": json.dumps(lines), "n_local": n_local,
             "last_report_utc": None if seen is None else _unix(seen),
             "stale": int(seen is not None and (now - seen).total_seconds() > DRIFT_STALE_S),
             "capacity": None, "devices": None, "clients": None, "archive": None,

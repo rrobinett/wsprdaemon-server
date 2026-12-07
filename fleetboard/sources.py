@@ -82,6 +82,8 @@ class HostReport:
     n_drift: int
     time: datetime              # the station's own clock, naive UTC
     ingested: datetime          # the server's clock, naive UTC
+    faults: tuple = ()          # dicts: kind, subject, detail, fix, key
+    counts: dict = field(default_factory=dict, compare=False, hash=False)  # {kind: {severity: n}}
 
 
 def station_key(row: dict) -> str:
@@ -161,7 +163,7 @@ def queries(now: datetime) -> dict[str, str]:
     )
     out["drift_hosts"] = (
         f"SELECT hostname, reporter_id, receivers_json, release, baseline, "
-        f"n_fault, n_drift, time, ingested_at FROM {DRIFT_TABLE} "
+        f"n_fault, n_drift, time, ingested_at, faults_json, counts_json FROM {DRIFT_TABLE} "
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"AND hostname != '' "
         f"ORDER BY hostname, ingested_at DESC LIMIT 1 BY hostname"
@@ -172,6 +174,15 @@ def queries(now: datetime) -> dict[str, str]:
         f"AND time > {_lit(now)} + INTERVAL {DRIFT_FUTURE_S} SECOND GROUP BY reporter"
     )
     return out
+
+
+def _json_dict(text) -> dict:
+    """A JSON object, else {}."""
+    try:
+        v = json.loads(text) if isinstance(text, str) and text else {}
+    except ValueError:
+        return {}
+    return v if isinstance(v, dict) else {}
 
 
 def _json_list(text) -> tuple:
@@ -226,15 +237,17 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
                               _json_list(faults), _json_list(reminders),
                               release=rel or None, baseline=base or "")
     hosts: dict[str, HostReport] = {}
-    for host, rep, rj, rel, base, n_fault, n_drift, t, ing in results.get("drift_hosts", []):
+    for host, rep, rj, rel, base, n_fault, n_drift, t, ing, *more in results.get("drift_hosts", []):
         if t is None or ing is None:
             continue
         t, ing = _naive_utc(t), _naive_utc(ing)
         if now is not None and (t - now).total_seconds() > DRIFT_FUTURE_S:
             continue
         key = station_key({"hostname": host})
+        faults, counts = (list(more) + [None, None])[:2]
         hosts[key] = HostReport(key, rep or "", _receivers(rj), rel or None, base or "",
-                                int(n_fault), int(n_drift), t, ing)
+                                int(n_fault), int(n_drift), t, ing,
+                                faults=_json_list(faults), counts=_json_dict(counts))
     return Activity(
         drift=drift,
         hosts=hosts,

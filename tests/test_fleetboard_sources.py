@@ -182,3 +182,25 @@ def test_station_key_prefers_station_field():
     assert sources.station_key({"hostname": "AC0G-B2"}) == "AC0G-B2"
     assert sources.station_key({"hostname": "AC0G-B2", "station": "AC0G-B2X"}) == "AC0G-B2X"
     assert sources.station_key({"hostname": "AC0G-B2", "station": ""}) == "AC0G-B2"
+
+
+def test_drift_hosts_query_reads_faults_and_counts():
+    q = sources.queries(NOW)["drift_hosts"]
+    assert "faults_json" in q and "counts_json" in q
+
+
+def test_drift_hosts_carries_faults_and_counts():
+    faults = json.dumps([{"kind": "build", "subject": "station-web", "fix": "smd align --apply"}])
+    counts = json.dumps({"source": {"drift": 15}, "host": {"drift": 1}})
+    act = sources.parse({"drift_hosts": [("KFS-MAIN", "KFS/MAIN", "", "v3.95.6", "blessed",
+                                          1, 17, T1, I1, faults, counts)]}, NOW)
+    h = act.hosts["KFS-MAIN"]
+    assert h.faults[0]["subject"] == "station-web"
+    assert h.counts == {"source": {"drift": 15}, "host": {"drift": 1}}
+
+
+def test_drift_hosts_bad_counts_read_as_none():
+    for bad in ("", "not json", "[1]", None):
+        act = sources.parse({"drift_hosts": [("A", "A", "", "v3.96", "blessed", 0, 0, T1, I1,
+                                              "[]", bad)]}, NOW)
+        assert act.hosts["A"].counts == {}

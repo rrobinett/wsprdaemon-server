@@ -147,7 +147,9 @@ NAME_COLS = ("station", "seen_through", "radio_host", "receiver")
 ODD_REPORTS = dict(ODD_HOSTS, **{
     "X1": host("X1", "10.0.0.5", []),
     "X2": host("X2", "host.example.com", [rx("ZZ/1", "", "zz99xx")], release="v3.95.7; rm -rf"),
-    "X3": HostReport("X3", "AC0G/X3", (), "v3.96", "weird", 0, 0, NOW, NOW),
+    "X3": HostReport("X3", "AC0G/X3", (), "v3.96", "weird", 1, 0, NOW, NOW,
+                     faults=({"kind": "stray", "subject": "/home/op/secret.example.com",
+                              "fix": "rm -rf /home/op; smd align --apply", "detail": "10.0.0.9"},)),
     "X4": host("X4", "AC0G/X4", [rx("NG/1", "", "10.0.0.5")])})
 FLEET_ODDER = assemble(MAP + [st("ZZ-1", "zz99xx", "ZZ/1"), st("NG-1", "", "NG/1")], ODD_REPORTS, INFO)
 
@@ -163,7 +165,7 @@ RULES = {
     "level": r"fleet|station|receiver", "state": r"open|acknowledged", "check": r"[a-z_]+",
     "capacity": None, "devices": None, "clients": None, "archive": None,
 }
-JSON_COLS = ("numbers", "sources", "spots_vs_usual")
+JSON_COLS = ("numbers", "sources", "spots_vs_usual", "actions")
 FREE_TEXT = ("display_name", "operator_name", "subject")  # ops-kept or passed through _public_alarm
 
 
@@ -292,3 +294,26 @@ def test_alias_needed_with_empty_key_raises():
         _build_v3(FLEET_ODD, BOARD_ROWS, [], NOW, BUILT, None)
     # No alias needed: an empty key is fine.
     assert _build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, None)["fleet_station"]
+
+
+# The "Needs attention" column: one line per action (fleetboard.actions).
+
+FLEET_KFS = assemble([st("KFS-MAIN-A", "CM87", "KFS/MAIN")], {"KFS-MAIN": HostReport(
+    "KFS-MAIN", "KFS/MAIN", (rx("KFS/MAIN", "", "CM87ux"),), "v3.95.6", "blessed", 1, 17, NOW, NOW,
+    faults=({"kind": "build", "subject": "station-web", "fix": "smd align --apply", "detail": "x"},),
+    counts={"host": {"drift": 1}, "source": {"drift": 15}, "stray": {"drift": 1}})}, INFO)
+
+
+def test_station_row_carries_its_actions_and_local_count():
+    s = row(build_v3(FLEET_KFS, [brow("KFS-MAIN-A")], [], NOW, BUILT, "v3.96")["fleet_station"],
+            station="KFS-MAIN")
+    assert json.loads(s["actions"]) == [
+        {"fix": "smd align --apply", "what": ["catch up v3.95.6 to v3.96", "build station-web"],
+         "more": 0, "fault": True},
+        {"fix": "pm-align --apply", "what": ["Proxmox host differs from its VM"], "more": 0, "fault": False}]
+    assert s["n_local"] == 1
+
+
+def test_unreported_station_has_no_actions():
+    b1 = row(build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")["fleet_station"], station="AC0G-B1")
+    assert json.loads(b1["actions"]) == [] and b1["n_local"] is None

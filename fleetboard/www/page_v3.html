@@ -40,6 +40,10 @@ table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
 th, td { text-align: left; padding: 7px 10px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
 th { font: 500 11px/1.3 var(--f-body); text-transform: uppercase; letter-spacing: 0.07em; color: var(--ink-3); }
 td.mono { font-family: var(--f-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+td.attn { font-size: 13px; max-width: 46ch; }
+td.attn .act { padding-left: 8px; border-left: 2px solid var(--rule); margin: 1px 0; }
+td.attn .act.fault { border-left-color: var(--warn); }
+td.attn code { font: 12px var(--f-mono); }
 tr.row td:first-child { border-left: 4px solid var(--grey); padding-left: 8px; }
 tr.v-ok td:first-child { border-left-color: var(--ok); }
 tr.v-warn td:first-child { border-left-color: var(--warn); }
@@ -99,7 +103,7 @@ tr.rx.v-off td:first-child { border-left: 3px solid var(--off); }
   <main id="board" class="wrap-inner" aria-live="polite"></main>
   <footer class="foot">
     <div id="builtat">The board has not loaded yet.</div>
-    <div>Config faults / drift come from each station's daily configuration check (<code>smd align --report</code>), which compares its software, services and settings with its release.  A fault changes how the station behaves and wants fixing; drift is a harmless local difference.  This is software configuration, not clock or oscillator drift.  Last config report is when that check last reached the server; after 48 hours it is marked stale.</div>
+    <div>Needs attention lists what each station must do, one line per command: what lags behind the newest release or wants fixing, and the command, run on that station, that catches it up.  An amber edge marks a fault, which changes how the station behaves.  Local differences need no action; the board counts them, and <code>smd align --report</code> on the station lists them.  The lines come from each station's daily configuration check, which compares its software, services and settings with the release.  Last config report says when that check last reached the server; after 48 hours the board marks it stale.</div>
   </footer>
 </div>
 <!-- LOGIC -->

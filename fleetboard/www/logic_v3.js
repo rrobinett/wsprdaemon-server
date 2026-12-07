@@ -152,6 +152,27 @@ function alarmRows(alarms, indent, fold) {
   return h;
 }
 
+// "Needs attention": one line per action, from the server's actions column
+// (fleetboard/actions.py): what lags or is wrong, and the command that clears it.
+// Local differences that want no action are counted, not listed.
+const REPORT_FIX = "see smd align --report on the station";
+
+function attentionHtml(s) {
+  if (s.n_fault === null || s.n_fault === undefined) return NOT_REPORTED;
+  const lines = parseJson(s.actions);
+  if (!Array.isArray(lines)) return esc(faultsText(s));   // a row from before the actions column
+  const fix = (f) => f === REPORT_FIX ? "see <code>smd align --report</code> on the station"
+    : "<code>" + esc(f) + "</code>";
+  let h = lines.map((l) => {
+    const what = (Array.isArray(l.what) ? l.what : []).join(", ") + (Number(l.more) > 0 ? " (+" + Number(l.more) + " more)" : "");
+    return '<div class="act' + (l.fault ? " fault" : "") + '">' + esc(what) + " &rarr; " + fix(String(l.fix)) + "</div>";
+  }).join("");
+  const n = Number(s.n_local) || 0;
+  if (n > 0) h += '<div class="dim">' + n + " local difference" + (n === 1 ? "" : "s") +
+    ", see <code>smd align --report</code></div>";
+  return h || "nothing to do";
+}
+
 function faultsText(s) {
   if (s.n_fault === null || s.n_fault === undefined) return NOT_REPORTED;
   return s.n_fault + " fault" + (Number(s.n_fault) === 1 ? "" : "s") + ", " + cellText(s.n_drift) + " drift";
@@ -186,7 +207,7 @@ function vc(stale, v) { return "v-" + (stale ? "grey" : esc(v)); }
 
 // Capacity, devices, clients and archive stay off the page until a feed fills them (they arrive
 // with station status in Phase 3); feed only ever said "drift", so it is not shown either.
-const STATION_HEAD = ["Station", "Role", "Release", "Config faults / drift", "Last config report"];
+const STATION_HEAD = ["Station", "Role", "Release", "Needs attention", "Last config report"];
 
 function stationRows(e, nowMs, stale) {
   const s = e.station;
@@ -197,7 +218,7 @@ function stationRows(e, nowMs, stale) {
   } else {
     h += '<td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
       ", " + esc(s.version_state) + "</td>" +
-      '<td class="mono">' + esc(faultsText(s)) + "</td>" +
+      '<td class="attn">' + attentionHtml(s) + "</td>" +
       '<td class="mono">' + reportText(s, nowMs) + "</td></tr>";
   }
   h += alarmRows(e.alarms, false, s.station);
@@ -318,5 +339,5 @@ async function loadAll(fetchFn, last, nowMs, timeoutMs = FETCH_TIMEOUT_MS) {
 
 if (typeof module !== "undefined") {
   module.exports = {ENDPOINTS, STALE_AFTER_S, esc, cellText, parseHash, formatHash, parseJson, staleness, ageText, utcText,
-    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll, sourcesText};
+    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll, sourcesText, attentionHtml};
 }

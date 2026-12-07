@@ -79,7 +79,8 @@ test("renderSite: escaped, no .local, no empty capacity columns", () => {
   const h = L.renderSite(g, NOW);
   assert.ok(!h.includes(".local"));
   for (const c of ["Feed", "Capacity", "Devices", "Clients"]) assert.ok(!h.includes("<th>" + c + "</th>"), c);
-  assert.ok(h.includes("<th>Config faults / drift</th>") && h.includes("<th>Last config report</th>"));
+  assert.ok(h.includes("<th>Needs attention</th>") && h.includes("<th>Last config report</th>"));
+  assert.ok(!h.includes("Config faults / drift"));
   assert.ok(h.includes("AC0G EM38"));
   assert.ok(h.includes("operator: Michael"));
   assert.ok(h.includes("B2 &lt;b&gt;box&lt;/b&gt;"));
@@ -227,4 +228,37 @@ test("receiver row: verdict in words, radio host, then sources", () => {
   const h = L.renderSite(g, NOW);
   assert.ok(/ft8: ok/.test(h), h);
   assert.ok(!/ft8 ok/.test(h));
+});
+
+const KFS = st({station: "KFS-MAIN", callsign: "KFS", grid4: "CM87", role: "station", feed: "drift", release: "v3.95.6",
+  version_state: "behind", n_fault: 1, n_drift: 17, n_local: 1, last_report_utc: T - 600, worst: "warn", rank: 1,
+  actions: JSON.stringify([
+    {fix: "smd align --apply", what: ["catch up v3.95.6 to v3.96", "build station-web"], more: 0, fault: true},
+    {fix: "pm-align --apply", what: ["Proxmox host differs from its VM"], more: 0, fault: false},
+    {fix: "see smd align --report on the station", what: ["unit a", "unit b", "unit c"], more: 4, fault: true}])});
+
+test("attentionHtml: one line per action, naming what and the command", () => {
+  const h = L.attentionHtml(KFS);
+  assert.equal((h.match(/class="act/g) || []).length, 3);
+  assert.ok(h.includes("catch up v3.95.6 to v3.96, build station-web &rarr; <code>smd align --apply</code>"));
+  assert.ok(h.includes("Proxmox host differs from its VM &rarr; <code>pm-align --apply</code>"));
+  assert.ok(h.includes("unit a, unit b, unit c (+4 more) &rarr; see <code>smd align --report</code> on the station"));
+  assert.ok(/class="act fault"/.test(h));
+  assert.ok(h.includes("1 local difference, see <code>smd align --report</code>"));
+});
+
+test("attentionHtml: nothing to do, plural local differences, escaping", () => {
+  const ok = st({n_fault: 0, n_drift: 0, n_local: 0, actions: "[]"});
+  assert.equal(L.attentionHtml(ok), "nothing to do");
+  const two = st({n_fault: 0, n_drift: 2, n_local: 2, actions: "[]"});
+  assert.ok(L.attentionHtml(two).includes("2 local differences"));
+  const bad = st({n_fault: 1, n_drift: 0, n_local: 0,
+    actions: JSON.stringify([{fix: "<x>", what: ["<b>"], more: 0, fault: true}])});
+  const h = L.attentionHtml(bad);
+  assert.ok(h.includes("&lt;b&gt;") && h.includes("&lt;x&gt;") && !h.includes("<b>"));
+});
+
+test("attentionHtml: unreported, and an older row without actions falls back to counts", () => {
+  assert.equal(L.attentionHtml(st({})), "not reported yet");
+  assert.equal(L.attentionHtml(st({n_fault: 2, n_drift: 5})), "2 faults, 5 drift");
 });
