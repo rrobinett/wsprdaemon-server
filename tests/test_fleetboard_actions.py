@@ -162,3 +162,21 @@ def test_a_blessed_current_station_keeps_source_drift_local_and_one_component_re
 def test_no_latest_tag_says_the_release():
     lines, _ = actions(None, "unknown", None, (), {"source": {"drift": 3}}, 3, baseline="none")
     assert lines[0]["what"] == ["3 components differ from the release"]
+
+
+def test_a_subject_that_could_name_a_host_or_person_publishes_its_kind_only():
+    for bad in ("10.0.0.9", "host.example.com", "op@box", "meteor-scatter@x.service",
+                "catalog:hf-timestd.description", "a.b.service", "x" * 80):
+        lines, _ = actions("v3.96", "current", "v3.96", (fault("unit", bad),), {}, 0)
+        assert lines[0]["what"] == ["unit"], bad
+    for good in ("hamsci-physics", "station-web", "mag-recorder.service", "timestd-ionex-download.timer",
+                 "ubersdr_wsprd"):
+        lines, _ = actions("v3.96", "current", "v3.96", (fault("unit", good),), {}, 0)
+        assert lines[0]["what"] == ["unit " + good], good
+
+
+def test_a_fix_argument_that_could_name_a_host_is_withheld():
+    for bad in ("smd start host.example.com", "smd start 10.0.0.9", "smd start op@box",
+                "smd admin native-build --apply a.b"):
+        assert public_fix(bad) == REPORT, bad
+    assert public_fix("smd start igmp-querier") == "smd start igmp-querier"

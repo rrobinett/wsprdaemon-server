@@ -35,7 +35,9 @@ REPORT = "see smd align --report on the station"
 NAMED = 3
 
 _KINDS = ("source", "build", "unit", "override", "stray", "host")
-_TOKEN = r"[A-Za-z0-9][A-Za-z0-9@._+-]{0,63}"
+# A component or unit name: no dot but one systemd suffix, no "@" or ":", so it
+# cannot spell an address, a hostname, a user@host or a path.
+_TOKEN = r"(?=.{1,64}$)[A-Za-z0-9][A-Za-z0-9_-]*(\.(service|timer|socket|path|target|mount))?"
 _FIXES = (
     re.compile(r"smd align --apply( --install-missing| --allow-rollback)?"),
     re.compile(r"smd admin native-build --apply " + _TOKEN),
