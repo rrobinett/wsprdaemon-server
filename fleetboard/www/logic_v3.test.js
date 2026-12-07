@@ -47,7 +47,11 @@ test("groupBySite groups stations and receivers in rank order", () => {
   assert.deepEqual(g.map(x => x.site.callsign + " " + x.site.grid4), ["AC0G EM38", "AC0G EN16"]);
   assert.deepEqual(g[0].stations.map(x => x.station.station), ["AC0G-B2", "RADIO-1a2b3c4d"]);
   assert.deepEqual(g[1].stations.map(x => x.station.station), ["AC0G-ND"]);
-  assert.deepEqual(g[0].stations[0].receivers.map(r => r.receiver), ["AC0G-B1A", "AC0G-B1B"]);
+  // A receiver sits under the station its instrument is attached to (an older row:
+  // radio_host, else station); its clients may run elsewhere.
+  assert.deepEqual(g[0].stations[0].receivers.map(r => r.receiver), ["AC0G-B1A"]);
+  assert.deepEqual(g[0].stations[1].receivers.map(r => r.receiver), ["AC0G-B1B"]);
+  assert.deepEqual(g[0].stations[0].clients.map(r => r.receiver), ["AC0G-B1A", "AC0G-B1B"]);
   assert.equal(g[0].stations[0].alarms.length, 1);
   assert.equal(g[0].stations[0].receivers[0].alarms.length, 1);
 });
@@ -78,8 +82,10 @@ test("renderSite: escaped, no .local, no empty capacity columns", () => {
   const g = L.groupBySite(sites, stations, receivers, alarms)[0];
   const h = L.renderSite(g, NOW);
   assert.ok(!h.includes(".local"));
-  for (const c of ["Feed", "Capacity", "Devices", "Clients"]) assert.ok(!h.includes("<th>" + c + "</th>"), c);
+  // The Phase 3 status columns stay off; Clients returns, filled from the receiver rows.
+  for (const c of ["Feed", "Capacity", "Devices"]) assert.ok(!h.includes("<th>" + c + "</th>"), c);
   assert.ok(h.includes("<th>Needs attention</th>") && h.includes("<th>Last config report</th>"));
+  assert.ok(h.includes("<th>Instruments</th>") && h.includes("<th>Clients</th>") && !h.includes("<th>Role</th>"));
   assert.ok(!h.includes("Config faults / drift"));
   assert.ok(h.includes("AC0G EM38"));
   assert.ok(h.includes("operator: Michael"));
@@ -113,7 +119,7 @@ test("renderSite with stale=true shows no verdict colour on any row", () => {
 
 test("groupBySite keeps orphans in an unplaced group, never dropping them", () => {
   const lone = st({station: "AC0G-X1", callsign: "ZZ9Z", grid4: "AA00", role: "station"});
-  const rx = Object.assign({}, receivers[0], {receiver: "LOST-RX", station: "NO-SUCH"});
+  const rx = Object.assign({}, receivers[0], {receiver: "LOST-RX", station: "NO-SUCH", radio_host: null});
   const odd = {level: "galaxy", station: "AC0G-B2", receiver: null, check: "weird", subject: "", first_seen_utc: T,
     last_seen_utc: T, state: "open", numbers: "{}", built_at_utc: T};
   const miss = Object.assign({}, alarms[0], {station: "NO-SUCH", check: "unmatched_check"});
@@ -223,7 +229,7 @@ test("sourcesText: name: state, expected sources only; off says when data last c
   assert.equal(L.sourcesText({verdict: "ok", sources: "{}"}, NOW), "not reported yet");
 });
 
-test("receiver row: verdict in words, radio host, then sources", () => {
+test("receiver row: verdict in words, then sources", () => {
   const g = L.groupBySite(sites, stations, receivers, alarms)[0];
   const h = L.renderSite(g, NOW);
   assert.ok(/ft8: ok/.test(h), h);
@@ -261,4 +267,55 @@ test("attentionHtml: nothing to do, plural local differences, escaping", () => {
 test("attentionHtml: unreported, and an older row without actions falls back to counts", () => {
   assert.equal(L.attentionHtml(st({})), "not reported yet");
   assert.equal(L.attentionHtml(st({n_fault: 2, n_drift: 5})), "2 faults, 5 drift");
+});
+
+// Site > station > instruments and clients (Michael, 2026-12-07).
+const KSITE = [{callsign: "KFS", grid4: "CM87", operator_name: null, n_stations: 3, worst: "ok", rank: 1, built_at_utc: T}];
+const KST = [
+  st({station: "KFS-MAIN", callsign: "KFS", grid4: "CM87", role: "station", feed: "drift", n_fault: 0, n_drift: 0,
+    actions: "[]", n_local: 0, release: "v3.96", version_state: "current", worst: "ok", rank: 1}),
+  st({station: "KFS-SE-NW", callsign: "KFS", grid4: "CM87", role: "radio host", feed: "drift", n_fault: 0, n_drift: 0,
+    actions: "[]", n_local: 0, release: "v3.96", version_state: "current", worst: "ok", rank: 2}),
+  st({station: "KFS-X", callsign: "KFS", grid4: "CM87", role: "station", feed: "drift", n_fault: 0, n_drift: 0,
+    actions: "[]", n_local: 0, release: "v3.96", version_state: "current", worst: "ok", rank: 3}),
+];
+const krx = (o) => Object.assign({grid6: "CM87tj", verdict: "ok", spots_vs_usual: "{}", n_open: 0, n_acked: 0, rank: 1,
+  built_at_utc: T, sources: JSON.stringify({ft8: {expected: true, last_arrival_utc: T - 60, state: "ok"}})}, o);
+const KRX = [
+  krx({receiver: "KFS-SE", station: "KFS-MAIN", radio_host: "KFS-SE-NW", attached: "KFS-SE-NW", kind: "receiver"}),
+  krx({receiver: "KFS-NW", station: "KFS-MAIN", radio_host: "KFS-SE-NW", attached: "KFS-SE-NW", kind: "receiver"}),
+  krx({receiver: "KFS-MAIN", station: "KFS-MAIN", radio_host: null, attached: null, kind: "reporter",
+    sources: JSON.stringify({codar: {expected: true, last_arrival_utc: T - 60, state: "ok"}})}),
+  krx({receiver: "KFS-X1", station: "KFS-X", radio_host: null, attached: "KFS-X", kind: "receiver"}),
+];
+
+test("instruments sit under the station they are attached to; clients name where their data comes from", () => {
+  const g = L.groupBySite(KSITE, KST, KRX, [])[0];
+  const by = Object.fromEntries(g.stations.map((e) => [e.station.station, e]));
+  assert.deepEqual(by["KFS-SE-NW"].receivers.map((r) => r.receiver), ["KFS-NW", "KFS-SE"]);
+  assert.deepEqual(by["KFS-MAIN"].receivers.map((r) => r.receiver), ["KFS-MAIN"]);
+  assert.equal(L.instrumentsText(by["KFS-SE-NW"]), "KFS-NW, KFS-SE");
+  assert.equal(L.instrumentsText(by["KFS-MAIN"]), "none reported");
+  assert.equal(L.clientsText(by["KFS-SE-NW"]), "none");
+  assert.equal(L.clientsText(by["KFS-MAIN"]), "for 2 receivers on KFS-SE-NW; sending as KFS-MAIN");
+  assert.equal(L.clientsText(by["KFS-X"]), "for its own receiver");
+});
+
+test("receiver rows say receiver or reporter, and where the clients run", () => {
+  const h = L.renderSite(L.groupBySite(KSITE, KST, KRX, [])[0], NOW, false);
+  assert.ok(h.includes("receiver &middot; ok &middot; clients on KFS-MAIN &middot; ft8: ok"), h);
+  assert.ok(h.includes("data with no instrument named &middot; ok &middot; codar: ok"));
+  assert.ok(h.includes("receiver &middot; ok &middot; ft8: ok"));   // KFS-X1: clients on its own station
+  assert.ok(!h.includes("radio host"));
+});
+
+test("an unreported station: its known instruments show, its clients are not reported", () => {
+  const b1 = st({station: "AC0G-B1", callsign: "AC0G", grid4: "EM38", role: "radio host", seen_through: "AC0G-B2"});
+  const rx = [krx({receiver: "AC0G-B1A", station: "AC0G-B2", radio_host: "AC0G-B1", attached: "AC0G-B1", kind: "receiver"})];
+  const e = L.groupBySite([sites[1]], [b1], rx, [])[0].stations[0];
+  assert.equal(L.instrumentsText(e), "AC0G-B1A");
+  assert.equal(L.clientsText(e), "not reported yet");
+  const h = L.renderSite(L.groupBySite([sites[1]], [b1], rx, [])[0], NOW, false);
+  assert.ok(h.includes("seen through AC0G-B2; reports nothing itself"));
+  assert.equal(L.instrumentsText({station: st({station: "Q"}), receivers: [], clients: []}), "not reported yet");
 });

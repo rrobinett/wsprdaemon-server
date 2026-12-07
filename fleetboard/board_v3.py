@@ -48,6 +48,7 @@ SCHEMAS_V3 = {
                       ("n_open", "UInt16"), ("n_acked", "UInt16"), ("worst", "String"),
                       ("rank", "UInt16"), ("built_at_utc", "Float64")],
     "fleet_receiver": [("receiver", "String"), ("station", "String"), ("radio_host", "Nullable(String)"),
+                       ("attached", "Nullable(String)"), ("kind", "String"),
                        ("grid6", "String"), ("verdict", "String"), ("sources", "String"),
                        ("spots_vs_usual", "String"), ("n_open", "UInt16"), ("n_acked", "UInt16"),
                        ("rank", "UInt16"), ("built_at_utc", "Float64")],
@@ -197,6 +198,9 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     for name, rec in fleet.receivers.items():
         b = board.get(name, {})
         rrows.append({"receiver": name, "station": rec.station, "radio_host": rec.radio_host,
+                      # Where the instrument sits; None when no report names one.
+                      "attached": (rec.radio_host or rec.station) if rec.listed else None,
+                      "kind": "receiver" if rec.listed else "reporter",
                       "grid6": _public_grid6(rec.grid6), "verdict": b.get("verdict", "grey"),
                       "sources": b.get("sources", "{}"), "spots_vs_usual": b.get("spots_vs_usual", "{}"),
                       "n_open": rx_open.get(name, 0), "n_acked": rx_acked.get(name, 0),
@@ -204,14 +208,17 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     _rank(rrows, lambda r: r["receiver"], grey=lambda r: r["verdict"] == "grey", worst="verdict")
     verdict_of = {r["receiver"]: r["verdict"] for r in rrows}
     for r in rrows:
-        for c in ("receiver", "station", "radio_host"):
+        for c in ("receiver", "station", "radio_host", "attached"):
             r[c] = pub(r[c])
 
     srows = []
     for key, node in fleet.stations.items():
         rep = node.report
-        if node.receivers:
-            worst = _worst(verdict_of[n] for n in node.receivers)
+        # A station answers for the receivers its clients serve and the instruments
+        # attached to it: a radio host goes off with its radios.
+        mine = set(node.receivers) | {n for n, r in fleet.receivers.items() if r.listed and r.radio_host == key}
+        if mine:
+            worst = _worst(verdict_of[n] for n in mine)
         else:
             worst = "grey" if rep is None else "ok"
         if key in st_warn and _SEVERITY[worst] < _SEVERITY["warn"]:

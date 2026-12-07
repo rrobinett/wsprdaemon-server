@@ -106,7 +106,8 @@ def test_station_row_from_report_and_unreported_columns_null():
     assert all(b2[c] is None for c in ("capacity", "devices", "clients", "archive"))
     b1 = row(t["fleet_station"], station="AC0G-B1")
     assert b1["feed"] is None and b1["seen_through"] == "AC0G-B2" and b1["version_state"] == "unreported"
-    assert b1["worst"] == "grey"
+    # B1 reports nothing itself, but its radios B1A and B1B are seen on the air.
+    assert b1["worst"] == "ok"
 
 
 def test_alarm_levels():
@@ -161,7 +162,7 @@ RULES = {
     "release": r"v\d+(\.\d+){1,3}", "baseline": r"blessed|candidate|none",
     "role": r"station|transporter|radio host", "feed": r"drift",
     "version_state": r"current|behind|ahead|candidate|unknown|unjudged|unreported",
-    "worst": r"off|warn|ok|grey", "verdict": r"off|warn|ok|grey",
+    "worst": r"off|warn|ok|grey", "verdict": r"off|warn|ok|grey", "attached": _PLAIN, "kind": r"receiver|reporter",
     "level": r"fleet|station|receiver", "state": r"open|acknowledged", "check": r"[a-z_]+",
     "capacity": None, "devices": None, "clients": None, "archive": None,
 }
@@ -317,3 +318,33 @@ def test_station_row_carries_its_actions_and_local_count():
 def test_unreported_station_has_no_actions():
     b1 = row(build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")["fleet_station"], station="AC0G-B1")
     assert json.loads(b1["actions"]) == [] and b1["n_local"] is None
+
+
+# Site > station > instruments and clients (Michael, 2026-12-07).  A receiver row
+# says where its instrument sits and whether any report names it as one.
+
+def test_a_receiver_on_a_radio_host_is_attached_there_and_its_clients_run_elsewhere():
+    b1a = row(build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, None)["fleet_receiver"], receiver="AC0G-B1A")
+    assert b1a["kind"] == "receiver" and b1a["attached"] == "AC0G-B1" and b1a["station"] == "AC0G-B2"
+
+
+def test_a_station_own_receiver_is_attached_to_it():
+    nd = row(build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, None)["fleet_receiver"], receiver="AC0G-ND")
+    assert nd["kind"] == "receiver" and nd["attached"] == "AC0G-ND"
+
+
+def test_data_no_report_names_as_an_instrument_is_a_reporter_with_no_attachment():
+    w = row(build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, None)["fleet_receiver"], receiver="W3USR-02")
+    assert w["kind"] == "reporter" and w["attached"] is None and w["station"] == "W3USR-02"
+
+
+def test_a_radio_host_takes_the_worst_of_its_attached_instruments():
+    t = build_v3(FLEET, BOARD_ROWS_B1A_OFF, [], NOW, BUILT, None)
+    assert row(t["fleet_station"], station="AC0G-B1")["worst"] == "off"
+    assert row(t["fleet_station"], station="AC0G-B2")["worst"] == "off"   # its clients lost their data
+
+
+def test_attached_is_published_in_public_shape():
+    t = build_v3(FLEET_ODDER, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")
+    for r in t["fleet_receiver"]:
+        assert r["attached"] is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/_-]*", r["attached"])

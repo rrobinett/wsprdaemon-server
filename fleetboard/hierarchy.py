@@ -31,6 +31,7 @@ class ReceiverNode:
     grid6: str
     station: str                 # the station serving its clients
     radio_host: str | None       # the radio host station, when not the serving station
+    listed: bool = False         # a report names it as a receiver (an instrument it knows)
 
 
 @dataclass
@@ -122,7 +123,7 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
         else:
             _, key, ref = best
             receivers[s.name] = ReceiverNode(s.name, ids, s.grid6 or ref.grid6, key,
-                                             host_for(ref, key))
+                                             host_for(ref, key), listed=True)
 
     # Every report, every rule-3 receiver and every radio host is a station.
     keys = set(hosts) | {r.station for r in receivers.values()} \

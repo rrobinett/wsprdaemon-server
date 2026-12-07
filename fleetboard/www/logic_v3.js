@@ -82,6 +82,14 @@ function maxBuiltAt(rows) {
 // Sites in rank order; each holds its stations (rank order), each station its receivers and alarms.
 // Nothing is dropped: stations with no site, receivers with no station and alarms that match nothing
 // land in a final group whose site is null.
+// The station a receiver row sits under.  A row from before the attached
+// column: its radio host, else the station serving it.
+function kindOf(r) { return r.kind === "reporter" ? "reporter" : "receiver"; }
+function attachedTo(r) {
+  if (r.kind === undefined) return r.radio_host || r.station;
+  return kindOf(r) === "receiver" ? (r.attached || r.station) : r.station;
+}
+
 function groupBySite(sites, stations, receivers, alarms) {
   const key = (callsign, grid4) => callsign + " " + grid4;
   const bySite = new Map();
@@ -95,21 +103,26 @@ function groupBySite(sites, stations, receivers, alarms) {
   const byStation = new Map();
   for (const s of (stations || []).slice().sort(byRankThenName("station"))) {
     const g = bySite.get(key(s.callsign, s.grid4)) || unplaced;
-    const entry = {station: s, receivers: [], alarms: []};
+    const entry = {station: s, receivers: [], clients: [], alarms: []};
     g.stations.push(entry);
     byStation.set(s.station, entry);
   }
+  // A receiver row sits under the station its instrument is attached to; a
+  // reporter (data no report names an instrument for) under the station whose
+  // clients send it.  entry.clients lists what each station's clients serve.
   const byReceiver = new Map();
   for (const r of (receivers || []).slice().sort(byRankThenName("receiver"))) {
     const copy = Object.assign({}, r, {alarms: []});
-    const entry = byStation.get(r.station);
+    const served = byStation.get(r.station);
+    if (served) served.clients.push(copy);
+    const entry = byStation.get(attachedTo(r));
     if (!entry) { unplaced.orphanReceivers.push(copy); continue; }
     entry.receivers.push(copy);
-    byReceiver.set(r.station + "\n" + r.receiver, copy);
+    byReceiver.set(r.receiver, copy);
   }
   for (const a of alarms || []) {
     if (a.level === "fleet") continue;   // shown above the board
-    const target = a.level === "receiver" ? byReceiver.get(a.station + "\n" + a.receiver)
+    const target = a.level === "receiver" ? byReceiver.get(a.receiver)
       : a.level === "station" ? byStation.get(a.station) : null;
     if (target) target.alarms.push(a); else unplaced.orphanAlarms.push(a);
   }
@@ -143,7 +156,7 @@ function alarmLine(a, withWhere) {
 // one closed <details> row; every other alarm stays in view.  fold names the row, so the page
 // can reopen it after its once-a-minute redraw.
 function alarmRows(alarms, indent, fold) {
-  const row = (x) => '<tr class="sub"><td colspan="5">' + (indent ? '<div class="indent">' + x + "</div>" : x) + "</td></tr>";
+  const row = (x) => '<tr class="sub"><td colspan="6">' + (indent ? '<div class="indent">' + x + "</div>" : x) + "</td></tr>";
   const shown = [], folded = [];
   for (const a of alarms || []) (a.check === "drift_fault" ? folded : shown).push(a);
   let h = shown.map((a) => row(alarmLine(a))).join("");
@@ -207,13 +220,40 @@ function vc(stale, v) { return "v-" + (stale ? "grey" : esc(v)); }
 
 // Capacity, devices, clients and archive stay off the page until a feed fills them (they arrive
 // with station status in Phase 3); feed only ever said "drift", so it is not shown either.
-const STATION_HEAD = ["Station", "Role", "Release", "Needs attention", "Last config report"];
+const STATION_HEAD = ["Station", "Instruments", "Clients", "Release", "Needs attention", "Last config report"];
+
+// A station has instruments, clients or both (site > station > instruments and clients).
+function reported(s) { return s.feed !== null && s.feed !== undefined; }
+
+function instrumentsText(e) {
+  const names = (e.receivers || []).filter((r) => kindOf(r) === "receiver").map((r) => r.receiver);
+  if (names.length) return names.join(", ");
+  return reported(e.station) ? "none reported" : NOT_REPORTED;
+}
+
+function clientsText(e) {
+  const me = e.station.station;
+  const own = [], away = new Map(), sending = [];
+  for (const r of e.clients || []) {
+    if (kindOf(r) === "reporter") { sending.push(r.receiver); continue; }
+    const at = attachedTo(r);
+    if (at === me) own.push(r);
+    else away.set(at, (away.get(at) || 0) + 1);
+  }
+  const parts = [];
+  if (own.length) parts.push(own.length === 1 ? "for its own receiver" : "for its own " + own.length + " receivers");
+  for (const [at, n] of [...away.entries()].sort()) parts.push("for " + n + " receiver" + (n === 1 ? "" : "s") + " on " + at);
+  if (sending.length) parts.push("sending as " + sending.join(", "));
+  if (parts.length) return parts.join("; ");
+  return reported(e.station) ? "none" : NOT_REPORTED;
+}
 
 function stationRows(e, nowMs, stale) {
   const s = e.station;
   const name = (s.display_name ? esc(s.display_name) + ' <span class="grid6">' + esc(s.station) + "</span>" : esc(s.station));
-  let h = '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + name + "</td><td>" + esc(s.role) + "</td>";
-  if (s.role === "radio host" && s.seen_through) {
+  let h = '<tr class="row ' + vc(stale, s.worst) + (Number(s.stale) === 1 ? " is-stale" : "") + '"><td>' + name + "</td>" +
+    "<td>" + esc(instrumentsText(e)) + "</td><td>" + esc(clientsText(e)) + "</td>";
+  if (!reported(s) && s.seen_through) {
     h += '<td colspan="3" class="empty">seen through ' + esc(s.seen_through) + "; reports nothing itself</td></tr>";
   } else {
     h += '<td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
@@ -223,15 +263,18 @@ function stationRows(e, nowMs, stale) {
   }
   h += alarmRows(e.alarms, false, s.station);
   for (const r of e.receivers || []) {
-    h += receiverRows(r, stale, false, nowMs);
+    h += receiverRows(r, stale, false, nowMs, s.station);
   }
   return h;
 }
 
-function receiverRows(r, stale, of, nowMs) {
+// One instrument (a receiver), or data no report names an instrument for (a
+// reporter).  under: the station row it sits beneath; its clients may run elsewhere.
+function receiverRows(r, stale, of, nowMs, under) {
+  const what = kindOf(r) === "reporter" ? "data with no instrument named" : "receiver";
+  const away = kindOf(r) === "receiver" && r.station && r.station !== under ? " &middot; clients on " + esc(r.station) : "";
   let h = '<tr class="sub rx ' + vc(stale, r.verdict) + '"><td class="indent">' + esc(r.receiver) + ' <span class="grid6">' + esc(r.grid6) + "</span></td>" +
-    "<td>receiver" + (of ? " of " + esc(r.station) : "") + "</td>" +
-    '<td colspan="3">' + esc(VERDICT_WORD[r.verdict] || r.verdict) + (r.radio_host ? " &middot; radio host " + esc(r.radio_host) : "") +
+    '<td colspan="5">' + what + (of ? " of " + esc(r.station) : "") + " &middot; " + esc(VERDICT_WORD[r.verdict] || r.verdict) + away +
     " &middot; " + esc(sourcesText(r, nowMs)) + "</td></tr>";
   h += alarmRows(r.alarms, true, r.station + " " + r.receiver);
   return h;
@@ -339,5 +382,5 @@ async function loadAll(fetchFn, last, nowMs, timeoutMs = FETCH_TIMEOUT_MS) {
 
 if (typeof module !== "undefined") {
   module.exports = {ENDPOINTS, STALE_AFTER_S, esc, cellText, parseHash, formatHash, parseJson, staleness, ageText, utcText,
-    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll, sourcesText, attentionHtml};
+    maxBuiltAt, groupBySite, lagOrder, gridGroups, renderSite, renderLag, renderGrid, renderFleetAlarms, fetchTable, loadAll, sourcesText, attentionHtml, instrumentsText, clientsText};
 }

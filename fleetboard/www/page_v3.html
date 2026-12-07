@@ -103,6 +103,7 @@ tr.rx.v-off td:first-child { border-left: 3px solid var(--off); }
   <main id="board" class="wrap-inner" aria-live="polite"></main>
   <footer class="foot">
     <div id="builtat">The board has not loaded yet.</div>
+    <div>A site holds stations, and a station is one computer running sigmond.  A station has instruments, clients or both.  Instruments lists the receivers attached to it; each receiver sits under that station, and names where its clients run when they run on another station.  Clients says whose receivers the station's clients use.  "Data with no instrument named" is data arriving under a reporter ID that no station's report names as a receiver.</div>
     <div>Needs attention lists what each station must do, one line per command: what lags behind the newest release or wants fixing, and the command, run on that station, that catches it up.  An amber edge marks a fault, which changes how the station behaves.  Local differences need no action; the board counts them, and <code>smd align --report</code> on the station lists them.  The lines come from each station's daily configuration check, which compares its software, services and settings with the release.  Last config report says when that check last reached the server; after 48 hours the board marks it stale.</div>
   </footer>
 </div>
