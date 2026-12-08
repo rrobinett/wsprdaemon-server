@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sigmondb import SCHEMA_VERSION, ddl
+from sigmondb import ACCEPTED_SCHEMA_VERSIONS, SCHEMA_VERSION, ddl
 from sigmondb.load import whitelist
 from sigmondb.rows import DATETIME_KEYS
 
@@ -90,8 +90,10 @@ def chirp_row(table, row, *, received_at, fallback_reporter, warned=None):
         raise ValueError("not a chirp table: %r" % (table,))
     if not isinstance(row, dict):
         raise ValueError("line is not a JSON object")
-    if row.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError("schema_version %r, want %d" % (row.get("schema_version"), SCHEMA_VERSION))
+    accepted = ACCEPTED_SCHEMA_VERSIONS.get(table, (SCHEMA_VERSION,))
+    sv = row.get("schema_version")
+    if isinstance(sv, bool) or sv not in accepted:
+        raise ValueError("schema_version %r, want one of %s" % (sv, accepted))
     row = whitelist(table, row, warned)
     row["received_at"] = received_at
     if table == "station_drift":

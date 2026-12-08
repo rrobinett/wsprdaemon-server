@@ -145,3 +145,11 @@ def test_sweep_columns_contract():
         "period_s", "duration_s", "snr_db", "n_sweeps", "fit_score", "clipped",
         "matched_key", "bin_hz", "frame_s", "detector_version", "schema_version",
         "engineering", "received_at")
+
+
+def test_station_drift_v2_columns_each_have_a_migration():
+    # wd30's table predates schema 2: without an ALTER, an insert names columns it lacks.
+    alters = [m for m in ddl.MIGRATIONS if "sigmondb.station_drift" in m]
+    for c in ddl.STATION_DRIFT_V2:
+        assert any("ADD COLUMN IF NOT EXISTS %s String" % c in m for m in alters), c
+        assert c in ddl.COLUMNS["station_drift"]

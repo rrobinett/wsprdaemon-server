@@ -104,6 +104,22 @@ def test_reporter_falls_back_to_the_tar_site(tmp_path):
     assert r[5]["arrival"][0][idx("reporter_id")] == "AC0G/B4"
 
 
+def test_station_drift_v2_from_a_hyphenated_site_dir(tmp_path):
+    drift = dict(time="2026-12-08T06:10:00Z", reporter_id="AC0G-B1", host_key="k",
+                 hostname="b1", release="v3.96", baseline="", n_fault=0, n_drift=0,
+                 n_accepted=0, counts_json="{}", faults_json="[]", reminders_json="[]",
+                 receivers_json="[]", schema_version=2, station="AC0G-B1", site_name="AC0G",
+                 role="radiod-only", rx_call="AC0G-B1", rx_grid="EM38ww")
+    path = "chirp/AC0G-B1_EM38ww/AC0G-B1/station_drift.jsonl"
+    r = ws.extract_and_parse_tbz(_tar(tmp_path, {path: _jsonl([drift])}),
+                                 tmp_path / "x", None, None, "chirp")
+    rows = r[5]["station_drift"]
+    i = lambda c: idx(c, "station_drift")
+    assert len(rows) == 1
+    assert (rows[0][i("sender")], rows[0][i("reporter_id")], rows[0][i("station")],
+            rows[0][i("role")]) == ("AC0G-B1", "AC0G-B1", "AC0G-B1", "radiod-only")
+
+
 def test_insert_chirp_rows_per_table_and_false_on_error():
     calls = []
 

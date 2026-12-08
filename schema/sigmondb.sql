@@ -242,6 +242,16 @@ CREATE TABLE IF NOT EXISTS sigmondb.station_drift
     `reminders_json` String CODEC(ZSTD(3)),
     `schema_version` UInt16 CODEC(ZSTD(3)),
     `sender` String CODEC(ZSTD(3)),
+    `station` String CODEC(ZSTD(3)),
+    `site_name` String CODEC(ZSTD(3)),
+    `role` String CODEC(ZSTD(3)),
+    `rx_call` String CODEC(ZSTD(3)),
+    `rx_grid` String CODEC(ZSTD(3)),
+    `following_json` String CODEC(ZSTD(3)),
+    `versions_json` String CODEC(ZSTD(3)),
+    `instruments_json` String CODEC(ZSTD(3)),
+    `clients_json` String CODEC(ZSTD(3)),
+    `actions_json` String CODEC(ZSTD(3)),
     `received_at` Nullable(DateTime) CODEC(ZSTD(3)),
     `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
 )
@@ -508,3 +518,23 @@ ALTER TABLE sigmondb.arrival ADD COLUMN IF NOT EXISTS received_at Nullable(DateT
 ALTER TABLE sigmondb.arrival ADD COLUMN IF NOT EXISTS freq_hz Nullable(Float64) CODEC(ZSTD(3)) AFTER delay_sigma_ns;
 
 ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS sender String CODEC(ZSTD(3)) AFTER schema_version;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS station String CODEC(ZSTD(3)) AFTER sender;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS site_name String CODEC(ZSTD(3)) AFTER station;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS role String CODEC(ZSTD(3)) AFTER site_name;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS rx_call String CODEC(ZSTD(3)) AFTER role;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS rx_grid String CODEC(ZSTD(3)) AFTER rx_call;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS following_json String CODEC(ZSTD(3)) AFTER rx_grid;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS versions_json String CODEC(ZSTD(3)) AFTER following_json;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS instruments_json String CODEC(ZSTD(3)) AFTER versions_json;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS clients_json String CODEC(ZSTD(3)) AFTER instruments_json;
+
+ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS actions_json String CODEC(ZSTD(3)) AFTER clients_json;

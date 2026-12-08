@@ -56,6 +56,10 @@ ENGINEERING = [("engineering", "Map(String, String)")]
 # When the ingester received the line, from the upload tar; never a station clock value.
 RECEIVED = [("received_at", "Nullable(DateTime)")]
 
+# station_drift schema 2 (2026-12-08): the station's own report, in this order.
+STATION_DRIFT_V2 = ("station", "site_name", "role", "rx_call", "rx_grid", "following_json",
+                    "versions_json", "instruments_json", "clients_json", "actions_json")
+
 _SPEC = {
     "transmitter": dict(
         cols=[
@@ -175,7 +179,7 @@ _SPEC = {
             ("reminders_json", "String"),
             ("schema_version", "UInt16"),
             ("sender", "String"),
-        ] + RECEIVED,
+        ] + [(c, "String") for c in STATION_DRIFT_V2] + RECEIVED,
         part="toYYYYMM(time)",
         order="reporter_id, time",
         ttl="time + INTERVAL 400 DAY",
@@ -395,7 +399,11 @@ MIGRATIONS = tuple(
     "ALTER TABLE sigmondb.arrival ADD COLUMN IF NOT EXISTS freq_hz Nullable(Float64) "
     "CODEC(ZSTD(3)) AFTER delay_sigma_ns",
     "ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS sender String "
-    "CODEC(ZSTD(3)) AFTER schema_version",)
+    "CODEC(ZSTD(3)) AFTER schema_version",) + tuple(
+    # station_drift schema 2 (2026-12-08): each column after the one before it.
+    "ALTER TABLE sigmondb.station_drift ADD COLUMN IF NOT EXISTS %s String "
+    "CODEC(ZSTD(3)) AFTER %s" % (c, prev)
+    for prev, c in zip(("sender",) + STATION_DRIFT_V2[:-1], STATION_DRIFT_V2))
 
 
 def is_nullable(typ):

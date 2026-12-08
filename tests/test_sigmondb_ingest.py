@@ -191,10 +191,54 @@ def test_station_drift_identity_columns_round_trip():
 
 
 def test_ingest_station_drift_rejects_unknown_schema(tmp_path):
-    p = _lines(tmp_path, [DRIFT, dict(DRIFT, schema_version=2), DRIFT])
+    p = _lines(tmp_path, [DRIFT, dict(DRIFT, schema_version=3), DRIFT, dict(DRIFT, schema_version=0)])
     rows, bad = read_chirp_file(p, "station_drift", received_at=RA,
                                 fallback_reporter="AC0G/B4")
-    assert (len(rows), bad) == (2, 1)
+    assert (len(rows), bad) == (2, 2)
+
+
+V2_COLUMNS = ("station", "site_name", "role", "rx_call", "rx_grid", "following_json",
+              "versions_json", "instruments_json", "clients_json", "actions_json")
+DRIFT_V2 = dict(
+    DRIFT, schema_version=2, reporter_id="AC0G-B1", station="AC0G-B1", site_name="AC0G",
+    role="radiod-only", rx_call="AC0G-B1", rx_grid="EM38ww",
+    following_json=json.dumps({"release": "v3.96", "candidate": False}),
+    versions_json=json.dumps({"sigmond": {"sha": "abcdef012", "pin": "", "want": "abcdef012"}}),
+    instruments_json=json.dumps([{"type": "rx888", "model": "RX888 MkII", "state": "ok",
+                                  "serial": "0x1234", "detail": {"usb": "5000M"}}]),
+    clients_json=json.dumps({"hf-timestd": "active"}),
+    actions_json=json.dumps([{"fix": "smd align --apply", "subjects": ["sigmond"], "count": 1}]))
+
+
+def test_station_drift_v2_row_lands_with_every_column():
+    t = chirp_row("station_drift", DRIFT_V2, received_at=RA, fallback_reporter="AC0G-B1")
+    i = lambda c: idx(c, "station_drift")
+    assert len(t) == len(ddl.COLUMNS["station_drift"])
+    for c in V2_COLUMNS:
+        assert ddl.COLUMN_TYPES["station_drift"][c] == "String"
+        assert t[i(c)] == DRIFT_V2[c], c
+    assert (t[i("schema_version")], t[i("reporter_id")], t[i("sender")]) == (2, "AC0G-B1", "AC0G-B1")
+
+
+def test_station_drift_v1_row_still_lands_with_empty_v2_columns():
+    t = chirp_row("station_drift", DRIFT, received_at=RA, fallback_reporter="AC0G/B4")
+    i = lambda c: idx(c, "station_drift")
+    assert [t[i(c)] for c in V2_COLUMNS] == [""] * len(V2_COLUMNS)
+    assert t[i("schema_version")] == 1
+
+
+def test_schema_2_is_accepted_for_station_drift_only():
+    with pytest.raises(ValueError):
+        chirp_row("arrival", dict(ARR, schema_version=2), received_at=RA,
+                  fallback_reporter="AC0G/B4")
+
+
+def test_station_designator_with_hyphen_passes_the_callsign_check():
+    t = chirp_row("station_drift", DRIFT_V2, received_at=RA, fallback_reporter="AC0G-B1")
+    assert t[idx("reporter_id", "station_drift")] == "AC0G-B1"
+    with pytest.raises(ValueError):
+        chirp_row("station_drift", dict(DRIFT_V2, reporter_id="AC0G-B2"), received_at=RA,
+                  fallback_reporter="AC0G-B1")
 
 
 @pytest.mark.skip(reason="the chirp reporter rule lives in held-back commit 40f4deb, not on origin/main")
