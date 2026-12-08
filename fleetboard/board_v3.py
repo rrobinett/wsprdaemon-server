@@ -4,8 +4,9 @@ build_v3 reads the Fleet from hierarchy.assemble, today's fleet_board rows (one
 per station-map name, which v3 calls a receiver) and the live alarms, and
 returns rows for four tables.  Like board.build, it publishes names and grid
 squares only: grid4 for a site, grid6 at most for a receiver.  A field no feed
-has filled yet (capacity, devices, clients, archive) goes out as NULL, so the
-page can say "not reported yet".
+has filled yet (capacity, archive; devices, clients and lagging for a station
+without a schema-2 report of its own) goes out as NULL, so the page can say
+"not reported yet".  An instrument publishes type, model and state only.
 
 An alarm keeps today's key (map name, check, subject) and gains a level:
 fleet (ingest_stalled), station (drift_fault, test_restore, and off_air when
@@ -45,7 +46,7 @@ SCHEMAS_V3 = {
                       ("last_report_utc", "Nullable(Float64)"), ("stale", "UInt8"),
                       ("capacity", "Nullable(String)"), ("devices", "Nullable(String)"),
                       ("clients", "Nullable(String)"), ("archive", "Nullable(String)"),
-                      ("n_open", "UInt16"), ("n_acked", "UInt16"), ("worst", "String"),
+                      ("lagging", "Nullable(String)"), ("n_open", "UInt16"), ("n_acked", "UInt16"), ("worst", "String"),
                       ("rank", "UInt16"), ("built_at_utc", "Float64")],
     "fleet_receiver": [("receiver", "String"), ("station", "String"), ("radio_host", "Nullable(String)"),
                        ("attached", "Nullable(String)"), ("kind", "String"),
@@ -86,6 +87,57 @@ def _public_grid6(v: str) -> str:
 
 def _public_grid4(v: str) -> str:
     return v if isinstance(v, str) and _GRID4.fullmatch(v) else ""
+
+
+# A station's own report (station_drift schema 2), public fields only.  An
+# instrument publishes type, model and state; its serial and detail stay on wd30.
+_DEVICE_TYPES = ("rx888", "gpsdo", "magnetometer", "ts1", "kiwisdr")
+_DEVICE_STATES = ("ok", "absent", "fault", "unknown", "bootloader", "unlocked")
+_CLIENT_STATES = ("active", "inactive", "failed")
+# No dot and no colon: a model or component name can never spell a hostname or an address.
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _+/-]{0,31}")
+_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
+
+
+def _public_devices(rep) -> str | None:
+    """[{type, model, state}] as JSON; NULL for a report that lists no instruments of its own.
+    An entry of an unknown type drops; a model of the wrong shape publishes "", a
+    state outside the known set "unknown"."""
+    if rep is None or not rep.own_report:
+        return None
+    out = []
+    for d in rep.instruments:
+        if d.get("type") not in _DEVICE_TYPES:
+            continue
+        model = d.get("model")
+        model = model if isinstance(model, str) and _MODEL.fullmatch(model) else ""
+        state = d.get("state") if d.get("state") in _DEVICE_STATES else "unknown"
+        out.append({"type": d["type"], "model": model, "state": state})
+    return json.dumps(out)
+
+
+def _public_clients(rep) -> str | None:
+    """{client: active|inactive|failed} as JSON; an entry of the wrong shape drops."""
+    if rep is None or not rep.own_report:
+        return None
+    return json.dumps({k: v for k, v in sorted(rep.clients.items())
+                       if isinstance(k, str) and _COMPONENT.fullmatch(k) and v in _CLIENT_STATES})
+
+
+def _lagging(rep) -> str | None:
+    """The components whose checkout differs from the followed release's, as a JSON
+    list of names; a component with no want (outside the release) never lags."""
+    if rep is None or not rep.own_report:
+        return None
+    out = []
+    for name, v in sorted(rep.versions.items()):
+        if not (isinstance(name, str) and _COMPONENT.fullmatch(name) and isinstance(v, dict)):
+            continue
+        sha, want = v.get("sha"), v.get("want")
+        if isinstance(sha, str) and isinstance(want, str) and sha and want \
+                and sha.strip().lower() != want.strip().lower():
+            out.append(name)
+    return json.dumps(out)
 
 
 def _public_name(name: str | None, alias_key: bytes) -> str | None:
@@ -242,7 +294,8 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
             "actions": json.dumps(lines), "n_local": n_local,
             "last_report_utc": None if seen is None else _unix(seen),
             "stale": int(seen is not None and (now - seen).total_seconds() > DRIFT_STALE_S),
-            "capacity": None, "devices": None, "clients": None, "archive": None,
+            "capacity": None, "devices": _public_devices(rep), "clients": _public_clients(rep),
+            "archive": None, "lagging": _lagging(rep),
             "n_open": st_open.get(key, 0), "n_acked": st_acked.get(key, 0),
             "worst": worst, "rank": 0, "built_at_utc": built_at,
         })

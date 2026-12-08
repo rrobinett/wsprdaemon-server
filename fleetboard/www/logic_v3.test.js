@@ -320,3 +320,59 @@ test("an unreported station: its known instruments show, its clients are not rep
   assert.ok(h.includes("seen through AC0G-B2; reports nothing itself"));
   assert.equal(L.instrumentsText({station: st({station: "Q"}), receivers: [], clients: []}), "not reported yet");
 });
+
+// Schema 2 (2026-12-08): a station's own report names its instruments, clients and lagging components.
+test("instruments: the station's own list first, else the receivers", () => {
+  const devices = JSON.stringify([{type: "rx888", model: "", state: "ok"}, {type: "gpsdo", model: "LBE-1421", state: "ok"},
+    {type: "magnetometer", model: "", state: "ok"}, {type: "ts1", model: "TS-1", state: "ok"},
+    {type: "rx888", model: "RX888 MkII", state: "bootloader"}, {type: "kiwisdr", model: "", state: "absent"}]);
+  const b1 = st({station: "AC0G-B1", callsign: "AC0G", grid4: "EM38", role: "radio host", feed: "drift", devices});
+  const rx = [krx({receiver: "AC0G-B1A", station: "AC0G-B2", radio_host: "AC0G-B1", attached: "AC0G-B1", kind: "receiver"})];
+  const e = L.groupBySite([sites[1]], [b1], rx, [])[0].stations[0];
+  assert.equal(L.instrumentsText(e),
+    "RX888 ok; GPSDO LBE-1421 locked; magnetometer ok; TS-1 ok; RX888 MkII bootloader; KiwiSDR absent");
+  // an empty or unreadable own list falls back to the receivers it serves
+  for (const d of ["[]", null, "not json", "{}"]) {
+    assert.equal(L.instrumentsText(Object.assign({}, e, {station: Object.assign({}, b1, {devices: d})})), "AC0G-B1A");
+  }
+});
+
+test("clients: the station's own clients first, then where their data comes from", () => {
+  const s = st({station: "KFS-MAIN", callsign: "KFS", grid4: "CM87", role: "station", feed: "drift",
+    clients: JSON.stringify({"hf-timestd": "active", "wspr-recorder": "failed"}), rank: 1});
+  const g = L.groupBySite(KSITE, [s, KST[1]], KRX.slice(0, 3), [])[0];
+  const main = g.stations.find((x) => x.station.station === "KFS-MAIN");
+  assert.equal(L.clientsText(main),
+    "hf-timestd active, wspr-recorder failed; for 2 receivers on KFS-SE-NW; sending as KFS-MAIN");
+  const none = Object.assign({}, main, {clients: [], station: Object.assign({}, s, {clients: "{}"})});
+  assert.equal(L.clientsText(none), "none");
+});
+
+test("release cell names the components behind the followed release", () => {
+  const s = st({station: "AC0G-B1", callsign: "AC0G", grid4: "EM38", role: "radio host", feed: "drift",
+    release: "v3.96", version_state: "current", lagging: JSON.stringify(["hf-timestd", "ka9q-radio"]),
+    actions: "[]", n_fault: 0, n_drift: 0, worst: "ok", rank: 1});
+  const h = L.renderSite(L.groupBySite([sites[1]], [s], [], [])[0], NOW, false);
+  assert.ok(h.includes("v3.96, current; behind it: hf-timestd, ka9q-radio"), h);
+  assert.ok(!h.includes("seen through"));
+  const none = L.renderSite(L.groupBySite([sites[1]], [Object.assign({}, s, {lagging: "[]"})], [], [])[0], NOW, false);
+  assert.ok(!none.includes("behind it"));
+});
+
+test("own-report cells escape what they show", () => {
+  const s = st({station: "X", callsign: "AC0G", grid4: "EM38", role: "station", feed: "drift",
+    devices: JSON.stringify([{type: "rx888", model: "<b>x</b>", state: "ok"}]),
+    lagging: JSON.stringify(["<i>y</i>"]), actions: "[]", n_fault: 0, n_drift: 0, worst: "ok", rank: 1});
+  const h = L.renderSite(L.groupBySite([sites[1]], [s], [], [])[0], NOW, false);
+  assert.ok(!h.includes("<b>x") && !h.includes("<i>y"), h);
+});
+
+test("the page renders an instrument's type, model and state, never a serial or detail", () => {
+  const devices = JSON.stringify([{type: "rx888", model: "", state: "ok", serial: "10.0.0.7",
+    detail: {host: "b1.local", ip: "192.168.1.5"}, hostname: "b1-host", host_key: "hk"}]);
+  const s = st({station: "AC0G-B1", callsign: "AC0G", grid4: "EM38", role: "radio host", feed: "drift",
+    devices, actions: "[]", n_fault: 0, n_drift: 0, worst: "ok", rank: 1});
+  const h = L.renderSite(L.groupBySite([sites[1]], [s], [], [])[0], NOW, false);
+  assert.ok(h.includes("RX888 ok"), h);
+  assert.ok(!/\.local|b1-host|host_key|\b\d{1,3}(\.\d{1,3}){3}\b/.test(h), h);
+});

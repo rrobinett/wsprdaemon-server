@@ -103,7 +103,8 @@ def test_station_row_from_report_and_unreported_columns_null():
     t = build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")
     b2 = row(t["fleet_station"], station="AC0G-B2")
     assert b2["feed"] == "drift" and b2["release"] == "v3.95.7" and b2["role"] == "transporter"
-    assert all(b2[c] is None for c in ("capacity", "devices", "clients", "archive"))
+    # a schema-1 report names no instruments, clients or versions of its own
+    assert all(b2[c] is None for c in ("capacity", "devices", "clients", "archive", "lagging"))
     b1 = row(t["fleet_station"], station="AC0G-B1")
     assert b1["feed"] is None and b1["seen_through"] == "AC0G-B2" and b1["version_state"] == "unreported"
     # B1 reports nothing itself, but its radios B1A and B1B are seen on the air.
@@ -166,9 +167,33 @@ RULES = {
     "version_state": r"current|behind|ahead|candidate|unknown|unjudged|unreported",
     "worst": r"off|warn|ok|grey", "verdict": r"off|warn|ok|grey", "attached": _PLAIN, "kind": r"receiver|reporter",
     "level": r"fleet|station|receiver", "state": r"open|acknowledged", "check": r"[a-z_]+",
-    "capacity": None, "devices": None, "clients": None, "archive": None,
+    "capacity": None, "archive": None,
 }
 JSON_COLS = ("numbers", "sources", "spots_vs_usual", "actions")
+# The station's own report, published in public shape only (NULL for a schema-1 report).
+_DEVICE_TYPES = ("rx888", "gpsdo", "magnetometer", "ts1", "kiwisdr")
+_DEVICE_STATES = ("ok", "absent", "fault", "unknown", "bootloader", "unlocked")
+_MODEL = r"([A-Za-z0-9][A-Za-z0-9 _+/-]{0,31})?"
+_COMPONENT = r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}"
+
+
+def _check_devices(v):
+    for d in json.loads(v):
+        assert set(d) == {"type", "model", "state"}, d
+        assert d["type"] in _DEVICE_TYPES and d["state"] in _DEVICE_STATES, d
+        assert re.fullmatch(_MODEL, d["model"]), d
+
+
+def _check_clients(v):
+    for k, state in json.loads(v).items():
+        assert re.fullmatch(_COMPONENT, k) and state in ("active", "inactive", "failed"), (k, state)
+
+
+def _check_lagging(v):
+    assert all(re.fullmatch(_COMPONENT, c) for c in json.loads(v))
+
+
+OWN_REPORT_COLS = {"devices": _check_devices, "clients": _check_clients, "lagging": _check_lagging}
 FREE_TEXT = ("display_name", "subject")  # ops-kept or passed through _public_alarm
 
 
@@ -179,7 +204,10 @@ def _check_columns(t):
             for c, v in r.items():
                 if types[c] not in ("String", "Nullable(String)"):
                     continue
-                if c in JSON_COLS:
+                if c in OWN_REPORT_COLS:
+                    if v is not None:
+                        OWN_REPORT_COLS[c](v)
+                elif c in JSON_COLS:
                     json.loads(v)
                 elif c in FREE_TEXT:
                     assert v is None or isinstance(v, str)
@@ -350,3 +378,65 @@ def test_attached_is_published_in_public_shape():
     t = build_v3(FLEET_ODDER, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")
     for r in t["fleet_receiver"]:
         assert r["attached"] is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/_-]*", r["attached"])
+
+
+# Schema 2 (2026-12-08): the station's own report.  Every private field holds an
+# adversarial value; none of it may reach a public row.
+
+B1_OWN = HostReport(
+    "AC0G-B1", "AC0G-B1", (), "v3.96", "blessed", 0, 0, NOW - timedelta(hours=1),
+    NOW - timedelta(hours=1), own_report=True, site_name="AC0G", role="radiod-only",
+    rx_grid="EM38ww",
+    instruments=(
+        {"type": "rx888", "model": "RX888 MkII", "state": "ok", "serial": "10.0.0.7",
+         "detail": {"host": "b1-host.local", "ip": "192.168.1.5", "host_key": "abc"}},
+        {"type": "gpsdo", "model": "LBE-1421", "state": "unlocked", "serial": "ac0g-b1.local",
+         "detail": {"hostname": "b1"}},
+        {"type": "magnetometer", "model": "host.example.com", "state": "ok", "serial": "S3"},
+        {"type": "ts1", "model": "TS-1", "state": "rm -rf /", "serial": "S4"},
+        {"type": "evil.local", "model": "x", "state": "ok"},
+        {"type": "kiwisdr", "model": 7, "state": "absent", "serial": "172.16.0.1"},
+        {"model": "no type", "state": "ok"},
+    ),
+    clients={"hf-timestd": "active", "wspr-recorder": "failed", "x.local": "active",
+             "10.0.0.5": "active", "psk-recorder": "weird"},
+    versions={"sigmond": {"sha": "abcdef012", "pin": "", "want": "abcdef012"},
+              "hf-timestd": {"sha": "111111111", "pin": "", "want": "222222222"},
+              "evil.example.com": {"sha": "1", "want": "2"},
+              "ka9q-radio": {"sha": "333333333", "pin": "333333333", "want": ""},
+              "bad": "not a dict"},
+    actions=({"fix": "ssh root@10.0.0.9", "subjects": ["b1.local"], "count": 1},))
+FLEET_B1 = assemble(MAP, dict(HOSTS, **{"AC0G-B1": B1_OWN}), INFO)
+
+
+def test_own_report_publishes_public_instruments_clients_and_lagging():
+    b1 = row(build_v3(FLEET_B1, BOARD_ROWS, [], NOW, BUILT, "v3.96")["fleet_station"],
+             station="AC0G-B1")
+    assert b1["role"] == "radio host" and b1["seen_through"] is None and b1["feed"] == "drift"
+    assert json.loads(b1["devices"]) == [
+        {"type": "rx888", "model": "RX888 MkII", "state": "ok"},
+        {"type": "gpsdo", "model": "LBE-1421", "state": "unlocked"},
+        {"type": "magnetometer", "model": "", "state": "ok"},
+        {"type": "ts1", "model": "TS-1", "state": "unknown"},
+        {"type": "kiwisdr", "model": "", "state": "absent"}]
+    assert json.loads(b1["clients"]) == {"hf-timestd": "active", "wspr-recorder": "failed"}
+    assert json.loads(b1["lagging"]) == ["hf-timestd"]
+
+
+def test_own_report_with_nothing_lists_empty_not_null():
+    rep = HostReport("AC0G-B9", "AC0G-B9", (), "v3.96", "blessed", 0, 0, NOW, NOW,
+                     own_report=True, role="full")
+    s = row(build_v3(assemble(MAP, dict(HOSTS, **{"AC0G-B9": rep}), INFO), BOARD_ROWS, [], NOW,
+                     BUILT, "v3.96")["fleet_station"], station="AC0G-B9")
+    assert (s["devices"], s["clients"], s["lagging"]) == ("[]", "{}", "[]")
+
+
+def test_own_report_leaks_nothing_private():
+    t = build_v3(FLEET_B1, BOARD_ROWS, LIVE_ALL_KINDS, NOW, BUILT, "v3.96")
+    text = json.dumps(t)
+    assert not re.search(r"\.local", text, re.IGNORECASE) and "host_key" not in text
+    assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", text)
+    for bad in ("example.com", "rm -rf", "serial", "detail", "hostname", "b1-host",
+                "10.0.0.7", "S3", "S4", "pin", "sha", "abcdef012", "ssh root"):
+        assert bad not in text, bad
+    _check_columns(t)

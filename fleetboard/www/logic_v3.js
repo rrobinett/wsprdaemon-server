@@ -218,14 +218,36 @@ const VERDICT_WORD = {ok: "ok", warn: "warning", off: "off the air", grey: "no h
 // A stale board shows no verdict colour: grey for every row.
 function vc(stale, v) { return "v-" + (stale ? "grey" : esc(v)); }
 
-// Capacity, devices, clients and archive stay off the page until a feed fills them (they arrive
-// with station status in Phase 3); feed only ever said "drift", so it is not shown either.
+// Capacity and archive stay off the page until a feed fills them; devices, clients and lagging
+// come from a station's own report (schema 2) and fill the Instruments, Clients and Release
+// cells.  feed only ever said "drift", so it is not shown either.
 const STATION_HEAD = ["Station", "Instruments", "Clients", "Release", "Needs attention", "Last config report"];
 
 // A station has instruments, clients or both (site > station > instruments and clients).
 function reported(s) { return s.feed !== null && s.feed !== undefined; }
 
+// A station's own report (schema 2) lists its instruments: type, model and state only.
+const DEVICE_LABEL = {rx888: "RX888", gpsdo: "GPSDO", magnetometer: "magnetometer", ts1: "TS-1", kiwisdr: "KiwiSDR"};
+
+function deviceText(d) {
+  const label = DEVICE_LABEL[d.type] || String(d.type);
+  const model = typeof d.model === "string" ? d.model : "";
+  let name = label;
+  if (model && model.toLowerCase().startsWith(label.toLowerCase())) name = model;
+  else if (model) name = label + " " + model;
+  // A GPSDO in good order is locked; "unlocked" says the rest.
+  const state = d.type === "gpsdo" && d.state === "ok" ? "locked" : String(d.state || "unknown");
+  return name + " " + state;
+}
+
+function ownList(v) {
+  const x = parseJson(v);
+  return Array.isArray(x) ? x.filter((d) => d && typeof d === "object") : [];
+}
+
 function instrumentsText(e) {
+  const own = ownList(e.station && e.station.devices);
+  if (own.length) return own.map(deviceText).join("; ");
   const names = (e.receivers || []).filter((r) => kindOf(r) === "receiver").map((r) => r.receiver);
   if (names.length) return names.join(", ");
   return reported(e.station) ? "none reported" : NOT_REPORTED;
@@ -241,6 +263,9 @@ function clientsText(e) {
     else away.set(at, (away.get(at) || 0) + 1);
   }
   const parts = [];
+  const mine = parseJson(e.station.clients);
+  const names = mine && typeof mine === "object" && !Array.isArray(mine) ? Object.keys(mine).sort() : [];
+  if (names.length) parts.push(names.map((k) => k + " " + mine[k]).join(", "));
   if (own.length) parts.push(own.length === 1 ? "for its own receiver" : "for its own " + own.length + " receivers");
   for (const [at, n] of [...away.entries()].sort()) parts.push("for " + n + " receiver" + (n === 1 ? "" : "s") + " on " + at);
   if (sending.length) parts.push("sending as " + sending.join(", "));
@@ -256,8 +281,10 @@ function stationRows(e, nowMs, stale) {
   if (!reported(s) && s.seen_through) {
     h += '<td colspan="3" class="empty">seen through ' + esc(s.seen_through) + "; reports nothing itself</td></tr>";
   } else {
+    const lag = parseJson(s.lagging);   // the components behind the release it follows
+    const behind = Array.isArray(lag) && lag.length ? "; behind it: " + esc(lag.map(String).join(", ")) : "";
     h += '<td class="mono">' + (s.release === null || s.release === undefined ? "release " + NOT_REPORTED : esc(s.release)) +
-      ", " + esc(s.version_state) + "</td>" +
+      ", " + esc(s.version_state) + behind + "</td>" +
       '<td class="attn">' + attentionHtml(s) + "</td>" +
       '<td class="mono">' + reportText(s, nowMs) + "</td></tr>";
   }
