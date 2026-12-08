@@ -72,7 +72,7 @@ class ReceiverRef:
 
 @dataclass(frozen=True)
 class HostReport:
-    """The newest drift report of one station (the row's hostname)."""
+    """The newest drift report of one station (its designator, else its hostname)."""
     station: str                # station_key(row)
     reporter_id: str
     receivers: tuple[ReceiverRef, ...]
@@ -84,6 +84,15 @@ class HostReport:
     ingested: datetime          # the server's clock, naive UTC
     faults: tuple = ()          # dicts: kind, subject, detail, fix, key
     counts: dict = field(default_factory=dict, compare=False, hash=False)  # {kind: {severity: n}}
+    # Schema 2 (2026-12-08): the station's own report.  Empty on a schema-1 row.
+    own_report: bool = False    # the row names its station designator
+    site_name: str = ""
+    role: str = ""              # "full" | "radiod-only" | ""
+    following: dict = field(default_factory=dict, compare=False, hash=False)
+    versions: dict = field(default_factory=dict, compare=False, hash=False)
+    instruments: tuple = ()     # dicts: type, model, state, serial, detail (the last two PRIVATE)
+    clients: dict = field(default_factory=dict, compare=False, hash=False)
+    actions: tuple = ()         # dicts: fix, subjects, count
 
 
 def station_key(row: dict) -> str:
@@ -161,12 +170,15 @@ def queries(now: datetime) -> dict[str, str]:
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"ORDER BY reporter_id, ingested_at DESC LIMIT 1 BY reporter_id"
     )
+    # Keyed as station_key() keys: the designator a schema-2 row names, else the hostname.
     out["drift_hosts"] = (
-        f"SELECT hostname, reporter_id, receivers_json, release, baseline, "
-        f"n_fault, n_drift, time, ingested_at, faults_json, counts_json FROM {DRIFT_TABLE} "
+        f"SELECT if(station != '', station, hostname) AS skey, reporter_id, receivers_json, "
+        f"release, baseline, n_fault, n_drift, time, ingested_at, faults_json, counts_json, "
+        f"station, site_name, role, following_json, versions_json, instruments_json, "
+        f"clients_json, actions_json, host_key FROM {DRIFT_TABLE} "
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
-        f"AND hostname != '' "
-        f"ORDER BY hostname, ingested_at DESC LIMIT 1 BY hostname"
+        f"AND (station != '' OR hostname != '') "
+        f"ORDER BY skey, ingested_at DESC LIMIT 1 BY skey"
     )
     out["drift_future"] = (
         f"SELECT reporter_id AS reporter, count() FROM {DRIFT_TABLE} "
@@ -237,17 +249,33 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
                               _json_list(faults), _json_list(reminders),
                               release=rel or None, baseline=base or "")
     hosts: dict[str, HostReport] = {}
+    machine: dict[str, str] = {}    # host_key -> the key of its newest report
     for host, rep, rj, rel, base, n_fault, n_drift, t, ing, *more in results.get("drift_hosts", []):
         if t is None or ing is None:
             continue
         t, ing = _naive_utc(t), _naive_utc(ing)
         if now is not None and (t - now).total_seconds() > DRIFT_FUTURE_S:
             continue
-        key = station_key({"hostname": host})
-        faults, counts = (list(more) + [None, None])[:2]
-        hosts[key] = HostReport(key, rep or "", _receivers(rj), rel or None, base or "",
-                                int(n_fault), int(n_drift), t, ing,
-                                faults=_json_list(faults), counts=_json_dict(counts))
+        (faults, counts, station, site_name, role, following, versions, instruments,
+         clients, actions, host_key) = (list(more) + [None] * 11)[:11]
+        key = station_key({"hostname": host, "station": station or ""})
+        report = HostReport(key, rep or "", _receivers(rj), rel or None, base or "",
+                            int(n_fault), int(n_drift), t, ing,
+                            faults=_json_list(faults), counts=_json_dict(counts),
+                            own_report=bool(station), site_name=site_name or "",
+                            role=role or "", following=_json_dict(following),
+                            versions=_json_dict(versions), instruments=_json_list(instruments),
+                            clients=_json_dict(clients), actions=_json_list(actions))
+        # One machine, one row: a station that moved from its hostname key to its
+        # designator leaves an older report under the hostname; the newer one wins.
+        if host_key:
+            prev = machine.get(host_key)
+            if prev is not None and prev != key:
+                if hosts[prev].ingested >= ing:
+                    continue
+                del hosts[prev]
+            machine[host_key] = key
+        hosts[key] = report
     return Activity(
         drift=drift,
         hosts=hosts,

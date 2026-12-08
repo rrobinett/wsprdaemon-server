@@ -79,7 +79,7 @@ def test_ft8_only():
 def test_every_query_bounded_and_reporter_first():
     for n, s in sources.queries(NOW).items():
         assert "INTERVAL" in s and "2026-11-16 12:00:00" in s, n
-        if n != "drift_hosts":  # keyed by hostname, not reporter
+        if n != "drift_hosts":  # keyed by station, not reporter
             assert " AS reporter" in s, n
 
 
@@ -174,8 +174,66 @@ def test_drift_hosts_skips_row_stamped_in_the_future():
 
 def test_drift_hosts_query_guards_future_and_window():
     q = sources.queries(NOW)["drift_hosts"]
-    assert "LIMIT 1 BY hostname" in q and "INTERVAL 30 DAY" in q and "SECOND" in q \
-        and "hostname != ''" in q
+    assert "LIMIT 1 BY skey" in q and "INTERVAL 30 DAY" in q and "SECOND" in q \
+        and "(station != '' OR hostname != '')" in q
+    # the key: the station designator when the row names one, else the hostname
+    assert "if(station != '', station, hostname) AS skey" in q
+    for c in ("site_name", "role", "following_json", "versions_json", "instruments_json",
+              "clients_json", "actions_json", "host_key"):
+        assert c in q, c
+
+
+V2_TAIL = dict(
+    station="AC0G-B1", site_name="AC0G", role="radiod-only",
+    following_json=json.dumps({"release": "v3.96", "candidate": False}),
+    versions_json=json.dumps({"sigmond": {"sha": "abcdef012", "pin": "", "want": "123456789"}}),
+    instruments_json=json.dumps([{"type": "rx888", "model": "RX888 MkII", "state": "ok",
+                                  "serial": "S1", "detail": {}}, "junk"]),
+    clients_json=json.dumps({"hf-timestd": "active"}),
+    actions_json=json.dumps([{"fix": "smd align --apply", "subjects": ["sigmond"], "count": 1}]),
+    host_key="hk-b1")
+
+
+def _v2_row(key="AC0G-B1", ing=I1, **over):
+    tail = dict(V2_TAIL, **over)
+    return (key, tail["station"], "", "v3.96", "blessed", 0, 1, T1, ing, "[]", "{}",
+            *(tail[k] for k in ("station", "site_name", "role", "following_json",
+                                "versions_json", "instruments_json", "clients_json",
+                                "actions_json", "host_key")))
+
+
+def test_drift_hosts_v2_row_keys_by_station_and_carries_its_report():
+    act = sources.parse({"drift_hosts": [_v2_row()]}, NOW)
+    h = act.hosts["AC0G-B1"]
+    assert h.station == "AC0G-B1" and h.own_report
+    assert (h.site_name, h.role) == ("AC0G", "radiod-only")
+    assert h.following == {"release": "v3.96", "candidate": False}
+    assert h.versions["sigmond"]["want"] == "123456789"
+    assert [i["type"] for i in h.instruments] == ["rx888"]   # a non-object entry drops
+    assert h.clients == {"hf-timestd": "active"}
+    assert h.actions[0]["fix"] == "smd align --apply"
+
+
+def test_drift_hosts_v1_row_is_no_own_report():
+    act = sources.parse({"drift_hosts": [("b4-vm", "AC0G/B4", "", "v3.95", "blessed",
+                                          0, 0, T1, I1)]}, NOW)
+    h = act.hosts["b4-vm"]
+    assert not h.own_report and h.role == "" and h.site_name == ""
+    assert h.instruments == () and h.clients == {} and h.versions == {}
+
+
+def test_drift_hosts_v2_report_supersedes_the_same_machines_v1_report():
+    # A station that upgrades files under its designator; its older hostname-keyed
+    # report from the same machine (same host_key) must not linger as a second row.
+    old = ("b1-host", "", "", "v3.95", "blessed", 0, 0, T1, datetime(2026, 11, 15, 6, 0),
+           "[]", "{}", "", "", "", "", "", "", "", "", "hk-b1")
+    act = sources.parse({"drift_hosts": [old, _v2_row()]}, NOW)
+    assert set(act.hosts) == {"AC0G-B1"}
+    # but a machine without a host_key, or another machine, keeps its own row
+    other = ("b2-host", "", "", "v3.95", "blessed", 0, 0, T1, I1,
+             "[]", "{}", "", "", "", "", "", "", "", "", "")
+    act = sources.parse({"drift_hosts": [other, _v2_row()]}, NOW)
+    assert set(act.hosts) == {"AC0G-B1", "b2-host"}
 
 
 def test_station_key_prefers_station_field():
