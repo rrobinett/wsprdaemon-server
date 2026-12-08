@@ -108,25 +108,31 @@ class TruncatingFileHandler(logging.FileHandler):
             print(f"Error checking log file size: {e}")
 
     def truncate_file(self):
-        """Keep only the newest 75% of the file"""
+        """Keep the newest lines that fit in keep_ratio of max_bytes, as bytes.
+
+        Bytes, not text: one byte that is not UTF-8 (a cut character; wd30 2026-12-08) made every
+        text read raise, so the log grew past its cap unchecked.  The file is rewritten in place,
+        so the handler's open stream keeps appending to it."""
         try:
-            with open(self.baseFilename, 'r', encoding='utf-8') as f:
+            if self.stream is not None:
+                self.stream.flush()
+            with open(self.baseFilename, 'rb') as f:
                 lines = f.readlines()
-
-            keep_count = int(len(lines) * self.keep_ratio)
-            if keep_count < 1:
-                keep_count = 1
-
-            new_lines = lines[-keep_count:]
-
-            with open(self.baseFilename, 'w', encoding='utf-8') as f:
-                f.write(f"[Log truncated - kept newest {self.keep_ratio*100:.0f}% of {len(lines)} lines]\n")
-                f.writelines(new_lines)
-
-            old_size = sum(len(line.encode('utf-8')) for line in lines)
-            new_size = os.path.getsize(self.baseFilename)
-            logging.info(f"Log file truncated from {old_size:,} to {new_size:,} bytes")
-
+            budget = int(self.max_bytes * self.keep_ratio)
+            kept, size = [], 0
+            for line in reversed(lines):
+                if kept and size + len(line) > budget:
+                    break
+                kept.append(line)
+                size += len(line)
+            kept.reverse()
+            head = ("[Log truncated - kept newest %d of %d lines]\n" % (len(kept), len(lines))).encode()
+            old_size = sum(len(line) for line in lines)
+            with open(self.baseFilename, 'r+b') as f:
+                f.write(head)
+                f.writelines(kept)
+                f.truncate()
+            logging.info(f"Log file truncated from {old_size:,} to {os.path.getsize(self.baseFilename):,} bytes")
         except Exception as e:
             print(f"Error truncating log file: {e}")
 
