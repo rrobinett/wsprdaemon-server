@@ -440,3 +440,17 @@ def test_own_report_leaks_nothing_private():
                 "10.0.0.7", "S3", "S4", "pin", "sha", "abcdef012", "ssh root"):
         assert bad not in text, bad
     _check_columns(t)
+
+
+def test_lagging_compares_abbreviated_shas_by_prefix():
+    """SIGMA 2026-12-08: the station sends 9-hex checkouts, its release record 7-hex wants;
+    an exact compare listed all 26 components as lagging."""
+    from fleetboard.board_v3 import _lagging
+
+    class R:
+        own_report = True
+        versions = {"callhash": {"sha": "5e0d24361", "pin": "5e0d24361", "want": "5e0d243"},
+                    "ka9q-radio": {"sha": "abcdef012", "want": "abcdef9"},
+                    "hf-timestd": {"sha": "1234567", "want": "1234567890abcdef"},
+                    "short": {"sha": "12ab", "want": "12abcdef"}}
+    assert json.loads(_lagging(R())) == ["ka9q-radio", "short"]

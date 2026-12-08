@@ -135,9 +135,17 @@ def _lagging(rep) -> str | None:
             continue
         sha, want = v.get("sha"), v.get("want")
         if isinstance(sha, str) and isinstance(want, str) and sha and want \
-                and sha.strip().lower() != want.strip().lower():
+                and not _same_commit(sha, want):
             out.append(name)
     return json.dumps(out)
+
+
+def _same_commit(a: str, b: str) -> bool:
+    """Two commit ids name one commit when the shorter, at least 7 hex, begins the longer:
+    a station sends 9-hex checkouts while its release record holds 7-hex ones (SIGMA 2026-12-08)."""
+    a, b = a.strip().lower(), b.strip().lower()
+    n = min(len(a), len(b))
+    return n >= 7 and a[:n] == b[:n]
 
 
 def _public_name(name: str | None, alias_key: bytes) -> str | None:
