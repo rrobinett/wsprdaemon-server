@@ -230,13 +230,13 @@ def test_v2_row_matches_its_map_station_by_name_ignoring_case():
 def test_v2_row_without_a_named_map_station_attaches_by_its_receivers():
     a = Station(name="N8UR-SIGMOND", grid6="FN20", reporters={"ft8": ("N8UR",)})
     b = Station(name="OTHER", grid6="FN20", reporters={"ft8": ("W1AW",)})
-    row = _v2("SIGMA", ["N8UR"])
-    out = fold(Activity(drift={"SIGMA": row}), [a, b])
+    row = _v2("N8UR-SIGMA", ["N8UR"])
+    out = fold(Activity(drift={"N8UR-SIGMA": row}), [a, b])
     assert out["N8UR-SIGMOND"].drift == row and out["OTHER"].drift is None
     # but a map station named the designator takes it alone
-    c = Station(name="SIGMA", grid6="FN20", reporters={"ft8": ("SIGMA-X",)})
-    out = fold(Activity(drift={"SIGMA": row}), [a, c])
-    assert out["SIGMA"].drift == row and out["N8UR-SIGMOND"].drift is None
+    c = Station(name="N8UR-SIGMA", grid6="FN20", reporters={"ft8": ("N8UR-X",)})
+    out = fold(Activity(drift={"N8UR-SIGMA": row}), [a, c])
+    assert out["N8UR-SIGMA"].drift == row and out["N8UR-SIGMOND"].drift is None
 
 
 def test_parse_reads_a_v2_rows_station_and_receivers():
@@ -245,3 +245,52 @@ def test_parse_reads_a_v2_rows_station_and_receivers():
     r = parse(res).drift["AC0G-B4"]
     assert (r.station, r.receivers) == ("AC0G-B4", ("AC0G/B4",))
     assert "receivers_json" in queries(NOW)["drift_latest"] and "station" in queries(NOW)["drift_latest"]
+
+
+# Security (2026-12-08): any uploader can send a v2 row whose receivers_json claims
+# another station's receivers.  Only a designator of the receivers' own callsign
+# may attach by receivers, and it never displaces the mapped row unless newer.
+
+B4 = Station(name="AC0G-B4", grid6="EN16ov", reporters={"ft8": ("AC0G/B4",)})
+
+
+def _b4_fault_findings(drift):
+    sa = fold(Activity(drift=drift), [B4])["AC0G-B4"]
+    return sa, [(f.check, f.subject) for f in evaluate([B4], {"AC0G-B4": sa}, NOW, {})
+                if f.check != "off_air"]
+
+
+def test_foreign_designator_claiming_b4_receivers_does_not_attach():
+    mapped = _row(age_h=5, faults=[_fault("unit:x.service")])
+    forged = _v2("W1XYZ-1", ["AC0G/B4"], age_h=1)        # newer and clean
+    sa, fs = _b4_fault_findings({"AC0G/B4": mapped, "W1XYZ-1": forged})
+    assert sa.drift == mapped and fs == [("drift_fault", "AC0G-B4 unit:x.service")]
+    # alone, it attaches to nothing
+    assert fold(Activity(drift={"W1XYZ-1": forged}), [B4])["AC0G-B4"].drift is None
+
+
+def test_mixed_receiver_claim_attaches_only_with_every_matched_callsign():
+    s = Station(name="MIX", grid6="EN16ov", reporters={"ft8": ("AC0G/B5", "W1XYZ/9")})
+    row = _v2("AC0G-B9", ["AC0G/B5", "W1XYZ/9"])
+    assert fold(Activity(drift={"AC0G-B9": row}), [s])["MIX"].drift is None
+
+
+def test_same_callsign_designator_attaches_by_receivers():
+    row = _v2("AC0G-B7", ["AC0G/B4"], faults=[_fault("unit:y.service")])
+    sa, fs = _b4_fault_findings({"AC0G-B7": row})
+    assert sa.drift == row and fs == [("drift_fault", "AC0G-B4 unit:y.service")]
+
+
+def test_receiver_matched_row_displaces_the_mapped_row_only_when_newer():
+    mapped = _row(age_h=2, faults=[_fault("unit:x.service")])
+    older = _v2("AC0G-B7", ["AC0G/B4"], age_h=5)
+    assert fold(Activity(drift={"AC0G/B4": mapped, "AC0G-B7": older}), [B4])["AC0G-B4"].drift == mapped
+    newer = _v2("AC0G-B7", ["AC0G/B4"], age_h=1)
+    assert fold(Activity(drift={"AC0G/B4": mapped, "AC0G-B7": newer}), [B4])["AC0G-B4"].drift == newer
+
+
+def test_receiver_matched_row_of_another_callsign_never_displaces_the_mapped_row():
+    s = Station(name="SHARED", grid6="EN16ov", reporters={"ft8": ("W1XYZ/9", "AC0G/B4")})
+    mapped = _row(age_h=5, faults=[_fault("unit:x.service")])
+    newer = _v2("AC0G-B7", ["AC0G/B4"], age_h=1)
+    assert fold(Activity(drift={"W1XYZ/9": mapped, "AC0G-B7": newer}), [s])["SHARED"].drift == mapped

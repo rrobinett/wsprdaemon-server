@@ -8,6 +8,7 @@ checks judge a station, not a spelling.  A reporter in no station is ignored.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -102,6 +103,11 @@ def load_map(rows: list[dict]) -> list[Station]:
     return out
 
 
+def _call(name: str) -> str:
+    """The callsign part of a reporter id or designator: before any -, / or =, upper-cased."""
+    return re.split(r"[-/=]", name, maxsplit=1)[0].upper()
+
+
 def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivity]:
     result = {}
     # A schema-2 row names its station designator (AC0G-B4), not the reporter
@@ -132,12 +138,28 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
         # A drift row names the station's own reporter id.  Only the mapped
         # reporter ids count (aliases included), never the display name.
         names = set().union(*(set(v) for v in st.reporters.values()))
-        rows = [activity.drift[n] for n in names if n in activity.drift]
+        mapped = [(n, activity.drift[n]) for n in names if n in activity.drift]
+        by_rx = []
         for r in designated:
             key = r.station.lower()
-            if key == st.name.lower() or (key not in map_names and names & set(r.receivers)):
-                rows.append(r)
-        if rows:
-            sa.drift = max(rows, key=lambda r: r.ingested or r.time)
+            if key == st.name.lower():
+                mapped.append((r.station, r))
+                continue
+            # Any uploader may claim any receiver in its receivers_json; ingest has
+            # checked only its designator against its upload site.  So a row
+            # attaches by receivers only when its designator shares the callsign
+            # of every receiver it is matched by.
+            hit = names & set(r.receivers)
+            if key not in map_names and hit and all(_call(n) == _call(r.station) for n in hit):
+                by_rx.append(r)
+        newest = lambda r: r.ingested or r.time  # noqa: E731
+        best = max(mapped, key=lambda p: newest(p[1])) if mapped else None
+        for r in by_rx:
+            # A receiver-matched row displaces the mapped one only when it shares
+            # the mapped row's callsign and is newer.
+            if best is None or (_call(best[0]) == _call(r.station) and newest(r) > newest(best[1])):
+                best = (r.station, r)
+        if best is not None:
+            sa.drift = best[1]
         result[st.name] = sa
     return result
