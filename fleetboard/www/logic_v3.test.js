@@ -88,7 +88,7 @@ test("renderSite: escaped, no .local, no empty capacity columns", () => {
   assert.ok(h.includes("<th>Instruments</th>") && h.includes("<th>Clients</th>") && !h.includes("<th>Role</th>"));
   assert.ok(!h.includes("Config faults / drift"));
   assert.ok(h.includes("AC0G EM38"));
-  assert.ok(h.includes("operator: Michael"));
+  assert.ok(!/operator|Michael/.test(h), "no operator name on the public page");
   assert.ok(h.includes("B2 &lt;b&gt;box&lt;/b&gt;"));
   assert.ok(!h.includes("<b>box"));
   assert.ok(h.includes("seen through AC0G-B2; reports nothing itself"));
@@ -97,9 +97,10 @@ test("renderSite: escaped, no .local, no empty capacity columns", () => {
   assert.ok(h.includes("drift_fault"));
 });
 
-test("renderSite: an unnamed operator", () => {
+test("renderSite and renderGrid never mention an operator", () => {
   const g = L.groupBySite(sites, stations, receivers, alarms)[1];
-  assert.ok(L.renderSite(g, NOW).includes("operator not named"));
+  assert.ok(!/operator/.test(L.renderSite(g, NOW)));
+  assert.ok(!/operator|Michael/.test(L.renderGrid(sites, false, stations)));
 });
 
 test("esc covers the five characters", () => {

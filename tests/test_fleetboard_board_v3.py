@@ -132,10 +132,12 @@ def test_stale_report():
     assert row(t["fleet_station"], station="AC0G-ND")["stale"] == 1
 
 
-def test_site_worst_and_operator():
+def test_site_worst_and_no_operator():
+    # The board is public: an operator's name never leaves wd30 on it (Michael 12-08: names go on the RAC board).
     t = build_v3(FLEET, BOARD_ROWS_B1A_OFF, [], NOW, BUILT, None)
     s = row(t["fleet_site"], callsign="AC0G", grid4="EM38")
-    assert s["worst"] == "off" and s["rank"] == 0 and s["operator_name"] == "Michael Hauan"
+    assert s["worst"] == "off" and s["rank"] == 0 and "operator_name" not in s
+    assert "operator_name" not in dict(SCHEMAS_V3["fleet_site"])
 
 
 ODD_HOSTS = dict(HOSTS, **{
@@ -167,7 +169,7 @@ RULES = {
     "capacity": None, "devices": None, "clients": None, "archive": None,
 }
 JSON_COLS = ("numbers", "sources", "spots_vs_usual", "actions")
-FREE_TEXT = ("display_name", "operator_name", "subject")  # ops-kept or passed through _public_alarm
+FREE_TEXT = ("display_name", "subject")  # ops-kept or passed through _public_alarm
 
 
 def _check_columns(t):
@@ -216,7 +218,7 @@ def test_station_supplied_strings_are_shape_checked():
     assert row(t["fleet_station"], station="X2")["grid4"] == ""
     assert row(t["fleet_station"], station="X3")["baseline"] is None
     assert row(t["fleet_station"], station="X3")["release"] == "v3.96"
-    assert row(t["fleet_site"], callsign="AC0G", grid4="EM38")["operator_name"] == "Michael Hauan"
+    assert "Michael Hauan" not in repr(t)
     # A map station with no grid takes the report's; a non-grid one publishes "" and picks no site.
     assert row(t["fleet_receiver"], receiver="NG-1")["grid6"] == ""
     assert row(t["fleet_station"], station="X4")["grid4"] == ""

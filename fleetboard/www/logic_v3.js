@@ -285,8 +285,7 @@ function receiverRows(r, stale, of, nowMs, under) {
 function renderSite(g, nowMs, stale) {
   const site = g.site;
   const head = site
-    ? "<h2>" + siteText(site.callsign, site.grid4) + '</h2><div class="meta">' +
-      (site.operator_name ? "operator: " + esc(site.operator_name) : "operator not named") + "</div>"
+    ? "<h2>" + siteText(site.callsign, site.grid4) + "</h2>"
     : '<h2>Not placed under a site</h2><div class="meta">These rows match no site on the board.</div>';
   const orphanRx = g.orphanReceivers || [];
   const body = !g.stations.length && !orphanRx.length ? '<p class="empty">no stations reported</p>'
@@ -313,8 +312,7 @@ function renderGrid(sites, stale, stations) {
   const placed = new Set((sites || []).map((x) => x.callsign + " " + x.grid4));
   const lost = (stations || []).filter((x) => !placed.has(x.callsign + " " + x.grid4));
   let h = (sites || []).length ? gridGroups(sites).map((g) => "<section><h2>" + gridText(g.grid4) + "</h2>" +
-    g.sites.map((s) => '<div class="row ' + vc(stale, s.worst) + '">' + siteText(s.callsign, s.grid4) + " &mdash; " +
-      (s.operator_name ? esc(s.operator_name) : "operator not named") + ", " + esc(s.n_stations) + " station" +
+    g.sites.map((s) => '<div class="row ' + vc(stale, s.worst) + '">' + siteText(s.callsign, s.grid4) + " &mdash; " + esc(s.n_stations) + " station" +
       (Number(s.n_stations) === 1 ? "" : "s") + "</div>").join("") + "</section>").join("")
     : '<p class="empty">no sites reported</p>';
   if (lost.length) h += "<section><h2>Not placed under a site</h2>" +

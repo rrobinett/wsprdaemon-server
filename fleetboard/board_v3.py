@@ -34,7 +34,7 @@ from .checks import DRIFT_STALE_S, INGEST_STATION
 from .release import version_state
 
 SCHEMAS_V3 = {
-    "fleet_site": [("callsign", "String"), ("grid4", "String"), ("operator_name", "Nullable(String)"),
+    "fleet_site": [("callsign", "String"), ("grid4", "String"),
                    ("n_stations", "UInt16"), ("worst", "String"), ("rank", "UInt16"), ("built_at_utc", "Float64")],
     "fleet_station": [("station", "String"), ("display_name", "Nullable(String)"), ("callsign", "String"),
                       ("grid4", "String"), ("role", "String"), ("feed", "Nullable(String)"),
@@ -257,8 +257,8 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
     xrows = []
     for (call, grid4), keys in fleet.sites.items():
         mine = [by_station[k] for k in keys]
+        # No operator name: the board is public (Michael 2026-12-08); names belong on the RAC board.
         xrows.append({"callsign": call, "grid4": grid4,
-                      "operator_name": fleet.operators.get((call, grid4)),
                       "n_stations": len(keys), "worst": _worst(r["worst"] for r in mine),
                       "n_open": sum(r["n_open"] for r in mine),
                       "n_acked": sum(r["n_acked"] for r in mine),
