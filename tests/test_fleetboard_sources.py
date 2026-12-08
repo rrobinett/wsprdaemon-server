@@ -262,3 +262,26 @@ def test_drift_hosts_bad_counts_read_as_none():
         act = sources.parse({"drift_hosts": [("A", "A", "", "v3.96", "blessed", 0, 0, T1, I1,
                                               "[]", bad)]}, NOW)
         assert act.hosts["A"].counts == {}
+
+
+def _v1_row(host, host_key, ing=I1):
+    return (host, "", "", "v3.95", "blessed", 0, 0, T1, ing,
+            "[]", "{}", "", "", "", "", "", "", "", "", host_key)
+
+
+def test_cloned_machine_id_never_hides_a_station(capsys):
+    # Two machines cloned from one image share /etc/machine-id, so one host_key.
+    act = sources.parse({"drift_hosts": [_v1_row("b2-host", "hk"), _v1_row("b3-host", "hk")]}, NOW)
+    assert set(act.hosts) == {"b2-host", "b3-host"}
+    act = sources.parse({"drift_hosts": [_v2_row("AC0G-B1", host_key="hk"),
+                                         _v2_row("AC0G-B3", station="AC0G-B3", host_key="hk")]}, NOW)
+    assert set(act.hosts) == {"AC0G-B1", "AC0G-B3"}
+    assert capsys.readouterr().err == ""
+
+
+def test_v1_to_v2_collapse_is_logged(capsys):
+    old = _v1_row("b1-host", "hk-b1", ing=datetime(2026, 11, 15, 6, 0))
+    act = sources.parse({"drift_hosts": [_v2_row(), old]}, NOW)
+    assert set(act.hosts) == {"AC0G-B1"}
+    err = capsys.readouterr().err
+    assert "b1-host" in err and "AC0G-B1" in err

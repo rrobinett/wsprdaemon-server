@@ -258,7 +258,7 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
                               station=station or "",
                               receivers=tuple(r.reporter_id for r in _receivers(rj)))
     hosts: dict[str, HostReport] = {}
-    machine: dict[str, str] = {}    # host_key -> the key of its newest report
+    machine: dict[str, list[str]] = {}    # host_key -> the keys of its reports
     for host, rep, rj, rel, base, n_fault, n_drift, t, ing, *more in results.get("drift_hosts", []):
         if t is None or ing is None:
             continue
@@ -277,15 +277,22 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
                             following=_json_dict(following),
                             versions=_json_dict(versions), instruments=_json_list(instruments),
                             clients=_json_dict(clients), actions=_json_list(actions))
-        # One machine, one row: a station that moved from its hostname key to its
-        # designator leaves an older report under the hostname; the newer one wins.
+        # A station that moved from its hostname key (schema 1) to its designator
+        # (schema 2) leaves an older report under the hostname; the newer one wins.
+        # Only that transition collapses: two machines cloned from one image share
+        # a host_key, and two reports of one schema never hide each other.
         if host_key:
-            prev = machine.get(host_key)
-            if prev is not None and prev != key:
-                if hosts[prev].ingested >= ing:
+            other = next((k for k in machine.get(host_key, ())
+                          if k != key and k in hosts
+                          and hosts[k].own_report != report.own_report), None)
+            if other is not None:
+                keep, drop = (other, key) if hosts[other].ingested >= ing else (key, other)
+                print("sources: one machine (host_key) filed under %s and %s; showing %s"
+                      % (drop, keep, keep), file=sys.stderr, flush=True)
+                if keep == other:
                     continue
-                del hosts[prev]
-            machine[host_key] = key
+                del hosts[other]
+            machine.setdefault(host_key, []).append(key)
         hosts[key] = report
     return Activity(
         drift=drift,
