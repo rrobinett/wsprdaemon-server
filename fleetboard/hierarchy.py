@@ -105,16 +105,26 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
                 return None
         return None if m.lower() == key.lower() else m
 
-    # Rule 1-2: each map receiver, and the report that serves it.
+    def radiod_only(rep: HostReport | None) -> bool:
+        """A schema-2 report that says the station runs radiod and no clients."""
+        return rep is not None and rep.own_report and rep.role == "radiod-only"
+
+    # Rule 1-2: each map receiver, and the report that serves it.  A radio host
+    # serves no clients, so its report ranks below every other that lists the
+    # receiver; and a radio host's own report listing a receiver names it as
+    # that receiver's radio host.
     receivers: dict[str, ReceiverNode] = {}
     for s in stations:
         ids = _reporter_ids(s)
         best = None   # (rank, key, ref)
+        radio_listers = []
         for key, rep in hosts.items():
             ref = next((r for r in rep.receivers if r.reporter_id in ids), None)
             if ref is None:
                 continue
-            rank = (host_for(ref, key) is not None, rep.ingested)
+            if radiod_only(rep):
+                radio_listers.append(key)
+            rank = (not radiod_only(rep), host_for(ref, key) is not None, rep.ingested)
             if best is None or rank > best[0]:
                 best = (rank, key, ref)
         if best is None:
@@ -122,8 +132,9 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
             receivers[s.name] = ReceiverNode(s.name, ids, s.grid6, s.name, None)
         else:
             _, key, ref = best
+            rh = host_for(ref, key) or next((k for k in sorted(radio_listers) if k != key), None)
             receivers[s.name] = ReceiverNode(s.name, ids, s.grid6 or ref.grid6, key,
-                                             host_for(ref, key), listed=True)
+                                             rh, listed=True)
 
     # Every report, every rule-3 receiver and every radio host is a station.
     keys = set(hosts) | {r.station for r in receivers.values()} \
@@ -137,7 +148,10 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
     def own_site(k: str) -> tuple[str, str]:
         rep = hosts.get(k)
         mine = serves[k] + hosted[k]
-        if k in info.site_name:
+        if rep is not None and rep.own_report and rep.site_name:
+            # The station names its own site: operator truth, above the hand-kept table.
+            call = rep.site_name
+        elif k in info.site_name:
             # Hand-kept: the site's own name governs (KPH, whatever the reporters carry).
             call = info.site_name[k]
         elif rep is not None:
@@ -147,17 +161,21 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
             call = callsign_of(first[0]) if first else k
         else:
             call = k
-        return call, _grid4(receivers[n].grid6 for n in mine)
+        grid = _grid4(receivers[n].grid6 for n in mine)
+        if not grid and rep is not None and rep.own_report:
+            grid = _grid4([rep.rx_grid])
+        return call, grid
 
     nodes: dict[str, StationNode] = {}
     for k in sorted(keys):
         rep = hosts.get(k)
-        if hosted[k]:
+        if hosted[k] or radiod_only(rep):
             role = "radio host"
         elif serves[k] and all(receivers[n].radio_host for n in serves[k]):
             role = "transporter"
         else:
             role = "station"
+        # A station that reports for itself is never "seen through" another.
         inferred = rep is None and k in seen
         # Rule 6: an inferred radio host takes its transporter's site.
         site = own_site(seen[k]) if inferred else own_site(k)

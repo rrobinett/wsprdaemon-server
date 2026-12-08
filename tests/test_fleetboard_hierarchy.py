@@ -275,3 +275,62 @@ def test_hand_kept_site_name_governs():
     f = assemble(m, {}, Info({}, {}, {}, {"KPH1": "KPH", "KPH2": "KPH"}))
     assert list(f.sites) == [("KPH", "CM88")]
     assert f.sites[("KPH", "CM88")] == ["KPH1", "KPH2"]
+
+
+# Schema 2 (2026-12-08): a station reports for itself, with its role and site.
+
+def host_v2(station, role, receivers=(), site_name="", rx_grid="", ingested=T):
+    return HostReport(station, station, tuple(receivers), "v3.96", "blessed", 0, 0,
+                      ingested, ingested, own_report=True, role=role, site_name=site_name,
+                      rx_grid=rx_grid)
+
+
+def test_b1_reports_for_itself_and_is_seen_through_nobody():
+    hosts = dict(HOSTS, **{"AC0G-B1": host_v2("AC0G-B1", "radiod-only", site_name="AC0G",
+                                               rx_grid="EM38ww")})
+    f = assemble(MAP, hosts, INFO_B1)
+    b1 = f.stations["AC0G-B1"]
+    assert b1.role == "radio host" and b1.report is hosts["AC0G-B1"] and b1.seen_through is None
+    assert b1.site == ("AC0G", "EM38")
+    assert f.receivers["AC0G-B1A"].station == "AC0G-B2"
+    assert f.stations["AC0G-B2"].role == "transporter"
+
+
+def test_radiod_only_role_comes_from_the_report_without_a_mapping():
+    # No hand-kept radiod mapping: B1's own report still makes it a radio host,
+    # on its own row, gridded from its rx_grid.
+    hosts = dict(HOSTS, **{"AC0G-B1": host_v2("AC0G-B1", "radiod-only", site_name="AC0G",
+                                               rx_grid="EM38ww")})
+    f = assemble(MAP, hosts, Info({}, {}, {}))
+    b1 = f.stations["AC0G-B1"]
+    assert b1.role == "radio host" and b1.seen_through is None and b1.receivers == []
+    assert b1.site == ("AC0G", "EM38") and "AC0G-B1" in f.sites[("AC0G", "EM38")]
+
+
+def test_radiod_only_report_listing_a_receiver_names_its_radio_host():
+    later = datetime(2026, 12, 3, 13, 0)
+    hosts = dict(HOSTS, **{"AC0G-B1": host_v2(
+        "AC0G-B1", "radiod-only", [rx("AC0G/B1A", "ac0g-b1-a-status.local", "EM38ww")],
+        site_name="AC0G", ingested=later)})
+    f = assemble(MAP, hosts, Info({}, {}, {}))
+    # a radio host serves no clients: the transporter keeps the receiver even
+    # though the radio host's report is newer, and the radio host is named
+    assert f.receivers["AC0G-B1A"].station == "AC0G-B2"
+    assert f.receivers["AC0G-B1A"].radio_host == "AC0G-B1"
+    assert f.stations["AC0G-B1"].role == "radio host"
+
+
+def test_site_name_from_the_report_wins():
+    hosts = {"W6XYZ-1": host_v2("W6XYZ-1", "full", [rx("W2NAF", "", "FN21ei")], site_name="KPH")}
+    f = assemble(MAP, hosts, Info({}, {}, {}, {"W6XYZ-1": "HANDKEPT"}))
+    assert f.stations["W6XYZ-1"].site == ("KPH", "FN21")
+    # an empty site_name falls back to the old inference (hand-kept, then callsign)
+    hosts = {"W6XYZ-1": host_v2("W6XYZ-1", "full", [rx("W2NAF", "", "FN21ei")])}
+    assert assemble(MAP, hosts, Info({}, {}, {}, {"W6XYZ-1": "HANDKEPT"})).stations["W6XYZ-1"].site \
+        == ("HANDKEPT", "FN21")
+    assert assemble(MAP, hosts, Info({}, {}, {})).stations["W6XYZ-1"].site == ("W6XYZ", "FN21")
+
+
+def test_full_role_with_no_receivers_is_a_station():
+    f = assemble(MAP, dict(HOSTS, **{"AC0G-B9": host_v2("AC0G-B9", "full")}), INFO_B1)
+    assert f.stations["AC0G-B9"].role == "station"

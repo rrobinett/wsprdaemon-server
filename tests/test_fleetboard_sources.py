@@ -179,7 +179,7 @@ def test_drift_hosts_query_guards_future_and_window():
     # the key: the station designator when the row names one, else the hostname
     assert "if(station != '', station, hostname) AS skey" in q
     for c in ("site_name", "role", "following_json", "versions_json", "instruments_json",
-              "clients_json", "actions_json", "host_key"):
+              "clients_json", "actions_json", "host_key", "rx_grid"):
         assert c in q, c
 
 
@@ -191,7 +191,7 @@ V2_TAIL = dict(
                                   "serial": "S1", "detail": {}}, "junk"]),
     clients_json=json.dumps({"hf-timestd": "active"}),
     actions_json=json.dumps([{"fix": "smd align --apply", "subjects": ["sigmond"], "count": 1}]),
-    host_key="hk-b1")
+    host_key="hk-b1", rx_grid="EM38ww")
 
 
 def _v2_row(key="AC0G-B1", ing=I1, **over):
@@ -199,14 +199,14 @@ def _v2_row(key="AC0G-B1", ing=I1, **over):
     return (key, tail["station"], "", "v3.96", "blessed", 0, 1, T1, ing, "[]", "{}",
             *(tail[k] for k in ("station", "site_name", "role", "following_json",
                                 "versions_json", "instruments_json", "clients_json",
-                                "actions_json", "host_key")))
+                                "actions_json", "host_key", "rx_grid")))
 
 
 def test_drift_hosts_v2_row_keys_by_station_and_carries_its_report():
     act = sources.parse({"drift_hosts": [_v2_row()]}, NOW)
     h = act.hosts["AC0G-B1"]
     assert h.station == "AC0G-B1" and h.own_report
-    assert (h.site_name, h.role) == ("AC0G", "radiod-only")
+    assert (h.site_name, h.role, h.rx_grid) == ("AC0G", "radiod-only", "EM38ww")
     assert h.following == {"release": "v3.96", "candidate": False}
     assert h.versions["sigmond"]["want"] == "123456789"
     assert [i["type"] for i in h.instruments] == ["rx888"]   # a non-object entry drops
