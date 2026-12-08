@@ -104,6 +104,11 @@ def load_map(rows: list[dict]) -> list[Station]:
 
 def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivity]:
     result = {}
+    # A schema-2 row names its station designator (AC0G-B4), not the reporter
+    # call the map holds (AC0G/B4).  It belongs to the map station of that name,
+    # ignoring case; failing one, to the map stations of the receivers it lists.
+    map_names = {st.name.lower() for st in stations}
+    designated = [r for r in activity.drift.values() if r.station]
     for st in stations:
         sa = StationActivity()
         for source in SOURCES:
@@ -128,6 +133,10 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
         # reporter ids count (aliases included), never the display name.
         names = set().union(*(set(v) for v in st.reporters.values()))
         rows = [activity.drift[n] for n in names if n in activity.drift]
+        for r in designated:
+            key = r.station.lower()
+            if key == st.name.lower() or (key not in map_names and names & set(r.receivers)):
+                rows.append(r)
         if rows:
             sa.drift = max(rows, key=lambda r: r.ingested or r.time)
         result[st.name] = sa

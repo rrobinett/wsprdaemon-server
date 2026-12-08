@@ -200,3 +200,48 @@ def test_future_stamped_row_neither_wins_nor_keeps_fresh():
 def test_row_under_display_name_not_in_reporters_is_not_folded():
     st = Station(name="AC0G-B4", grid6="", reporters={"ft8": ("AC0G/B4",)})
     assert fold(Activity(drift={"AC0G-B4": _row()}), [st])["AC0G-B4"].drift is None
+
+
+# Schema 2 (2026-12-08): a row's reporter_id is the station designator (AC0G-B4),
+# not the old reporter call (AC0G/B4).  An upgraded station keeps its drift alarms.
+
+def _v2(station, receivers=(), age_h=1, faults=()):
+    t = NOW - timedelta(hours=age_h)
+    return DriftRow(t, t, len(faults), 0, tuple(faults), (), station=station,
+                    receivers=tuple(receivers))
+
+
+def test_b4_moving_v1_to_v2_keeps_its_drift_alarms():
+    st = Station(name="AC0G-B4", grid6="EN16ov", reporters={"ft8": ("AC0G/B4",)})
+    old = _row(age_h=20)
+    new = _v2("AC0G-B4", ["AC0G/B4"], faults=[_fault("unit:x.service")])
+    sa = fold(Activity(drift={"AC0G/B4": old, "AC0G-B4": new}), [st])["AC0G-B4"]
+    assert sa.drift == new
+    fs = [f for f in evaluate([st], {"AC0G-B4": sa}, NOW, {}) if f.check != "off_air"]
+    assert [(f.check, f.subject) for f in fs] == [("drift_fault", "AC0G-B4 unit:x.service")]
+
+
+def test_v2_row_matches_its_map_station_by_name_ignoring_case():
+    st = Station(name="sigma", grid6="EN16ov", reporters={"ft8": ("N8UR",)})
+    row = _v2("SIGMA")
+    assert fold(Activity(drift={"SIGMA": row}), [st])["sigma"].drift == row
+
+
+def test_v2_row_without_a_named_map_station_attaches_by_its_receivers():
+    a = Station(name="N8UR-SIGMOND", grid6="FN20", reporters={"ft8": ("N8UR",)})
+    b = Station(name="OTHER", grid6="FN20", reporters={"ft8": ("W1AW",)})
+    row = _v2("SIGMA", ["N8UR"])
+    out = fold(Activity(drift={"SIGMA": row}), [a, b])
+    assert out["N8UR-SIGMOND"].drift == row and out["OTHER"].drift is None
+    # but a map station named the designator takes it alone
+    c = Station(name="SIGMA", grid6="FN20", reporters={"ft8": ("SIGMA-X",)})
+    out = fold(Activity(drift={"SIGMA": row}), [a, c])
+    assert out["SIGMA"].drift == row and out["N8UR-SIGMOND"].drift is None
+
+
+def test_parse_reads_a_v2_rows_station_and_receivers():
+    rj = json.dumps([{"reporter_id": "AC0G/B4"}, {"grid6": "x"}])
+    res = {"drift_latest": [("AC0G-B4", NOW, NOW, 0, 0, "[]", "[]", "v3.96", "blessed", rj, "AC0G-B4")]}
+    r = parse(res).drift["AC0G-B4"]
+    assert (r.station, r.receivers) == ("AC0G-B4", ("AC0G/B4",))
+    assert "receivers_json" in queries(NOW)["drift_latest"] and "station" in queries(NOW)["drift_latest"]
