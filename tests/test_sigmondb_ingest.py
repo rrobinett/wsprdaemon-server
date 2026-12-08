@@ -289,3 +289,22 @@ def test_dwell_empty_reporter_files_under_sender():
     t = chirp_row("scout_dwell", DWELL, received_at=RA, fallback_reporter="AC0G/B4")
     assert t[idx("reporter_id", "scout_dwell")] == "AC0G/B4"
     assert len(t) == len(ddl.COLUMNS["scout_dwell"])
+
+
+def test_v2_station_must_equal_reporter_id(tmp_path):
+    # reporter_id is checked against the upload site; station must equal it, so the
+    # board may trust station.  rx_call, when set, must equal it too.
+    for bad in (dict(DRIFT_V2, station="AC0G-B4"), dict(DRIFT_V2, station=""),
+                dict(DRIFT_V2, rx_call="AC0G-B4"), dict(DRIFT_V2, station=None)):
+        with pytest.raises(ValueError):
+            chirp_row("station_drift", bad, received_at=RA, fallback_reporter="AC0G-B1")
+    ok = dict(DRIFT_V2, station="ac0g-b1", rx_call="")
+    assert chirp_row("station_drift", ok, received_at=RA, fallback_reporter="AC0G-B1")
+    # an empty reporter_id takes the site, and station must match that
+    assert chirp_row("station_drift", dict(DRIFT_V2, reporter_id=""), received_at=RA,
+                     fallback_reporter="AC0G-B1")
+    with pytest.raises(ValueError):
+        chirp_row("station_drift", dict(DRIFT_V2, reporter_id="", station="AC0G-B4"), received_at=RA,
+                  fallback_reporter="W1XYZ-1")
+    # schema 1 carries no station and is unaffected
+    assert chirp_row("station_drift", DRIFT, received_at=RA, fallback_reporter="AC0G/B4")

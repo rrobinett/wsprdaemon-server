@@ -106,6 +106,14 @@ def chirp_row(table, row, *, received_at, fallback_reporter, warned=None):
             _callsign(row["reporter_id"]) != _callsign(fallback_reporter)):
         raise ValueError("reporter_id %s does not match the upload site %s"
                          % (row["reporter_id"], fallback_reporter))
+    if table == "station_drift" and row.get("schema_version") == 2:
+        # reporter_id is verified against the upload site above; station must equal
+        # it (ignoring case), so the board can trust station as server-verified.
+        rid, station, rx_call = row["reporter_id"], row.get("station"), row.get("rx_call")
+        if not isinstance(station, str) or station.upper() != rid.upper():
+            raise ValueError("station %r is not the reporter_id %s" % (station, rid))
+        if rx_call and (not isinstance(rx_call, str) or rx_call.upper() != rid.upper()):
+            raise ValueError("rx_call %r is not the reporter_id %s" % (rx_call, rid))
     out = []
     for c, typ in ddl.COLUMN_TYPES[table].items():
         v = row.get(c)

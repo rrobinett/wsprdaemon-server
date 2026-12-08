@@ -208,7 +208,7 @@ def test_row_under_display_name_not_in_reporters_is_not_folded():
 def _v2(station, receivers=(), age_h=1, faults=()):
     t = NOW - timedelta(hours=age_h)
     return DriftRow(t, t, len(faults), 0, tuple(faults), (), station=station,
-                    receivers=tuple(receivers))
+                    receivers=tuple(receivers), sender=station)
 
 
 def test_b4_moving_v1_to_v2_keeps_its_drift_alarms():
@@ -294,3 +294,23 @@ def test_receiver_matched_row_of_another_callsign_never_displaces_the_mapped_row
     mapped = _row(age_h=5, faults=[_fault("unit:x.service")])
     newer = _v2("AC0G-B7", ["AC0G/B4"], age_h=1)
     assert fold(Activity(drift={"W1XYZ/9": mapped, "AC0G-B7": newer}), [s])["SHARED"].drift == mapped
+
+
+def test_station_whose_sender_has_another_callsign_never_attaches():
+    # Defense in depth: a row filed from W1XYZ-1's site naming station AC0G-B4.
+    mapped = _row(age_h=5, faults=[_fault("unit:x.service")])
+    forged = DriftRow(NOW, NOW, 0, 0, (), (), station="AC0G-B4", receivers=("AC0G/B4",),
+                      sender="W1XYZ-1")
+    sa, fs = _b4_fault_findings({"AC0G/B4": mapped, "W1XYZ-1": forged})
+    assert sa.drift == mapped and fs == [("drift_fault", "AC0G-B4 unit:x.service")]
+    forged7 = DriftRow(NOW, NOW, 0, 0, (), (), station="AC0G-B7", receivers=("AC0G/B4",),
+                       sender="W1XYZ-1")
+    assert fold(Activity(drift={"W1XYZ-1": forged7}), [B4])["AC0G-B4"].drift is None
+    assert fold(Activity(drift={"W1XYZ-1": forged}), [B4])["AC0G-B4"].drift is None
+
+
+def test_drift_latest_reads_sender():
+    assert "sender" in queries(NOW)["drift_latest"]
+    res = {"drift_latest": [("AC0G-B4", NOW, NOW, 0, 0, "[]", "[]", "v3.96", "blessed", "[]",
+                             "AC0G-B4", "AC0G-B4")]}
+    assert parse(res).drift["AC0G-B4"].sender == "AC0G-B4"

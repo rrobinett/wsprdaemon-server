@@ -65,6 +65,7 @@ class DriftRow:
     # receivers it lists; a schema-1 row leaves both empty.
     station: str = ""
     receivers: tuple = ()
+    sender: str = ""            # the upload site ingest filed the row under (server-set)
 
 
 @dataclass(frozen=True)
@@ -172,7 +173,7 @@ def queries(now: datetime) -> dict[str, str]:
     # Latest by the server's ingested_at, never the station's own `time`.
     out["drift_latest"] = (
         f"SELECT reporter_id AS reporter, time, ingested_at, n_fault, n_drift, "
-        f"faults_json, reminders_json, release, baseline, receivers_json, station "
+        f"faults_json, reminders_json, release, baseline, receivers_json, station, sender "
         f"FROM {DRIFT_TABLE} "
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"ORDER BY reporter_id, ingested_at DESC LIMIT 1 BY reporter_id"
@@ -251,11 +252,11 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         t, ing = _naive_utc(t), _naive_utc(ing)
         if now is not None and (t - now).total_seconds() > DRIFT_FUTURE_S:
             continue
-        rel, base, rj, station = (list(ver) + [None] * 4)[:4]
+        rel, base, rj, station, sender = (list(ver) + [None] * 5)[:5]
         drift[rep] = DriftRow(t, ing, int(n_fault), int(n_drift),
                               _json_list(faults), _json_list(reminders),
                               release=rel or None, baseline=base or "",
-                              station=station or "",
+                              station=station or "", sender=sender or "",
                               receivers=tuple(r.reporter_id for r in _receivers(rj)))
     hosts: dict[str, HostReport] = {}
     machine: dict[str, list[str]] = {}    # host_key -> the keys of its reports

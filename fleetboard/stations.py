@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
+from sigmondb.ingest import _callsign
+
 from .sources import SOURCES, Activity, DriftRow
 
 MAP_KEYS = ("name", "grid6", "source", "reporter", "is_alias", "expect_add", "expect_drop")
@@ -114,7 +116,11 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
     # call the map holds (AC0G/B4).  It belongs to the map station of that name,
     # ignoring case; failing one, to the map stations of the receivers it lists.
     map_names = {st.name.lower() for st in stations}
-    designated = [r for r in activity.drift.values() if r.station]
+    # Ingest refuses a schema-2 row whose station differs from its reporter_id,
+    # and the reporter_id from its upload site; as a second guard, a row counts
+    # only when its station has the callsign of the site that sent it.
+    designated = [r for r in activity.drift.values()
+                  if r.station and r.sender and _callsign(r.station) == _callsign(r.sender)]
     for st in stations:
         sa = StationActivity()
         for source in SOURCES:
@@ -145,10 +151,10 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
             if key == st.name.lower():
                 mapped.append((r.station, r))
                 continue
-            # Any uploader may claim any receiver in its receivers_json; ingest has
-            # checked only its designator against its upload site.  So a row
-            # attaches by receivers only when its designator shares the callsign
-            # of every receiver it is matched by.
+            # Any uploader may claim any receiver in its receivers_json; only its
+            # station is verified (against its upload site).  So a row attaches by
+            # receivers only when its station shares the callsign of every
+            # receiver it is matched by.
             hit = names & set(r.receivers)
             if key not in map_names and hit and all(_call(n) == _call(r.station) for n in hit):
                 by_rx.append(r)
