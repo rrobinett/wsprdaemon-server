@@ -334,3 +334,16 @@ def test_site_name_from_the_report_wins():
 def test_full_role_with_no_receivers_is_a_station():
     f = assemble(MAP, dict(HOSTS, **{"AC0G-B9": host_v2("AC0G-B9", "full")}), INFO_B1)
     assert f.stations["AC0G-B9"].role == "station"
+
+
+def test_hand_kept_names_survive_the_move_to_an_upper_case_designator():
+    # Info was keyed by the lowercase hostname ("sigma"); the report now keys "SIGMA".
+    info = Info({}, {"sigma": "Sigma bench"}, {}, {"sigma": "N8UR"})
+    rep = host_v2("SIGMA", "full", [rx("W2NAF", "", "FN21ei")])
+    f = assemble(MAP, {"SIGMA": rep}, info)
+    assert f.stations["SIGMA"].display_name == "Sigma bench" and f.stations["SIGMA"].site[0] == "N8UR"
+    # an info row keyed by the report's hostname still applies when the key differs
+    rep = HostReport("AC0G-S1", "AC0G-S1", (rx("W2NAF", "", "FN21ei"),), "v3.96", "blessed", 0, 0,
+                     T, T, own_report=True, role="full", hostname="sigma")
+    f = assemble(MAP, {"AC0G-S1": rep}, info)
+    assert f.stations["AC0G-S1"].display_name == "Sigma bench" and f.stations["AC0G-S1"].site[0] == "N8UR"

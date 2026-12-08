@@ -145,15 +145,26 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
     # The transporter that names an inferred radio host: the first, alphabetically.
     seen = {k: min(receivers[n].station for n in hosted[k]) for k in keys if hosted[k]}
 
+    # Hand-kept info rows key a station by name, ignoring case: a station once
+    # keyed by its lowercase hostname (sigma) now keys by its designator (SIGMA).
+    # A row keyed by the report's hostname still applies.
+    def hand(table: dict[str, str], k: str) -> str | None:
+        low = {name.lower(): v for name, v in table.items()}
+        rep = hosts.get(k)
+        for name in (k, rep.hostname if rep is not None else ""):
+            if name and name.lower() in low:
+                return low[name.lower()]
+        return None
+
     def own_site(k: str) -> tuple[str, str]:
         rep = hosts.get(k)
         mine = serves[k] + hosted[k]
         if rep is not None and rep.own_report and rep.site_name:
             # The station names its own site: operator truth, above the hand-kept table.
             call = rep.site_name
-        elif k in info.site_name:
+        elif hand(info.site_name, k) is not None:
             # Hand-kept: the site's own name governs (KPH, whatever the reporters carry).
-            call = info.site_name[k]
+            call = hand(info.site_name, k)
         elif rep is not None:
             call = callsign_of(rep.reporter_id)
         elif mine:
@@ -180,7 +191,7 @@ def assemble(stations: list[Station], hosts: dict[str, HostReport], info: Info) 
         # Rule 6: an inferred radio host takes its transporter's site.
         site = own_site(seen[k]) if inferred else own_site(k)
         nodes[k] = StationNode(k, site, role, rep, seen[k] if inferred else None,
-                               serves[k], info.display.get(k))
+                               serves[k], hand(info.display, k))
 
     # A station with no grid joins its callsign's site when the callsign has
     # exactly one; with none or several, it keeps its blank grid and the page

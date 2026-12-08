@@ -93,6 +93,7 @@ class HostReport:
     site_name: str = ""
     role: str = ""              # "full" | "radiod-only" | ""
     rx_grid: str = ""           # the station's own grid6
+    hostname: str = ""          # PRIVATE: matches hand-kept info keyed by it; never published
     following: dict = field(default_factory=dict, compare=False, hash=False)
     versions: dict = field(default_factory=dict, compare=False, hash=False)
     instruments: tuple = ()     # dicts: type, model, state, serial, detail (the last two PRIVATE)
@@ -181,7 +182,7 @@ def queries(now: datetime) -> dict[str, str]:
         f"SELECT if(station != '', station, hostname) AS skey, reporter_id, receivers_json, "
         f"release, baseline, n_fault, n_drift, time, ingested_at, faults_json, counts_json, "
         f"station, site_name, role, following_json, versions_json, instruments_json, "
-        f"clients_json, actions_json, host_key, rx_grid FROM {DRIFT_TABLE} "
+        f"clients_json, actions_json, host_key, rx_grid, hostname FROM {DRIFT_TABLE} "
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"AND (station != '' OR hostname != '') "
         f"ORDER BY skey, ingested_at DESC LIMIT 1 BY skey"
@@ -265,13 +266,14 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         if now is not None and (t - now).total_seconds() > DRIFT_FUTURE_S:
             continue
         (faults, counts, station, site_name, role, following, versions, instruments,
-         clients, actions, host_key, rx_grid) = (list(more) + [None] * 12)[:12]
+         clients, actions, host_key, rx_grid, hostname) = (list(more) + [None] * 13)[:13]
         key = station_key({"hostname": host, "station": station or ""})
         report = HostReport(key, rep or "", _receivers(rj), rel or None, base or "",
                             int(n_fault), int(n_drift), t, ing,
                             faults=_json_list(faults), counts=_json_dict(counts),
                             own_report=bool(station), site_name=site_name or "",
                             role=role or "", rx_grid=rx_grid or "",
+                            hostname=(hostname or "") if station else host,
                             following=_json_dict(following),
                             versions=_json_dict(versions), instruments=_json_list(instruments),
                             clients=_json_dict(clients), actions=_json_list(actions))

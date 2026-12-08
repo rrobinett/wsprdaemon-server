@@ -386,7 +386,7 @@ def test_attached_is_published_in_public_shape():
 B1_OWN = HostReport(
     "AC0G-B1", "AC0G-B1", (), "v3.96", "blessed", 0, 0, NOW - timedelta(hours=1),
     NOW - timedelta(hours=1), own_report=True, site_name="AC0G", role="radiod-only",
-    rx_grid="EM38ww",
+    rx_grid="EM38ww", hostname="b1-host.local",
     instruments=(
         {"type": "rx888", "model": "RX888 MkII", "state": "ok", "serial": "10.0.0.7",
          "detail": {"host": "b1-host.local", "ip": "192.168.1.5", "host_key": "abc"}},
