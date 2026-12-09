@@ -1,0 +1,19 @@
+[Unit]
+Description=Hourly path physics, draft, into sigmondb.path (sigmondb path)
+# Reads the latest attribution runs; independent of the publish chain.  Private: nothing
+# publishes sigmondb.path.
+After=clickhouse-server.service
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb path
+TimeoutStartSec=15min
+NoNewPrivileges=true
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-path

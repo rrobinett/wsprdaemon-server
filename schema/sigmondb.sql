@@ -213,17 +213,48 @@ TTL run_at + INTERVAL 30 DAY;
 CREATE TABLE IF NOT EXISTS sigmondb.path
 (
     `time` DateTime CODEC(Delta(4), ZSTD(3)),
-    `tx_id` String CODEC(ZSTD(3)),
     `reporter_id` String CODEC(ZSTD(3)),
-    `excess_delay_ns` Nullable(Float64) CODEC(ZSTD(3)),
+    `group_key` LowCardinality(String) CODEC(ZSTD(3)),
+    `centre_hz` Float64 CODEC(ZSTD(3)),
+    `rate_hz_per_s` Float64 CODEC(ZSTD(3)),
+    `period_ns` Int64 CODEC(ZSTD(3)),
+    `delay_ns` Int64 CODEC(ZSTD(3)),
+    `delay_mad_ns` Float32 CODEC(ZSTD(3)),
+    `delay_p10_90_ns` Float32 CODEC(ZSTD(3)),
+    `delay_rate_ns_per_s` Nullable(Float32) CODEC(ZSTD(3)),
+    `doppler_hz` Nullable(Float32) CODEC(ZSTD(3)),
+    `s4` Nullable(Float32) CODEC(ZSTD(3)),
+    `sigma_phi_rad` Nullable(Float32) CODEC(ZSTD(3)),
+    `level_db` Float32 CODEC(ZSTD(3)),
+    `n_arrivals` UInt32 CODEC(ZSTD(3)),
+    `n_captures` UInt32 CODEC(ZSTD(3)),
+    `u_epoch_max_ns` Nullable(Float64) CODEC(ZSTD(3)),
+    `time_origin` LowCardinality(String) CODEC(ZSTD(3)),
+    `tx_id` String CODEC(ZSTD(3)),
+    `attribution_status` LowCardinality(String) CODEC(ZSTD(3)),
+    `attribution_run_id` String CODEC(ZSTD(3)),
     `mode` LowCardinality(String) CODEC(ZSTD(3)),
+    `offset_ns` Nullable(Int64) CODEC(ZSTD(3)),
+    `offset_from` LowCardinality(String) CODEC(ZSTD(3)),
+    `offset_spread_ns` Nullable(Float64) CODEC(ZSTD(3)),
+    `distance_km` Nullable(Float64) CODEC(ZSTD(3)),
+    `mid_lat` Nullable(Float64) CODEC(ZSTD(3)),
+    `mid_lon` Nullable(Float64) CODEC(ZSTD(3)),
+    `group_delay_ns` Nullable(Int64) CODEC(ZSTD(3)),
+    `group_delay_sigma_ns` Nullable(Float64) CODEC(ZSTD(3)),
+    `group_path_km` Nullable(Float64) CODEC(ZSTD(3)),
     `virtual_height_km` Nullable(Float32) CODEC(ZSTD(3)),
-    `solver_version` LowCardinality(String) CODEC(ZSTD(3)),
+    `virtual_height_sigma_km` Nullable(Float32) CODEC(ZSTD(3)),
+    `equiv_vertical_freq_hz` Nullable(Float64) CODEC(ZSTD(3)),
+    `absolute_reason` String CODEC(ZSTD(3)),
+    `model_version` LowCardinality(String) CODEC(ZSTD(3)),
+    `inputs_digest` FixedString(64) CODEC(ZSTD(3)),
+    `schema_version` UInt16 CODEC(ZSTD(3)),
     `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(time)
-ORDER BY (tx_id, reporter_id, time);
+ORDER BY (reporter_id, group_key, time, delay_ns);
 
 CREATE TABLE IF NOT EXISTS sigmondb.station_drift
 (

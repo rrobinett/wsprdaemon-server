@@ -153,3 +153,15 @@ def test_station_drift_v2_columns_each_have_a_migration():
     for c in ddl.STATION_DRIFT_V2:
         assert any("ADD COLUMN IF NOT EXISTS %s String" % c in m for m in alters), c
         assert c in ddl.COLUMNS["station_drift"]
+
+
+def test_path_holds_hourly_physics_keyed_per_cluster():
+    p = _norm(ddl.TABLES["path"])
+    assert "ENGINE = ReplacingMergeTree(ingested_at)" in p
+    assert "PARTITION BY toYYYYMM(time)" in p
+    assert "ORDER BY (reporter_id, group_key, time, delay_ns)" in p
+    for c in ("delay_ns", "delay_rate_ns_per_s", "doppler_hz", "tx_id", "attribution_status",
+              "offset_from", "virtual_height_km", "absolute_reason", "model_version",
+              "inputs_digest"):
+        assert c in ddl.COLUMNS["path"], c
+    assert "`virtual_height_km` Nullable(Float32)" in ddl.TABLES["path"]

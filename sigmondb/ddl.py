@@ -158,14 +158,33 @@ _SPEC = {
         order="group_key, mode_policy, tx_id, run_id",
         ttl="run_at + INTERVAL 30 DAY",
     ),
+    # Path physics, draft (path_physics.py; plan tab "Reviewing each client", 2026-12-09).
+    # One row per receiver, sweep group, UTC hour and delay cluster.  The measurement columns
+    # need no radar offset; the absolute columns (group_delay_ns .. equiv_vertical_freq_hz)
+    # fill only for a named radar whose offset came from ground wave, and absolute_reason says
+    # why they stay empty otherwise.  Private; the path job deletes and rewrites its hours.
     "path": dict(
         cols=[
-            ("time", "DateTime"), ("tx_id", "String"), ("reporter_id", "String"),
-            ("excess_delay_ns", NF64), ("mode", LC),
-            ("virtual_height_km", NF32), ("solver_version", LC),
+            ("time", "DateTime"), ("reporter_id", "String"), ("group_key", LC),
+            ("centre_hz", "Float64"), ("rate_hz_per_s", "Float64"), ("period_ns", "Int64"),
+            ("delay_ns", "Int64"), ("delay_mad_ns", "Float32"), ("delay_p10_90_ns", "Float32"),
+            ("delay_rate_ns_per_s", NF32), ("doppler_hz", NF32), ("s4", NF32),
+            ("sigma_phi_rad", NF32), ("level_db", "Float32"),
+            ("n_arrivals", "UInt32"), ("n_captures", "UInt32"),
+            ("u_epoch_max_ns", NF64), ("time_origin", LC),
+            ("tx_id", "String"), ("attribution_status", LC), ("attribution_run_id", "String"),
+            ("mode", LC), ("offset_ns", "Nullable(Int64)"), ("offset_from", LC),
+            ("offset_spread_ns", NF64),
+            ("distance_km", NF64), ("mid_lat", NF64), ("mid_lon", NF64),
+            ("group_delay_ns", "Nullable(Int64)"), ("group_delay_sigma_ns", NF64),
+            ("group_path_km", NF64), ("virtual_height_km", NF32),
+            ("virtual_height_sigma_km", NF32), ("equiv_vertical_freq_hz", NF64),
+            ("absolute_reason", "String"),
+            ("model_version", LC), ("inputs_digest", "FixedString(64)"),
+            ("schema_version", "UInt16"),
         ],
         part="toYYYYMM(time)",
-        order="tx_id, reporter_id, time",
+        order="reporter_id, group_key, time, delay_ns",
     ),
     # One row a day per station, from `smd align --report` (sigmond drift report).
     "station_drift": dict(

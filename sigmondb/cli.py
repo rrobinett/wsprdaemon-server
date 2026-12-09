@@ -302,7 +302,12 @@ _ATTR_WHERE = ("WHERE u_epoch_ns IS NOT NULL AND u_epoch_ns <= 1000 AND origin =
                + not_set_aside("codar"))
 
 
-def _attribution_inputs(client, days):
+# The path job also reads each arrival's Doppler, scintillation and timing provenance.
+_PATH_ARRIVAL_COLS = _ATTR_ARRIVAL_COLS + ("doppler_hz", "s4", "sigma_phi_rad", "u_epoch_ns",
+                                           "origin")
+
+
+def _attribution_inputs(client, days, cols=_ATTR_ARRIVAL_COLS):
     """(arrivals, sites, rxpos, coherence) for attribution.run_attribution.
 
     arrivals: T6-anchored, CLEAN 'A', chirped, within `days`, outside every active 'codar' or
@@ -315,7 +320,7 @@ def _attribution_inputs(client, days):
     break the same way every run.
     rxpos: reporter_id -> (lat, lon, pos_source) from the latest receiver row with a position;
     coherence: reporter_id -> coherence_group for the same rows."""
-    arr = _fetch(client, "arrival", _ATTR_ARRIVAL_COLS, _ATTR_WHERE, {"hours": _hours(days)})
+    arr = _fetch(client, "arrival", cols, _ATTR_WHERE, {"hours": _hours(days)})
     for r in arr:
         eng = r.get("engineering") or {}
         r["live"] = "sweep_repetition_hz" in eng
@@ -405,6 +410,63 @@ def cmd_attribute(a):
         print("attribution: %d rows to %s" % (write_rows(a.out, rows), a.out))
         return 0
     print("attribution: %d rows" % insert_rows(client, "attribution", rows))
+    return 0
+
+
+def retire_old_path(client):
+    """Drop the first-build sigmondb.path (no group_key column) so ensure_schema can create the
+    draft path-physics table.  Only an empty table goes; one holding rows raises, since nothing
+    should have written to it.  Returns True when it dropped the table."""
+    db = ddl.DATABASE
+    exists = _query(client, "SELECT count() FROM system.tables WHERE database = '%s' AND "
+                            "name = 'path'" % db).result_rows[0][0]
+    if not exists:
+        return False
+    new = _query(client, "SELECT count() FROM system.columns WHERE database = '%s' AND "
+                         "table = 'path' AND name = 'group_key'" % db).result_rows[0][0]
+    if new:
+        return False
+    n = _query(client, "SELECT count() FROM %s.path" % db).result_rows[0][0]
+    if n:
+        raise RuntimeError("sigmondb.path (first-build shape) holds %d rows; not dropping it" % n)
+    client.command("DROP TABLE %s.path" % db)
+    return True
+
+
+def delete_path_hours(client, hours):
+    """Remove the rows of the hours the job is about to rewrite (a lightweight DELETE), so a
+    cluster whose median moved between runs never leaves two rows."""
+    lit = ", ".join("'%s'" % h.strftime("%Y-%m-%d %H:%M:%S") for h in sorted(hours))
+    client.command("DELETE FROM %s.path WHERE time IN (%s)" % (ddl.DATABASE, lit))
+
+
+def cmd_path(a):
+    """Hourly path physics, draft (path_physics.py): rewrite the last --hours complete UTC hours
+    of sigmondb.path from T6 CODAR arrivals and the latest attribution runs, or write them to
+    --out as JSON Lines and leave the database alone."""
+    from sigmondb import path_physics as pp
+    client = connect(a.conf)
+    if not a.out:
+        if retire_old_path(client):
+            print("path: dropped the empty first-build sigmondb.path")
+        ddl.ensure_schema(client)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    hours = pp.complete_hours(now, a.hours)
+    arr, sites, rxpos, _ = _attribution_inputs(client, (a.hours + 2) / 24.0,
+                                               cols=_PATH_ARRIVAL_COLS)
+    for r in arr:
+        r.setdefault("live", False)
+    attrs = _latest_attributions(client)
+    rows = pp.path_rows(arr, sites, rxpos, attrs, hours, now)
+    n_abs = sum(1 for r in rows if not r["absolute_reason"])
+    n_tx = sum(1 for r in rows if r["tx_id"])
+    print("path: %d hours, %d arrivals -> %d rows, %d with a candidate radar, %d with absolute "
+          "values" % (len(hours), len(arr), len(rows), n_tx, n_abs))
+    if a.out:
+        print("path: %d rows to %s" % (write_rows(a.out, rows), a.out))
+        return 0
+    delete_path_hours(client, hours)
+    print("path: %d rows" % insert_rows(client, "path", rows))
     return 0
 
 
@@ -1290,6 +1352,12 @@ def build_parser():
     s.add_argument("--out", help="write JSON Lines here and leave the database alone")
     s.add_argument("--conf", default=DEFAULT_CONF)
     s.set_defaults(fn=cmd_attribute)
+    s = sub.add_parser("path", help="hourly path physics (draft) into sigmondb.path")
+    s.add_argument("--hours", type=int, default=3,
+                   help="rewrite the last HOURS complete UTC hours (default 3)")
+    s.add_argument("--out", help="write JSON Lines here and leave the database alone")
+    s.add_argument("--conf", default=DEFAULT_CONF)
+    s.set_defaults(fn=cmd_path)
     s = sub.add_parser("receiver-positions",
                        help="write receiver versions with GPSDO positions from a private file")
     s.add_argument("--file", required=True, help="JSON, mode 600; never printed")

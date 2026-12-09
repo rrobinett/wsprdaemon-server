@@ -48,3 +48,20 @@ def test_view_from_here_unit_and_timer():
         t.read_file(f)
     assert t["Timer"]["OnCalendar"] == "*-*-* *:40:00 UTC"
     assert t["Timer"]["Unit"] == "sigmondb-view-from-here.service"
+
+
+def test_path_unit_and_timer():
+    u = _unit("sigmondb-path")
+    s = u["Service"]
+    assert s["ExecStart"] == "/opt/wsprdaemon-server/venv/bin/python -m sigmondb path"
+    assert s["Type"] == "oneshot" and s["User"] == "wsprdaemon" and s["Group"] == "wsprdaemon"
+    assert s["WorkingDirectory"] == "/home/wsprdaemon/wsprdaemon-server"
+    assert s["Nice"] == "10" and s["IOSchedulingClass"] == "idle" and s["NoNewPrivileges"] == "true"
+    assert s["SyslogIdentifier"] == "sigmondb-path"
+    assert "clickhouse-server.service" in u["Unit"]["After"]
+    t = configparser.ConfigParser(strict=False, interpolation=None)
+    t.optionxform = str
+    with open(os.path.join(ROOT, "sigmondb-path.timer")) as f:
+        t.read_file(f)
+    assert t["Timer"]["OnCalendar"] == "*-*-* *:50:00 UTC"
+    assert t["Timer"]["Unit"] == "sigmondb-path.service"
