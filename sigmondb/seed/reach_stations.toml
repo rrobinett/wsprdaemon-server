@@ -17,6 +17,10 @@
 # Empty = no rows in 24 h under any candidate name: K3LR-D, UACNJ, KFS-MAIN, AI6VN, AI6VN-2
 # (both sources); psk also KFS-NW, KFS-OMNI, KFS-SE, KFS-SW, KPH1.  Five unmatched PSK names
 # were left out.  KPH2 psk_rx = "KPH" is the fleet alias.
+# 2026-12-10: added the two South Pole stations, KC4AAA-1 and KC4AAA-2 (grids from
+# station_names).  KC4AAA-2 files WSPR and FT8 as "KC4AAA-2".  KC4AAA-1 had no WSPR or FT8 rows in
+# 7 days (a station fault); its wspr_rx and psk_rx carry the name its twin uses, so its spots
+# count once it reports again.
 
 [[station]]
 station = "AB4EJ-RX888"
@@ -73,6 +77,20 @@ grid6 = "EN91se"
 wspr_rx = ""
 psk_rx = ""
 hfdl_reporters = ["K3LR/D"]
+
+[[station]]
+station = "KC4AAA-1"
+grid6 = "KA40ra"
+wspr_rx = "KC4AAA-1"
+psk_rx = "KC4AAA-1"
+hfdl_reporters = ["KC4AAA-1"]
+
+[[station]]
+station = "KC4AAA-2"
+grid6 = "KA40pa"
+wspr_rx = "KC4AAA-2"
+psk_rx = "KC4AAA-2"
+hfdl_reporters = ["KC4AAA-2"]
 
 [[station]]
 station = "KFS-MAIN"

@@ -51,3 +51,14 @@ def test_co_located_stations_stay_separate():
 def test_roster_has_wspr_and_psk_names():
     r = reach.load_roster()
     assert any(s.wspr_rx for s in r) and any(s.psk_rx for s in r)
+
+
+def test_south_pole_stations_are_on_the_roster():
+    # KC4AAA-1 and KC4AAA-2 joined the fleet in 12-2026 and were missing from the view.
+    r = {s.station: s for s in reach.load_roster()}
+    assert r["KC4AAA-1"].grid6 == "KA40ra" and r["KC4AAA-2"].grid6 == "KA40pa"
+    assert r["KC4AAA-2"].wspr_rx == "KC4AAA-2" and r["KC4AAA-2"].psk_rx == "KC4AAA-2"
+    assert r["KC4AAA-1"].hfdl_reporters == ("KC4AAA-1",)
+    assert r["KC4AAA-2"].hfdl_reporters == ("KC4AAA-2",)
+    for s in (r["KC4AAA-1"], r["KC4AAA-2"]):
+        assert s.lat < -89
