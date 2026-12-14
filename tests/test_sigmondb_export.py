@@ -320,7 +320,7 @@ def test_the_snapshot_is_the_first_build_after_the_day_ended(tmp_path):
     e = _index(root)["tables"]["receivers"]["days"]["2026-11-30"]
     assert e["built_at_utc"] == [D + 300.0, D + 300.0] and e["rows"] == 1
     assert _index(root)["tables"]["receivers"]["kind"] == "snapshot"
-    assert set(_index(root)["tables"]) >= set(publish.TABLES)
+    assert set(_index(root)["tables"]) >= set(export.SNAPSHOT_TABLES)
 
 
 def test_a_snapshot_still_from_before_midnight_waits_for_the_next_run(tmp_path):
@@ -651,7 +651,7 @@ def test_a_closed_snapshot_window_is_logged_missed_once(tmp_path):
     export.run(ch, root, D + 6 * H + 30 * 60, out=lines.append)
     hit = [x for x in lines if "missed for good" in x]
     assert len(hit) == 1 and "2026-11-30" in hit[0] and "receivers" in hit[0]
-    assert set(_index(root)["snapshot_missed"]["2026-11-30"]) == set(publish.TABLES)
+    assert set(_index(root)["snapshot_missed"]["2026-11-30"]) == set(export.SNAPSHOT_TABLES)
     lines = []
     export.run(ch, root, D + 7 * H + 30 * 60, out=lines.append)
     assert not [x for x in lines if "missed for good" in x]
@@ -686,7 +686,9 @@ NEW = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hour
 
 
 def test_every_public_table_publish_knows_goes_out_and_nothing_else():
-    assert set(export.EXPORT_TABLES) == set(publish.SCHEMAS) == WD30_PUBLIC_2026_12_02
+    assert set(export.EXPORT_TABLES) == set(publish.SCHEMAS) - {"iri_indices"} \
+        == WD30_PUBLIC_2026_12_02
+    assert "iri_indices" in publish.TABLES and export.NOT_EXPORTED == ("iri_indices",)
     assert len(export.EXPORT_TABLES) == len(set(export.EXPORT_TABLES))
     assert set(NEW) == set(export.JOB_TABLES) <= set(export.HISTORY_TABLES)
     assert not set(NEW) & set(publish.ALL_TABLES)

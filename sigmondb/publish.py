@@ -88,6 +88,14 @@ in place and never stops the core tables.
 
 t3_calibration: no source yet; published EMPTY with its schema so clients see a valid table.
 
+iri_indices: IRI-2020's apf107.dat and ig_rz.dat, one row each, body verbatim, from the copies
+  `sigmondb iri-fetch` keeps on wd30 (sigmondb/iri_indices.py).  hf-timestd's
+  update-iri-indices.sh reads it when CHAIN fails.  Each copy passes iri_indices.check() again
+  at build time, so a copy gone stale since its fetch drops out.  With no copy passing, the
+  table is not built, and the public hosts keep their last one.  covers_to is apf107.dat's
+  last day (YYYY-MM-DD) or ig_rz.dat's last month (YYYY-MM); created is ig_rz.dat's creation
+  date.  sha256 is the body's, so a reader can tell a whole body from a cut one.
+
 HISTORY TABLES.  heard_path_hourly, heard_listen_hourly and ionosphere_hourly differ from
   every other table: they keep history.  A modeller trains on months, and the whole-table
   swap above keeps only what one build reads (the last 24 h or 7 d).  So the publisher never
@@ -177,6 +185,7 @@ CH_PUB_HOSTS); the password goes only into the Basic auth header and is scrubbed
 every message this module prints or returns.
 """
 import base64
+import hashlib
 import json
 import math
 import re
@@ -185,6 +194,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+from sigmondb import iri_indices
 from sigmondb.groundwave import _latest, great_circle_m
 from sigmondb.half_sweep import period_and_sweep
 from sigmondb.paths import gc_midpoint, match_group, path_kind
@@ -194,7 +204,7 @@ from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 DATABASE = "sigmondb_public"
 TABLES = ("transmitter_offsets", "trust", "receivers", "transmitters", "groups", "heard",
           "t3_calibration", "chirps", "chirp_reject_local", "chirp_menu", "hfdl_heard",
-          "station_names", "hfdl_aircraft")
+          "station_names", "hfdl_aircraft", "iri_indices")
 # Kept by UTC day, never swapped whole: replace_days(), and the module docstring.
 HFDL_HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
 HISTORY_TABLES = HFDL_HISTORY_TABLES + ("ionosphere_hourly",)
@@ -210,6 +220,10 @@ STATION_NAME_SOURCES = ("hfdl",)
 HISTORY_RETENTION_DAYS = 365
 NF64 = "Nullable(Float64)"
 SCHEMAS = {
+    "iri_indices": [
+        ("name", "String"), ("body", "String"), ("sha256", "String"),
+        ("fetched_utc", "Float64"), ("source", "String"), ("covers_to", "String"),
+        ("created", "String"), ("built_at_utc", "Float64")],
     "transmitter_offsets": [
         ("tx_id", "String"), ("kind", "String"), ("offset_ms", "Float64"),
         ("sigma_ms", "Float64"), ("last_confirmed_utc", "Float64"),
@@ -1227,6 +1241,24 @@ def build_station_names(source, built_at, out=print):
     return [best[k] for k in sorted(best)]
 
 
+def build_iri_indices(records, built_at, out=print):
+    """iri_indices rows from iri_indices.read_state(): each record that still passes
+    iri_indices.check() at built_at; a failing one logs a line and stays out."""
+    rows = []
+    for r in records or ():
+        body = r["body"].encode("ascii", errors="replace")
+        v = iri_indices.check(r["name"], body, built_at)
+        if not v.ok:
+            out("iri_indices: %s left out: %s" % (r["name"], v.reason))
+            continue
+        rows.append({"name": r["name"], "body": r["body"],
+                     "sha256": hashlib.sha256(body).hexdigest(),
+                     "fetched_utc": float(r.get("fetched_utc") or 0.0),
+                     "source": str(r.get("source") or ""), "covers_to": v.covers_to,
+                     "created": v.created, "built_at_utc": built_at})
+    return rows
+
+
 def _optional(tables, names, build, out):
     """Run a map builder on its own.  A failure logs one line and leaves its tables OUT of
     `tables`, so publish() skips them and the public hosts keep their last copy."""
@@ -1286,6 +1318,11 @@ def build_all(source, built_at, out=print):
     if "agg:hfdl_listen" in source:
         _optional(extra, ("heard_listen_hourly",),
                   lambda: (build_heard_listen(source, built_at, out),), out)
+    if source.get("iri_indices"):
+        _optional(extra, ("iri_indices",),
+                  lambda: (build_iri_indices(source["iri_indices"], built_at, out),), out)
+        if not extra.get("iri_indices"):   # no good copy: the hosts keep their last one
+            extra.pop("iri_indices", None)
     core.update(extra)
     return {t: core[t] for t in ALL_TABLES if t in core}
 

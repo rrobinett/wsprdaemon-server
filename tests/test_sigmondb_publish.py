@@ -451,11 +451,12 @@ def test_build_all_reads_final_and_t3_calibration_is_empty():
     src = FakeSource(solution=[_sol("hfrnet:A", _utc(2026, 11, 12), 1_000_000)],
                      transmitter=[_tx("hfrnet:A")], receiver=[_rx("W1AW")])
     tables = publish.build_all(publish.read_source(src), BUILT)
-    assert list(tables) == list(publish.TABLES)
+    built = [t for t in publish.TABLES if t != "iri_indices"]   # no IRI copy in this source
+    assert list(tables) == built
     assert tables["t3_calibration"] == []
-    assert [len(tables[t]) for t in publish.TABLES] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert [len(tables[t]) for t in built] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     assert all(" FINAL" in s for s in src.sql if not s.startswith("/* agg:"))
-    for t in publish.TABLES:
+    for t in built:
         for r in tables[t]:
             assert r["built_at_utc"] == BUILT
 
@@ -481,7 +482,8 @@ def _core_tables():
 
 def _tables():
     return dict(_core_tables(), groups=[], heard=[], chirps=[], chirp_reject_local=[],
-                chirp_menu=[], hfdl_heard=[], station_names=[], hfdl_aircraft=[])
+                chirp_menu=[], hfdl_heard=[], station_names=[], hfdl_aircraft=[],
+                iri_indices=[])
 
 
 def test_first_run_creates_then_renames():

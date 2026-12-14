@@ -1,0 +1,12 @@
+[Unit]
+Description=Fetch IRI-2020's index files from CHAIN once a day
+
+[Timer]
+# Before the stations' timestd-iri-update.timer (04:30 station local time), with an hourly publish between.
+OnCalendar=*-*-* 02:15:00 UTC
+RandomizedDelaySec=600
+Persistent=true
+Unit=sigmondb-iri-fetch.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=Fetch IRI-2020's apf107.dat and ig_rz.dat from CHAIN; keep the last good copy (sigmondb iri-fetch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# Needs no ClickHouse: it writes /var/lib/sigmondb-iri, and the hourly sigmondb-publish
+# reads it into sigmondb_public.iri_indices.  A failed fetch keeps the last good copy.
+ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb iri-fetch
+StateDirectory=sigmondb-iri
+StateDirectoryMode=0755
+TimeoutStartSec=5min
+NoNewPrivileges=true
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-iri-fetch

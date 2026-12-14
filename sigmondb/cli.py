@@ -1,6 +1,6 @@
 """python -m sigmondb: ddl, seed, backfill-codar, backfill-hfdl, load, attribute, receiver-positions, solve,
 chirp-seed, chirp-state, chirp, menu, publish, iono-model, iono-driver, iono-cells, export,
-set-aside.
+set-aside, iri-fetch.
 
 Credentials come from /etc/wsprdaemon/clickhouse.conf (--conf overrides the path in tests).
 No verb takes a password.  publish reads the public servers' credentials from the
@@ -703,6 +703,15 @@ def _publish_lock(wait_s=None, sleep=None):
         waited += PUBLISH_LOCK_POLL_S
 
 
+def cmd_iri_fetch(a):
+    """Fetch IRI's apf107.dat and ig_rz.dat from CHAIN into the state dir, keeping the last
+    good copy of each.  Exit 1 when either file failed (its kept copy stays)."""
+    from sigmondb import iri_indices
+    failed = iri_indices.update(a.state_dir, base=a.source, now=iri_indices._now,
+                                out=lambda s: print(s, flush=True))
+    return 1 if failed else 0
+
+
 def cmd_publish(a):
     """Build sigmondb_public from this host's sigmondb and replace it on every public host.
     Exit 1 when any host+table failed, 2 when the environment lacks credentials, 0 with one
@@ -737,8 +746,11 @@ def _publish_locked(a, user, password, hosts):
     days = {t: window["days"] for t in publish.HFDL_HISTORY_TABLES}
     days["ionosphere_hourly"] = iono["days"]
     client = connect(a.conf)
-    tables = publish.build_all(publish.read_source(client, window=window,
-                                                   iono_window=iono), built_at)
+    from sigmondb import iri_indices
+    source = publish.read_source(client, window=window, iono_window=iono)
+    source["iri_indices"] = iri_indices.read_state(a.iri_dir,
+                                                   out=lambda s: print(s, flush=True))
+    tables = publish.build_all(source, built_at)
     fails = publish.publish(tables, hosts, user, password, timeout=a.timeout,
                             out=lambda s: print(s, flush=True), history_days=days,
                             retention_days=a.history_retention_days, now=built_at)
@@ -1431,7 +1443,16 @@ def build_parser():
                    help="backfill meteor_spot alone from this UTC day on")
     s.add_argument("--history-retention-days", type=int, default=365,
                    help="drop history days older than this (default 365)")
+    s.add_argument("--iri-dir", default="/var/lib/sigmondb-iri",
+                   help="where iri-fetch keeps the IRI index files (table iri_indices)")
     s.set_defaults(fn=cmd_publish)
+    s = sub.add_parser("iri-fetch",
+                       help="fetch IRI's apf107.dat and ig_rz.dat from CHAIN; keep the last "
+                            "good copy of each for publish")
+    s.add_argument("--state-dir", default="/var/lib/sigmondb-iri")
+    s.add_argument("--source", default="https://chain-new.chain-project.net/echaim_downloads",
+                   help="base URL holding both files (default: CHAIN)")
+    s.set_defaults(fn=cmd_iri_fetch)
     s = sub.add_parser("iono-model",
                        help="IRI (PyIRI via hamsci-dsp[iri]) foF2/hmF2 on a 5-degree grid, "
                             "hourly, into sigmondb_public.iono_model_hourly on every host in "

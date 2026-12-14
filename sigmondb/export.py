@@ -10,7 +10,9 @@ read from sigmondb_public with the columns publish.SCHEMAS names, and nothing el
 rules therefore stay those of publish.py (receivers as grid6 centres, aircraft rounded to 0.1
 degree, no ICAO address).  The export reads as public_web, the read-only account the anonymous
 HTTP endpoint uses; it holds no write grant and no password.  The fleetboard tables that share
-the database (fleet_board, fleet_alarms) stay out: they are not ionospheric data.
+the database (fleet_board, fleet_alarms) stay out: they are not ionospheric data.  So does
+iri_indices (NOT_EXPORTED): it carries CHAIN's IRI index files verbatim for stations to read,
+and a permanent archive of a third party's files is a decision of its own, not made here.
 
 TWO KINDS OF TABLE, TWO MEANINGS OF "DAY".
   history (heard_path_hourly, heard_listen_hourly, ionosphere_hourly): the day file holds the
@@ -139,7 +141,8 @@ JOB_TABLES = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_sour
               "iono_bandclock_hourly", "meteor_spot", "reach_evidence_hourly",
               "reach_model_hourly", "reach_score_daily")
 HISTORY_TABLES = publish.HISTORY_TABLES + JOB_TABLES
-SNAPSHOT_TABLES = publish.TABLES
+NOT_EXPORTED = ("iri_indices",)     # the module docstring, WHAT GOES OUT
+SNAPSHOT_TABLES = tuple(t for t in publish.TABLES if t not in NOT_EXPORTED)
 # Monthly tables (the module docstring, A TABLE KEPT BY MONTH): one file per month.
 MONTH_TABLES = tuple(publish.MONTH_PARTITION_BY)
 MONTH_QUIET_H = 36
