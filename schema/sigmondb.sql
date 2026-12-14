@@ -413,6 +413,55 @@ ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(time)
 ORDER BY (reporter_id, band, time);
 
+CREATE TABLE IF NOT EXISTS sigmondb.hfdl_squitter
+(
+    `time` DateTime64(9) CODEC(Delta(8), ZSTD(3)),
+    `reporter_id` String CODEC(ZSTD(3)),
+    `tx_id` String CODEC(ZSTD(3)),
+    `centre_hz` Float64 CODEC(ZSTD(3)),
+    `detector_version` LowCardinality(String) CODEC(ZSTD(3)),
+    `schema_version` UInt16 CODEC(ZSTD(3)),
+    `radiod_id` String CODEC(ZSTD(3)),
+    `window_file` String CODEC(ZSTD(3)),
+    `found` UInt8 CODEC(ZSTD(3)),
+    `reason` LowCardinality(String) CODEC(ZSTD(3)),
+    `excluded` String CODEC(ZSTD(3)),
+    `flags` String CODEC(ZSTD(3)),
+    `t0_utc` Nullable(Float64) CODEC(ZSTD(3)),
+    `nominal_utc` Float64 CODEC(ZSTD(3)),
+    `arrival_utc` Nullable(Float64) CODEC(ZSTD(3)),
+    `a1_utc` Nullable(Float64) CODEC(ZSTD(3)),
+    `delay_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `delay_counter_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `label_diff_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `arrival_offset_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `arrival_input_index` Nullable(Float64) CODEC(ZSTD(3)),
+    `snr_db` Nullable(Float32) CODEC(ZSTD(3)),
+    `peak_width_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `second_peak_ratio` Nullable(Float32) CODEC(ZSTD(3)),
+    `second_peak_delay_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `doppler_hz` Nullable(Float32) CODEC(ZSTD(3)),
+    `lobe_distortion` Nullable(Float32) CODEC(ZSTD(3)),
+    `prekey_lead_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `m1_shift` Nullable(Int32) CODEC(ZSTD(3)),
+    `frame_index` Nullable(Int64) CODEC(ZSTD(3)),
+    `frame_offset` Nullable(Int32) CODEC(ZSTD(3)),
+    `t_level_active` LowCardinality(String) CODEC(ZSTD(3)),
+    `utc_sync` Nullable(UInt8) CODEC(ZSTD(3)),
+    `offset_ns` Nullable(Int64) CODEC(ZSTD(3)),
+    `anchor_source` LowCardinality(String) CODEC(ZSTD(3)),
+    `anchor_age_s` Nullable(Float64) CODEC(ZSTD(3)),
+    `label_origin` LowCardinality(String) CODEC(ZSTD(3)),
+    `label_sigma_ns` Nullable(Float64) CODEC(ZSTD(3)),
+    `label_tier_utc` String CODEC(ZSTD(3)),
+    `engineering` Map(String, String),
+    `received_at` Nullable(DateTime) CODEC(ZSTD(3)),
+    `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(time)
+ORDER BY (reporter_id, radiod_id, centre_hz, time, tx_id, detector_version);
+
 CREATE TABLE IF NOT EXISTS sigmondb.chirp
 (
     `chirp_id` String CODEC(ZSTD(3)),

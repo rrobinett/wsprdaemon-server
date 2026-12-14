@@ -265,6 +265,29 @@ _SPEC = {
         part="toYYYYMM(time)",
         order="reporter_id, band, time",
     ),
+    # One row per squitter window hfdl-recorder's batch analysed (found or not): the station
+    # keeps its own copy 7 days (local squitter_timing); this is the fleet's.  Typed columns
+    # hold the timing fields; the rest of the window's metadata rides in engineering.
+    "hfdl_squitter": dict(
+        cols=[
+            ("time", "DateTime64(9)"), ("reporter_id", "String"), ("tx_id", "String"),
+            ("centre_hz", "Float64"), ("detector_version", LC), ("schema_version", "UInt16"),
+            ("radiod_id", "String"), ("window_file", "String"), ("found", "UInt8"),
+            ("reason", LC), ("excluded", "String"), ("flags", "String"),
+            ("t0_utc", NF64), ("nominal_utc", "Float64"), ("arrival_utc", NF64),
+            ("a1_utc", NF64), ("delay_s", NF64), ("delay_counter_s", NF64),
+            ("label_diff_s", NF64), ("arrival_offset_s", NF64), ("arrival_input_index", NF64),
+            ("snr_db", NF32), ("peak_width_s", NF64), ("second_peak_ratio", NF32),
+            ("second_peak_delay_s", NF64), ("doppler_hz", NF32), ("lobe_distortion", NF32),
+            ("prekey_lead_s", NF64), ("m1_shift", "Nullable(Int32)"),
+            ("frame_index", "Nullable(Int64)"), ("frame_offset", "Nullable(Int32)"),
+            ("t_level_active", LC), ("utc_sync", "Nullable(UInt8)"),
+            ("offset_ns", "Nullable(Int64)"), ("anchor_source", LC), ("anchor_age_s", NF64),
+            ("label_origin", LC), ("label_sigma_ns", NF64), ("label_tier_utc", "String"),
+        ] + ENGINEERING + RECEIVED,
+        part="toYYYYMM(time)",
+        order="reporter_id, radiod_id, centre_hz, time, tx_id, detector_version",
+    ),
     # Chirp lifecycle.  Written by seeding and the chirp-state job, never by `load`.
     "chirp": dict(
         cols=[

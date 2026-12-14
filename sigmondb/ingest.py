@@ -18,7 +18,7 @@ from sigmondb.rows import DATETIME_KEYS
 log = logging.getLogger(__name__)
 
 CHIRP_TABLES = ("arrival", "capture", "station_drift", "sweep", "scout_dwell",
-                "hfdl_frame", "hfdl_heard", "hfdl_listen")
+                "hfdl_frame", "hfdl_heard", "hfdl_listen", "hfdl_squitter")
 
 
 def _naive_utc(v):
