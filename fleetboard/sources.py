@@ -15,6 +15,7 @@ import json
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from statistics import median
 
 SOURCES = ("wspr_noise", "wspr_spots", "ft8", "codar", "hfdl")
 # Hourly counts: activity_low reads USUAL_SOURCES; client_quiet's usual-hours
@@ -38,6 +39,21 @@ _SPEC = {
     "codar": ("sigmondb.capture", "reporter_id", "rate_hz_per_s != 0"),
     "hfdl": ("sigmondb.capture", "reporter_id", "rate_hz_per_s = 0"),
 }
+
+# mode -> (its parent source, the mode's test, the rows it is a share of).  A
+# mode is one product of a client that has others: it can die while the
+# client's total looks healthy.  Band activity moves a mode by the hour, so a
+# station is compared with the others on the same day, not with its own past:
+# replayed over 10-01..12-16, its own past raised FT4 alarms at every station
+# at once and missed most of FST4W's month at 7 %.
+# wsprdaemon.spots code 3 is FST4W-120.
+MODES = {
+    "ft4": ("ft8", "mode = 'ft4'", "mode = 'ft8'"),
+    "fst4w": ("wspr_spots", "code = 3", "1"),
+}
+MODE_WINDOW_H = 24
+MODE_MIN_PARENT = 2000      # a reporter with fewer parent rows is no yardstick
+MODE_MIN_PEERS = 8
 
 Key = tuple[str, str]
 
@@ -132,9 +148,19 @@ class Activity:
     days_active: dict[Key, frozenset[date]] = field(default_factory=dict)
     usual_gap_s: dict[Key, float] = field(default_factory=dict)
     hourly: dict[Key, dict[datetime, int]] = field(default_factory=dict)
+    # (mode, reporter) -> (the mode's rows, its parent's rows) over MODE_WINDOW_H
+    modes: dict[Key, tuple[int, int]] = field(default_factory=dict)
     drift: dict[str, DriftRow] = field(default_factory=dict)  # reporter_id -> latest row
     hosts: dict[str, HostReport] = field(default_factory=dict)  # station -> newest report
     wsprnet: dict[str, WsprnetLag] = field(default_factory=dict)  # wspr_spots reporter -> lag
+
+
+def usual_share(activity: Activity, mode: str) -> float | None:
+    """The median over every reporter that runs ``mode`` of its share of the
+    parent's rows, or None with too few of them to say."""
+    shares = [n / whole for (m, _), (n, whole) in activity.modes.items()
+              if m == mode and n > 0 and whole >= MODE_MIN_PARENT]
+    return median(shares) if len(shares) >= MODE_MIN_PEERS else None
 
 
 def _lit(t: datetime) -> str:
@@ -188,6 +214,13 @@ def queries(now: datetime) -> dict[str, str]:
                 f"WHERE {_where('time', now, f'{BASELINE_DAYS * 24 + 3} HOUR', extra)} "
                 f"GROUP BY reporter, hour"
             )
+    for mode, (parent, is_mode, is_whole) in MODES.items():
+        table, rep, _ = _SPEC[parent]
+        out[f"{mode}_share"] = (
+            f"SELECT {rep} AS reporter, countIf({is_mode}), countIf({is_whole}) FROM {table} "
+            f"WHERE {_where('time', now, f'{MODE_WINDOW_H} HOUR', '')} "
+            f"AND time <= {_lit(now)} GROUP BY reporter"
+        )
     future = f"time <= {_lit(now)} + INTERVAL {DRIFT_FUTURE_S} SECOND"
     # Latest by the server's ingested_at, never the station's own `time`.
     out["drift_latest"] = (
@@ -279,6 +312,8 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         if src in HOURLY_SOURCES:
             for rep, h, n in results.get(f"{src}_hourly", []):
                 hourly.setdefault((src, rep), {})[_naive_utc(h)] = int(n)
+    modes = {(m, rep): (int(n), int(whole)) for m in MODES
+             for rep, n, whole in results.get(f"{m}_share", [])}
     drift: dict[str, DriftRow] = {}
     for rep, t, ing, n_fault, n_drift, faults, reminders, *ver in results.get("drift_latest", []):
         if t is None or ing is None:
@@ -342,6 +377,7 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         usual_gap_s=gap,
         hourly=hourly,
         wsprnet=wsprnet,
+        modes=modes,
     )
 
 

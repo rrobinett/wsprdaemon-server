@@ -31,6 +31,10 @@ A client is quiet by one of two rules, chosen by how its source behaves:
 wspr_spots never raises client_quiet: wspr_noise carries WSPR liveness, and a
 quiet band shows as activity_low.
 
+A client's modes (FT4 beside FT8, FST4W beside WSPR) raise activity_low too, so
+a mode that dies under a healthy total still shows.  A mode is judged against
+the other reporters' share of it on the same day (sources.MODES says why).
+
 Long silence must not read as health.  A live alarm keeps its subject
 expected, and keeps a quiet source quiet after its baseline has aged out,
 until a row arrives; a station with a live off_air alarm is judged, never grey.
@@ -42,7 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
-from .sources import BASELINE_DAYS, USUAL_SOURCES
+from .sources import BASELINE_DAYS, MODES, USUAL_SOURCES
 from .stations import Station, StationActivity
 
 OFF_AIR_MIN_S = 1800
@@ -53,6 +57,7 @@ EXPECT_MIN_DAYS = 3
 LOW_HOURS = 3
 LOW_FRACTION = 0.30
 LOW_MIN_MEDIAN_PER_H = 20
+MODE_LOW_MIN_EXPECTED = 100     # rows a day
 FAST_SOURCE_MAX_GAP_S = 600
 ACTIVE_DAYS_MIN = 5
 QUIET_ACTIVE_HOURS = 2
@@ -250,6 +255,22 @@ def _activity_low(station: Station, sa: StationActivity, now: datetime,
     return None
 
 
+def _mode_low(station: Station, sa: StationActivity, expected: set[str],
+              faulted: set[str]) -> list[Finding]:
+    """A mode far below the share its peers get of the same client's rows.  A
+    fault of the whole client covers its modes: one cause, one alarm."""
+    out = []
+    for mode, (parent, *_) in MODES.items():
+        if (mode not in sa.modes or parent not in expected or parent in faulted
+                or mode in station.expect_drop):
+            continue
+        n, usual = sa.modes[mode]
+        if usual >= MODE_LOW_MIN_EXPECTED and n < LOW_FRACTION * usual:
+            out.append(Finding(station.name, "activity_low", mode,
+                               {"last24h": int(n), "peers24h": int(round(usual))}))
+    return out
+
+
 def _source_findings(station: Station, sa: StationActivity, now: datetime,
                      alarm: set[datetime], expected: set[str],
                      live_quiet: set[str]) -> list[Finding]:
@@ -263,7 +284,7 @@ def _source_findings(station: Station, sa: StationActivity, now: datetime,
         f = _activity_low(station, sa, now, source, alarm)
         if f:
             out.append(f)
-    return out
+    return out + _mode_low(station, sa, expected, {f.subject for f in out})
 
 
 DRIFT_CHECKS = ("drift_fault", "test_restore")
