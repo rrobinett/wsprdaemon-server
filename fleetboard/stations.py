@@ -14,7 +14,7 @@ from datetime import date, datetime
 
 from sigmondb.ingest import _callsign
 
-from .sources import SOURCES, Activity, DriftRow
+from .sources import MODE_MIN_PARENT, MODES, SOURCES, Activity, DriftRow, usual_share
 
 MAP_KEYS = ("name", "grid6", "source", "reporter", "is_alias", "expect_add", "expect_drop")
 _REQUIRED = ("name", "source", "reporter")
@@ -36,6 +36,8 @@ class StationActivity:
     days_active: dict[str, frozenset[date]] = field(default_factory=dict)
     usual_gap_s: dict[str, float] = field(default_factory=dict)
     hourly: dict[str, dict[datetime, int]] = field(default_factory=dict)
+    # mode -> (its rows over the last day, the rows its peers' share predicts)
+    modes: dict[str, tuple[int, float]] = field(default_factory=dict)
     drift: DriftRow | None = None   # the station's latest drift row
 
 
@@ -59,7 +61,8 @@ def _check_row(r) -> str | None:
         return "is_alias must be 0 or 1"
     for k in ("expect_add", "expect_drop"):
         v = r.get(k) or []
-        if not isinstance(v, list) or any(x not in SOURCES for x in v):
+        known = SOURCES if k == "expect_add" else (*SOURCES, *MODES)
+        if not isinstance(v, list) or any(x not in known for x in v):
             return "%s must list known sources" % k
     return None
 
@@ -121,8 +124,15 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
     # only when its station has the callsign of the site that sent it.
     designated = [r for r in activity.drift.values()
                   if r.station and r.sender and _callsign(r.station) == _callsign(r.sender)]
+    shares = {mode: usual_share(activity, mode) for mode in MODES}
     for st in stations:
         sa = StationActivity()
+        for mode, (parent, *_) in MODES.items():
+            rows = [activity.modes[(mode, n)] for n in st.reporters.get(parent, ())
+                    if (mode, n) in activity.modes]
+            whole = sum(w for _, w in rows)
+            if shares[mode] is not None and whole >= MODE_MIN_PARENT:
+                sa.modes[mode] = (sum(n for n, _ in rows), shares[mode] * whole)
         for source in SOURCES:
             keys = [(source, n) for n in st.reporters.get(source, ())]
             arrivals = [activity.last_arrival[k] for k in keys if k in activity.last_arrival]
