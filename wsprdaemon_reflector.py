@@ -10,12 +10,16 @@ Simple design:
   4. If ALL queues successful -> delete source file
   5. Rsync workers check free space on destination, then sync with --remove-source-files
 
+v2.7.0 changes:
+  - Receipts: one line per tarball verdict (queued or corrupt) in
+    /home/<login>/receipts/YYYY-MM-DD.tsv, written before the original goes.
+
 v2.6.5 changes:
   - FIX: Skip sync when disk space check times out (don't assume OK)
   - Treat timeout/error as "unknown" and skip sync to be safe
 """
 
-VERSION = "2.6.5"
+VERSION = "2.7.0"
 
 import sys as _sys
 if '--version' in _sys.argv:
@@ -31,12 +35,17 @@ import os
 import subprocess
 import threading
 import shutil
+import hashlib
+import stat
+import datetime
 import signal
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Set, Iterator
+from typing import Callable, Dict, List, Optional, Tuple, Set, Iterator
 import logging
 
 DEFAULT_CONFIG = {
+    'receipts_enabled': True,
+    'receipt_retain_days': 14,
     'incoming_pattern': '/home/*/uploads/*.tbz',
     'queue_base_dir': '/var/spool/wsprdaemon/reflector',
     'destinations': [],
@@ -473,14 +482,149 @@ def validate_tbz_file(filepath: str, timeout: int = 30) -> Tuple[Optional[bool],
                 pass
 
 
-def scan_upload_dirs(stop_event: threading.Event) -> Iterator[str]:
+# Resolved uploads dir -> login name, filled by scan_upload_dirs so a
+# symlinked `uploads` still maps back to its login.
+UPLOAD_DIR_LOGIN: Dict[str, str] = {}
+
+
+def receipt_login(filepath: str, home_dir: Path = Path('/home')) -> Optional[str]:
+    """Login that owns an uploaded file, or None."""
+    login = UPLOAD_DIR_LOGIN.get(os.path.dirname(filepath))
+    if login:
+        return login
+    try:
+        rel = Path(filepath).relative_to(home_dir)
+    except ValueError:
+        return None
+    if len(rel.parts) == 3 and rel.parts[1] == 'uploads':
+        return rel.parts[0]
+    return None
+
+
+class ReceiptLog:
+    """Appends one receipt line per tarball to <home>/<login>/receipts/YYYY-MM-DD.tsv."""
+
+    def __init__(self, home_dir: Path = Path('/home'), retain_days: int = 14,
+                 clock: Callable[[], float] = time.time):
+        self.home_dir = Path(home_dir)
+        self.retain_days = retain_days
+        self.clock = clock
+        # Current failure streak per login, kept in this process only.
+        # Each login warns once per streak, so one broken login never
+        # floods the log between healthy ones.
+        self.failures_by_login: Dict[Optional[str], int] = {}
+        self._last_prune: Optional[float] = None
+
+    @property
+    def failures(self) -> int:
+        """Total of every login's current failure streak."""
+        return sum(self.failures_by_login.values())
+
+    def record(self, filepath: str, verdict: str) -> None:
+        name = os.path.basename(filepath)
+        login: Optional[str] = None
+        try:
+            login = receipt_login(filepath, self.home_dir)
+            if not login:
+                return
+            if any(c in name for c in '\t\n\r'):
+                raise ValueError("tar name contains tab/newline/CR")
+            h = hashlib.sha256()
+            # Root runs this: never follow a planted symlink, never block on
+            # a FIFO, and hash only the regular file this fd names.
+            fd = os.open(filepath, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"{filepath} is not a regular file")
+                size = 0
+                while True:
+                    chunk = os.read(fd, 1 << 20)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    size += len(chunk)
+            finally:
+                os.close(fd)
+            now = datetime.datetime.fromtimestamp(self.clock(), datetime.timezone.utc)
+            line = (f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')}\t{login}\t{name}\t{size}\t"
+                    f"{h.hexdigest()}\t{verdict}\n")
+            rdir = self.home_dir / login / 'receipts'
+            # Root runs this. Every step works on an fd opened with
+            # O_NOFOLLOW, so a symlink swapped in after any check is refused,
+            # never followed. Modes are set only on what this call created,
+            # so an admin's own mode on an existing dir or file stays.
+            try:
+                os.mkdir(rdir, 0o700)
+                created_dir = True
+            except FileExistsError:
+                created_dir = False
+            try:
+                dfd = os.open(rdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as exc:
+                raise OSError(f"{rdir} is not a real directory: {exc}") from exc
+            fd = -1
+            try:
+                if created_dir:
+                    os.fchmod(dfd, 0o755)
+                # Write only into a dir we own that nobody else can write:
+                # otherwise the login could plant a FIFO or a hard link.
+                st = os.fstat(dfd)
+                if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                        or st.st_mode & 0o022):
+                    raise OSError(f"{rdir} is not owned by us, or others can write it")
+                fname = f"{now.strftime('%Y-%m-%d')}.tsv"
+                # O_NONBLOCK: a FIFO with no reader fails (ENXIO) at once
+                # instead of stopping the reflector.
+                flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+                try:
+                    fd = os.open(fname, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
+                    os.fchmod(fd, 0o644)
+                except FileExistsError:
+                    fd = os.open(fname, flags | os.O_CREAT, 0o644, dir_fd=dfd)
+                st = os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                        or st.st_uid != os.geteuid()):
+                    raise OSError(f"{rdir}/{fname} is not a regular single-link file we own")
+                os.write(fd, line.encode())
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                os.close(dfd)
+            self.failures_by_login.pop(login, None)
+        except Exception as exc:
+            streak = self.failures_by_login.get(login, 0) + 1
+            self.failures_by_login[login] = streak
+            if streak == 1:
+                try:
+                    log(f"receipt write failed for {name}: {exc} (further failures for this login silent until one succeeds)", "WARNING")
+                except Exception:
+                    pass
+
+    def prune(self) -> None:
+        try:
+            now = self.clock()
+            if self._last_prune is not None and now - self._last_prune < 3600:
+                return
+            self._last_prune = now
+            cutoff = (datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+                      - datetime.timedelta(days=self.retain_days))
+            for f in self.home_dir.glob('*/receipts/*.tsv'):
+                try:
+                    d = datetime.date.fromisoformat(f.stem)
+                    if d < cutoff:
+                        f.unlink()
+                except (ValueError, OSError):
+                    continue
+        except Exception:
+            pass
+
+
+def scan_upload_dirs(stop_event: threading.Event, home_dir: Path = Path('/home')) -> Iterator[str]:
     """Scan /home/*/uploads/ directories for files. Yields filepaths.
     
     Uses os.scandir() for fast, interruptible scanning.
     Checks stop_event between directories to allow quick shutdown.
     """
-    home_dir = Path('/home')
-    
     try:
         for user_entry in os.scandir(home_dir):
             if stop_event.is_set():
@@ -500,6 +644,8 @@ def scan_upload_dirs(stop_event: threading.Event) -> Iterator[str]:
             
             if not uploads_path.is_dir():
                 continue
+
+            UPLOAD_DIR_LOGIN[str(uploads_path)] = user_entry.name
             
             try:
                 for file_entry in os.scandir(uploads_path):
@@ -631,6 +777,11 @@ class FileScanner(threading.Thread):
         self.delete_patterns = config.get('delete_patterns', ['AI6VN_25*'])
         self.heartbeat_interval = config.get('heartbeat_interval', 60)
         self.tar_timeout = config.get('tar_timeout', 30)
+        self.receipts: Optional[ReceiptLog] = None
+        if config.get('receipts_enabled', True):
+            self.receipts = ReceiptLog(
+                home_dir=Path(config.get('receipts_home_dir', '/home')),
+                retain_days=config.get('receipt_retain_days', 14))
         
         # Track validated files by inode to avoid re-validating
         self.validated_inodes: Set[int] = set()
@@ -658,6 +809,8 @@ class FileScanner(threading.Thread):
             os.makedirs(self.quarantine_dir, exist_ok=True)
         
         while not self.stop_event.is_set():
+            if self.receipts:
+                self.receipts.prune()
             try:
                 self.scan_and_queue()
                 self.maybe_log_heartbeat()
@@ -827,6 +980,8 @@ class FileScanner(threading.Thread):
 
     def delete_corrupt_file(self, filepath: str, filename: str, reason: str):
         """Delete or quarantine a corrupt file."""
+        if self.receipts:
+            self.receipts.record(filepath, "corrupt")
         if self.quarantine_dir:
             try:
                 quarantine_path = os.path.join(self.quarantine_dir, filename)
@@ -899,6 +1054,8 @@ class FileScanner(threading.Thread):
                 self.corrupt_inodes.pop(inode, None)
                 self.inconclusive_inodes.pop(inode, None)
             
+            if self.receipts:
+                self.receipts.record(filepath, "queued")
             try:
                 os.unlink(filepath)
                 log(f"Deleted source: {filename} (queued to {success_count}/{total_dests} destinations)", "INFO")

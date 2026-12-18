@@ -745,3 +745,19 @@ wsprnet_validator.py missing --reporter AB4EJ --hours 24
 ```
 
 Tests: `tests/test_wsprnet_validator.py` (no ClickHouse needed).
+
+## Gateway receipts
+
+The reflector writes one receipt line per tarball verdict. The file is `/home/<login>/receipts/YYYY-MM-DD.tsv`, dated in UTC.
+Each line has six tab-separated columns: UTC time, login, tar name, size in bytes, sha256, verdict.
+The verdict is `queued` or `corrupt`. The reflector writes `queued` once every destination queue holds the tarball, before it deletes the source. It writes `corrupt` before it deletes or quarantines a bad file.
+A receipt never holds a tarball, only its name, size and hash.
+The `noisegraphs` login gets receipts like any other login.
+The scanner reads only `uploads/`, so it never reads the `receipts/` directory.
+The reflector keeps receipts for 14 days (`receipt_retain_days`) and prunes them hourly. Set `receipts_enabled` to false to turn them off.
+A receipt failure never changes queueing, deletion or corrupt handling. The reflector logs it and counts it.
+The count lives in the reflector process, one streak per login. Each login warns once when its streak starts. A success for that login ends its streak.
+A verdict line can repeat. This happens when the reflector cannot delete the original, so it judges the same file again next cycle. The station drops repeats by sha256.
+The reflector opens the receipts directory and the day file with `O_NOFOLLOW`, so it never follows a symlink. It sets 0755 and 0644 only on what it creates. An admin's own mode on an existing directory or file stays.
+The reflector writes only into a receipts directory it owns that nobody else can write. It writes only to a regular, single-link day file it owns. It opens that file non-blocking, so a planted FIFO fails at once and never stalls the queue.
+`receipts_home_dir` exists for tests. It defaults to `/home`.
