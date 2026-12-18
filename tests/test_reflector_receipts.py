@@ -361,6 +361,7 @@ def test_existing_day_file_mode_left_alone(tmp_path):
     p = _mk(tmp_path, "alice")
     rd = tmp_path / "alice" / "receipts"
     rd.mkdir()
+    rd.chmod(0o755)
     f = rd / "2025-12-19.tsv"
     f.write_text("")
     f.chmod(0o640)
@@ -383,3 +384,58 @@ def test_broken_login_interleaved_with_healthy_warns_once(tmp_path, caplog):
     assert r.failures == 2
     assert r.failures_by_login == {"alice": 2}
     assert len((tmp_path / "bob" / "receipts" / "2025-12-19.tsv").read_text().splitlines()) == 2
+
+
+# ---- Final review: G4 (a login-writable receipts dir cannot stall or
+# redirect root).  st_uid checks compare against os.geteuid(), which in
+# these tests is the test process's own euid, so tmp_path dirs count as
+# "owned by the reflector".
+
+def test_fifo_at_day_file_name_refused_without_hang(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir(mode=0o755)
+    os.mkfifo(rd / "2025-12-19.tsv")
+    r = _log(tmp_path)
+    t = threading.Thread(target=r.record, args=(p, "queued"), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive()
+    assert r.failures == 1
+
+
+def test_hard_linked_day_file_refused_target_untouched(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir(mode=0o755)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep\n")
+    os.link(victim, rd / "2025-12-19.tsv")
+    r = _log(tmp_path)
+    r.record(p, "queued")
+    assert victim.read_text() == "keep\n"
+    assert r.failures == 1
+
+
+def test_world_writable_receipts_dir_refused(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir()
+    rd.chmod(0o777)
+    r = _log(tmp_path)
+    r.record(p, "queued")
+    assert not list(rd.iterdir())
+    assert (rd.stat().st_mode & 0o777) == 0o777
+    assert r.failures == 1
+
+
+def test_receipts_dir_owned_by_euid_0755_writes(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir()
+    rd.chmod(0o755)
+    assert rd.stat().st_uid == os.geteuid()
+    r = _log(tmp_path)
+    r.record(p, "queued")
+    assert len((rd / "2025-12-19.tsv").read_text().splitlines()) == 1
+    assert r.failures == 0

@@ -566,13 +566,25 @@ class ReceiptLog:
             try:
                 if created_dir:
                     os.fchmod(dfd, 0o755)
+                # Write only into a dir we own that nobody else can write:
+                # otherwise the login could plant a FIFO or a hard link.
+                st = os.fstat(dfd)
+                if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                        or st.st_mode & 0o022):
+                    raise OSError(f"{rdir} is not owned by us, or others can write it")
                 fname = f"{now.strftime('%Y-%m-%d')}.tsv"
-                flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+                # O_NONBLOCK: a FIFO with no reader fails (ENXIO) at once
+                # instead of stopping the reflector.
+                flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
                 try:
                     fd = os.open(fname, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
                     os.fchmod(fd, 0o644)
                 except FileExistsError:
                     fd = os.open(fname, flags | os.O_CREAT, 0o644, dir_fd=dfd)
+                st = os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                        or st.st_uid != os.geteuid()):
+                    raise OSError(f"{rdir}/{fname} is not a regular single-link file we own")
                 os.write(fd, line.encode())
             finally:
                 if fd >= 0:
