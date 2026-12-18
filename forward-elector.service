@@ -8,15 +8,12 @@
 # picks the first candidate every reachable elector calls healthy.
 # Rules and the incident behind them: forward_election.py.
 #
-# Standard library only: runs on the gateway's system python3, from the
-# wsprdaemon user's checkout (git pull there deploys it).
-#
-# Operator setup (each gateway):
-#   1. mkdir -p /var/lib/wsprdaemon/forward_elector
-#      chown wsprdaemon:wsprdaemon /var/lib/wsprdaemon/forward_elector
-#   2. cp forward-elector.service /etc/systemd/system/
-#      systemctl daemon-reload && systemctl enable --now forward-elector
-#   3. check:  curl -s http://10.112.0.1:8098/wsprnet.json   (gw2: 10.112.0.2)
+# Standard library only: runs on the gateway's system python3 from
+# /usr/local/lib/wsprdaemon/, NOT from a checkout (see
+# install-forward-elector.sh for why).  Install or update:
+#   copy install-forward-elector.sh, forward_election.py, forward_elector.py
+#   and this file to the gateway, then: sudo bash install-forward-elector.sh
+# Check:  curl -s http://10.112.0.1:8098/wsprnet.json   (gw2: 10.112.0.2)
 # Optional /etc/default/forward-elector:
 #   FORWARD_ELECTOR_PIN="wsprnet=wd30 pskreporter=wd30"   # operator override
 #   FORWARD_ELECTOR_BIND=10.112.0.1                       # default: wg-mesh address
@@ -36,7 +33,7 @@ Type=simple
 User=wsprdaemon
 Group=wsprdaemon
 EnvironmentFile=-/etc/default/forward-elector
-ExecStart=/usr/bin/python3 /home/wsprdaemon/wsprdaemon-server/forward_elector.py
+ExecStart=/usr/bin/python3 /usr/local/lib/wsprdaemon/forward_elector.py
 Restart=always
 RestartSec=10s
 StandardOutput=journal

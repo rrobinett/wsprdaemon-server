@@ -660,7 +660,9 @@ port 9000, which answered all night.
 
 **Rollout** (not yet done as of this commit): wd10/wd20 to current main;
 install both forwarders there in dry-run with the wd30 pin kept; start
-`forward-elector` on both gateways and watch the documents; failover drills;
+`forward-elector` on both gateways (`install-forward-elector.sh`: copies the
+files to /usr/local/lib/wsprdaemon, never pulls a gateway checkout) and
+watch the documents; failover drills;
 then remove the pins.
 
 Tests: `tests/test_forward_election.py` (53, incl. drills: Dec-17 disk
