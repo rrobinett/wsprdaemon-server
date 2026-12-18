@@ -663,7 +663,7 @@ install both forwarders there in dry-run with the wd30 pin kept; start
 `forward-elector` on both gateways and watch the documents; failover drills;
 then remove the pins.
 
-Tests: `tests/test_forward_election.py` (51, incl. drills: Dec-17 disk
+Tests: `tests/test_forward_election.py` (53, incl. drills: Dec-17 disk
 full, wd30 unreachable, one gateway cut off, recovery, never-installed
 forwarder, restart) — no ClickHouse or network.  Mutation-checked.
 

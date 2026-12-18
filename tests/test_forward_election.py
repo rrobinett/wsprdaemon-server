@@ -128,6 +128,38 @@ def test_a_quiet_leader_that_is_up_to_date_is_NOT_stalled():
     assert fe.problems(o, T0 - 60, T0) == []
 
 
+def test_a_leader_with_no_last_ok_yet_is_NOT_stalled():
+    """First live probe, 2026-12-18: wd30 had just restarted, last_ok_at
+    was NULL, and read as 1970 it looked stalled for 29,960,327 minutes."""
+    o = _ok_obs(T0, role="leader", posted=T0 - 4 * 3600, last_ok=None)
+    assert fe.problems(o, T0 - 60, T0) == []
+
+
+def test_a_restarted_forwarder_reports_its_start_as_last_ok():
+    with tempfile.TemporaryDirectory() as tmp:
+        seen = {}
+
+        class HB:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(self):
+                return self
+
+            def update(self, **kw):
+                seen.update(kw)
+
+            def stop(self):
+                pass
+        cfg = wf.ForwarderConfig(this_host="wd30", pin_leader="wd30",
+                                 watermark_path=Path(tmp) / "wm", once=True)
+        with mock.patch.object(fe, "Heartbeat", HB), \
+             mock.patch.object(wf, "fetch_pending", side_effect=RuntimeError("x")):
+            wf._STOP = False
+            wf.run_loop(cfg, ch_client_factory=FakeCH)
+        assert seen["ok"] is not None
+
+
 def test_an_idle_server_is_never_stalled():
     o = _ok_obs(T0, role="idle", posted=None, last_ok=None)
     assert fe.problems(o, T0 - 60, T0) == []

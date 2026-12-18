@@ -512,7 +512,8 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                           log=logger.warning).start()
     role_path = cfg.watermark_path.with_name("role")
     last_role = fe.read_role(role_path)
-    last_ok: Optional[datetime] = None
+    # Until the first clean pass, "last good" is the start (see wsprnet's).
+    last_ok: Optional[datetime] = datetime.now(timezone.utc)
     was_leader: Optional[bool] = None
     if cfg.pin_leader is not None:
         logger.info(

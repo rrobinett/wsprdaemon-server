@@ -1032,7 +1032,10 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                           log=logger.warning).start()
     role_path = cfg.watermark_path.with_name("role")
     last_role = fe.read_role(role_path)
-    last_ok: Optional[datetime] = None
+    # ⛔ Until the first clean pass, "last good" is the start: None read as
+    # "never" and made every freshly restarted leader look stalled since
+    # 1970 (first live probe, 2026-12-18).
+    last_ok: Optional[datetime] = datetime.now(timezone.utc)
     last_error = ""
     # One instance for the life of the loop, so a failing lookup warns once
     # per failure streak rather than once per pass.

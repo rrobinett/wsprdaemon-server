@@ -158,7 +158,11 @@ def problems(obs: Observation, freshest_ingest: Optional[float], now: float) -> 
                    else "newest row %d min behind the freshest server" % (behind // 60))
     if obs.status_updated is None or now - obs.status_updated > STATUS_STALE_S:
         out.append("forwarder not running (no status row in %d min)" % (STATUS_STALE_S // 60))
-    elif obs.status_role == "leader" and obs.newest_ingest and obs.posted_through:
+    elif obs.status_role == "leader" and obs.newest_ingest and obs.posted_through \
+            and obs.last_ok_at:
+        # No last_ok_at at all: an older forwarder, or one not yet past its
+        # first pass.  Unknown is not stalled; staleness of the row covers
+        # a dead forwarder.
         behind = obs.newest_ingest - obs.posted_through
         quiet = now - (obs.last_ok_at or 0)
         if behind > LEADER_BEHIND_S and quiet > LEADER_STALL_S:
