@@ -14,6 +14,13 @@ Two rules keep the board from shouting about one fault many times:
   guard needs at least INGEST_MIN_STATIONS stations with history: in a smaller
   fleet a majority is one or two stations, too few to blame the server.
 
+wsprnet_lag: a station whose proxied WSPR spots reached wd30 but not wsprnet
+(see sources.WsprnetLag).  It follows the same one-cause rule: when more than
+half the judged stations lag at once, the fault is wd30's forwarder (or
+wsprnet), so one wsprnet_lag finding on wd30 replaces theirs.  Dec 2026: wd30's
+root disk fell under the gateways' 25%-free rule, wd30 took no data for 16 h,
+and every proxied site vanished from wsprnet while each station looked healthy.
+
 A client is quiet by one of two rules, chosen by how its source behaves:
 - wspr_noise arrives every 2 minutes, day and night: quiet after its usual gap
   x QUIET_FACTOR (floored at QUIET_MIN_S);
@@ -59,6 +66,10 @@ INGEST_MIN_STATIONS = 4
 
 INGEST_STATION = "wd30"
 
+# A station lags wsprnet with at least this many pending spots: a lone spot
+# wsprnet refused must not raise an alarm.
+WSPRNET_MIN_PENDING = 10
+
 # The drift report: a row older than this is stale, and says nothing.
 DRIFT_STALE_S = 48 * 3600
 # A test whose exception ended arrives as a fault with this detail prefix.
@@ -68,7 +79,7 @@ TEST_ENDED = "temporary test ended"
 @dataclass(frozen=True)
 class Finding:
     station: str
-    check: str      # off_air | client_quiet | never_started | activity_low | ingest_stalled | drift_fault | test_restore
+    check: str      # off_air | client_quiet | never_started | activity_low | ingest_stalled | wsprnet_lag | drift_fault | test_restore
     subject: str    # source name, or ""
     numbers: dict   # the inputs the verdict used; JSON-serialisable
 
@@ -345,11 +356,39 @@ def evaluate(stations: list[Station], acts: dict[str, StationActivity], now: dat
         out += _source_findings(st, sa, now, alarm_hours.get(st.name, set()), expected, live_quiet)
     for st in stations:
         out += _drift_findings(st, acts.get(st.name) or StationActivity(), now)
+    out += _wsprnet_findings(stations, acts, set(off))
     if stalled:
         out.append(Finding(INGEST_STATION, "ingest_stalled", "",
                            {"n_silent": len(off), "n_with_history": len(with_history),
                             "silent": sorted(off)}))
     return out
+
+
+def _wsprnet_findings(stations: list[Station], acts: dict[str, StationActivity],
+                      skip: set[str]) -> list[Finding]:
+    """One finding per lagging station, or one on wd30 when most lag at once.
+    skip: stations already off the air (their silence is the alarm)."""
+    judged, lagging = [], []
+    for st in stations:
+        lag = (acts.get(st.name) or StationActivity()).wsprnet
+        if lag is None or st.name in skip:
+            continue
+        judged.append(st.name)
+        if lag.pending >= WSPRNET_MIN_PENDING:
+            lagging.append((st.name, lag))
+    if not lagging:
+        return []
+    if len(judged) >= INGEST_MIN_STATIONS and len(lagging) > len(judged) / 2:
+        oldest = min(lag.rx_last for _, lag in lagging)
+        return [Finding(INGEST_STATION, "wsprnet_lag", "",
+                        {"n_lagging": len(lagging), "n_judged": len(judged),
+                         "pending": sum(lag.pending for _, lag in lagging),
+                         "oldest_rx_last_utc": _unix(oldest),
+                         "lagging": sorted(n for n, _ in lagging)})]
+    return [Finding(n, "wsprnet_lag", "wspr_spots",
+                    {"pending": lag.pending, "rx_last_utc": _unix(lag.rx_last),
+                     "wd_last_utc": _unix(lag.wd_last)})
+            for n, lag in lagging]
 
 
 def verdict(station: Station, sa: StationActivity, findings: list[Finding]) -> str:

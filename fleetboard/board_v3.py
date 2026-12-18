@@ -9,7 +9,7 @@ without a schema-2 report of its own) goes out as NULL, so the page can say
 "not reported yet".  An instrument publishes type, model and state only.
 
 An alarm keeps today's key (map name, check, subject) and gains a level:
-fleet (ingest_stalled), station (drift_fault, test_restore, and off_air when
+fleet (ingest_stalled, and wsprnet_lag on wd30), station (drift_fault, test_restore, and off_air when
 every receiver of the station is off the air) or receiver (the rest).
 
 worst runs off > warn > ok > grey.  Rank orders each table as board.build
@@ -182,7 +182,8 @@ def _levels(fleet, live):
     off = {a.station for a in live if a.check == "off_air"}
     out = []
     for a in live:
-        if a.check == "ingest_stalled":
+        if a.check == "ingest_stalled" or (a.check == "wsprnet_lag"
+                                           and a.station == INGEST_STATION):
             out.append(("fleet", INGEST_STATION, None))
             continue
         rec = fleet.receivers.get(a.station)

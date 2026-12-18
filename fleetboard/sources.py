@@ -50,6 +50,24 @@ DRIFT_WINDOW_DAYS = 30
 # ignored, so it can neither win "latest" nor keep a station looking fresh.
 DRIFT_FUTURE_S = 600
 
+# wsprnet delivery of proxied spots (proxy_upload = 1): wd30's wsprnet-forwarder
+# posts them, the scraper reads them back into wspr.rx.  A proxied spot that
+# reached wd30 over WSPRNET_SETTLE_S ago and is newer than the reporter's last
+# spot in wspr.rx is pending: wsprnet should hold it by now.  The forwarder posts
+# every 5 min after a 2 min settle, so an hour is far past normal.  Only
+# reporters wspr.rx has seen in WSPRNET_RX_WINDOW_DAYS are judged: a merged site
+# posts under another name (KPH1 -> KPH), and its own name never appears there.
+WSPRNET_SETTLE_S = 3600
+WSPRNET_WINDOW_HOURS = 48
+WSPRNET_RX_WINDOW_DAYS = 7
+
+
+@dataclass(frozen=True)
+class WsprnetLag:
+    rx_last: datetime       # the reporter's newest spot on wsprnet (wspr.rx), naive UTC
+    wd_last: datetime       # its newest proxied spot on wd30, naive UTC
+    pending: int            # proxied spots past the settle time and still not on wsprnet
+
 
 @dataclass(frozen=True)
 class DriftRow:
@@ -116,6 +134,7 @@ class Activity:
     hourly: dict[Key, dict[datetime, int]] = field(default_factory=dict)
     drift: dict[str, DriftRow] = field(default_factory=dict)  # reporter_id -> latest row
     hosts: dict[str, HostReport] = field(default_factory=dict)  # station -> newest report
+    wsprnet: dict[str, WsprnetLag] = field(default_factory=dict)  # wspr_spots reporter -> lag
 
 
 def _lit(t: datetime) -> str:
@@ -187,6 +206,21 @@ def queries(now: datetime) -> dict[str, str]:
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"AND (station != '' OR hostname != '') "
         f"ORDER BY skey, ingested_at DESC LIMIT 1 BY skey"
+    )
+    settled = f"{_lit(now)} - INTERVAL {WSPRNET_SETTLE_S} SECOND"
+    recent = f"{_lit(now)} - INTERVAL {WSPRNET_WINDOW_HOURS} HOUR"
+    proxied = (f"SELECT DISTINCT rx_sign FROM wsprdaemon.spots WHERE proxy_upload = 1 "
+               f"AND ingested_at > {recent} AND time > {recent} - INTERVAL 1 DAY")
+    out["wsprnet_lag"] = (
+        f"SELECT s.rx_sign AS reporter, r.rx_last, max(s.time), "
+        f"countIf(s.time > r.rx_last AND s.ingested_at < {settled}) "
+        f"FROM wsprdaemon.spots AS s INNER JOIN ("
+        f"SELECT rx_sign, max(time) AS rx_last FROM wspr.rx "
+        f"WHERE time > {_lit(now)} - INTERVAL {WSPRNET_RX_WINDOW_DAYS} DAY "
+        f"AND rx_sign IN ({proxied}) GROUP BY rx_sign) AS r ON s.rx_sign = r.rx_sign "
+        f"WHERE s.proxy_upload = 1 AND s.ingested_at > {recent} "
+        f"AND s.time > {recent} - INTERVAL 1 DAY "
+        f"GROUP BY reporter, r.rx_last"
     )
     out["drift_future"] = (
         f"SELECT reporter_id AS reporter, count() FROM {DRIFT_TABLE} "
@@ -295,6 +329,11 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
                 del hosts[other]
             machine.setdefault(host_key, []).append(key)
         hosts[key] = report
+    wsprnet: dict[str, WsprnetLag] = {}
+    for rep, rx_last, wd_last, pending in results.get("wsprnet_lag", []):
+        if rx_last is None or wd_last is None:
+            continue
+        wsprnet[rep] = WsprnetLag(_naive_utc(rx_last), _naive_utc(wd_last), int(pending))
     return Activity(
         drift=drift,
         hosts=hosts,
@@ -302,6 +341,7 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         days_active={k: frozenset(v) for k, v in days.items()},
         usual_gap_s=gap,
         hourly=hourly,
+        wsprnet=wsprnet,
     )
 
 

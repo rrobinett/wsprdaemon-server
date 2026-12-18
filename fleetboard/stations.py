@@ -14,7 +14,7 @@ from datetime import date, datetime
 
 from sigmondb.ingest import _callsign
 
-from .sources import SOURCES, Activity, DriftRow
+from .sources import SOURCES, Activity, DriftRow, WsprnetLag
 
 MAP_KEYS = ("name", "grid6", "source", "reporter", "is_alias", "expect_add", "expect_drop")
 _REQUIRED = ("name", "source", "reporter")
@@ -37,6 +37,7 @@ class StationActivity:
     usual_gap_s: dict[str, float] = field(default_factory=dict)
     hourly: dict[str, dict[datetime, int]] = field(default_factory=dict)
     drift: DriftRow | None = None   # the station's latest drift row
+    wsprnet: WsprnetLag | None = None   # its proxied WSPR spots against wspr.rx
 
 
 def _check_row(r) -> str | None:
@@ -141,6 +142,11 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
                     for t, n in h.items():
                         total[t] = total.get(t, 0) + n
                 sa.hourly[source] = total
+        # Several wspr_spots reporters: the one furthest behind speaks for the station.
+        lags = [activity.wsprnet[n] for n in st.reporters.get("wspr_spots", ())
+                if n in activity.wsprnet]
+        if lags:
+            sa.wsprnet = max(lags, key=lambda x: x.pending)
         # A drift row names the station's own reporter id.  Only the mapped
         # reporter ids count (aliases included), never the display name.
         names = set().union(*(set(v) for v in st.reporters.values()))
