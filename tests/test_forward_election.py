@@ -574,7 +574,7 @@ def _forwarder_run(docs, this_host, role="", own_ago_min=2):
                                  once=True, skip_known=False, settle_sec=0)
         seen = {}
 
-        def fetch(client, *, since, batch_size, until=None):
+        def fetch(client, *, since, batch_size, until=None, desc=False):
             seen["since"] = since
             return []
         with mock.patch.object(wf, "fetch_documents", return_value=docs), \

@@ -982,7 +982,9 @@ def test_the_loop_advances_the_watermark_to_the_CUT_not_to_the_batch_high():
     with tempfile.TemporaryDirectory() as tmp:
         wm = _loop_once(tmp, rows, leader=True,
                         forward=lambda *a, **k: (1, 0, T0))
-        assert wm == T0, (
+        # One second BELOW the cut: `> T0` would skip the unread rest of
+        # T0's ingested_at value (forward_cursor.py, 2026-12-18).
+        assert wm == T0 - timedelta(seconds=1), (
             "the watermark must stop where wsprnet stopped reading, "
             "not at the newest row in the batch")
 

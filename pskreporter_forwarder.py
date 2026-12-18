@@ -58,19 +58,26 @@ from typing import Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger("pskreporter-forwarder")
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 # ── Constants / defaults ────────────────────────────────────────────────────
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forward_election as fe  # noqa: E402
+import forward_cursor as fc  # noqa: E402
 
 SERVICE = "pskreporter"
 DEFAULT_WATERMARK_PATH = Path("/var/lib/wsprdaemon/pskreporter_forwarder/watermark")
 DEFAULT_DB_HOST = "localhost"
 DEFAULT_DB_NATIVE_PORT = 9000
-DEFAULT_BATCH = 500              # rows per poll cycle
+# ⛔ Was 500.  wd30 ingests ~600,000 forwardable rows an hour (Dec 2026),
+# up to 14,926 of them sharing one ingested_at; 500 per 30 s poll could
+# never keep up, and (before forward_cursor.trim_group) every pass skipped
+# the rest of the group it stopped in: 82 % of spots never left.
+DEFAULT_BATCH = 20000            # rows per fetch
+DEFAULT_CATCHUP_AFTER_SEC = 600  # newest-first catch-up beyond this lag
+DEFAULT_BACKLOG_BATCH = 20000
 DEFAULT_POLL_SEC = 30            # poll cadence when leader
 DEFAULT_LEADER_POLL_SEC = 60     # leader-flag refresh cadence
 DEFAULT_HTTP_TIMEOUT = 5
@@ -226,6 +233,8 @@ def fetch_pending(
     *,
     since: datetime,
     batch_size: int,
+    until: Optional[datetime] = None,
+    desc: bool = False,
     db: str = "psk",
     table: str = "spots",
 ) -> List[PskRow]:
@@ -235,18 +244,34 @@ def fetch_pending(
     tx_call are quietly skipped — those aren't sendable to PSKReporter
     (no station-of-origin or no caller).  Time-ordering keeps the
     watermark advance simple.
+
+    `until` bounds ingested_at from above, inclusive; `desc` reads newest
+    first (the backlog, forward_cursor.py).  The result's `.fetched` is
+    the row count BEFORE the skip above: whether a fetch hit its LIMIT is
+    decided on that, never on what survived the skip (a pass that dropped
+    one unsendable row looked short, and the loop slept instead of
+    draining).
     """
+    order = ("ORDER BY ingested_at DESC, mode, rx_sign, time, frequency "
+             if desc else "ORDER BY ingested_at, mode, rx_sign, time, frequency ")
     sql = (
         f"SELECT time, ingested_at, mode, rx_sign, rx_loc, tx_call, "
         f"grid, frequency, snr_db, dt "
         f"FROM {db}.{table} "
         f"WHERE forward_to_pskreporter = 1 "
         f"  AND ingested_at > %(since)s "
-        f"ORDER BY ingested_at, mode, rx_sign, time, frequency "
-        f"LIMIT %(lim)s"
+        + ("  AND ingested_at <= %(until)s " if until is not None else "")
+        + order + "LIMIT %(lim)s"
     )
-    rows = ch_client.execute(sql, {"since": since, "lim": batch_size})
-    out: List[PskRow] = []
+    params = {"since": since, "lim": batch_size}
+    if until is not None:
+        params["until"] = until
+    rows = ch_client.execute(sql, params)
+    out = _Fetched()
+    out.fetched = len(rows)
+    if rows:
+        last = rows[-1][1]
+        out.last_ingested = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
     for r in rows:
         (rtime, ringested, rmode, rxs, rxl, txc,
          grid, freq, snr, dt) = r
@@ -268,6 +293,26 @@ def fetch_pending(
             dt=float(dt) if dt is not None else None,
         ))
     return out
+
+
+class _Fetched(list):
+    """Rows, plus how many the query returned and the last one's
+    ingested_at, both counted before unsendable rows were skipped."""
+    fetched: int = 0
+    last_ingested: Optional[datetime] = None
+
+
+def newest_ingested(ch_client, *, since: datetime, db: str = "psk",
+                    table: str = "spots") -> Optional[datetime]:
+    """The newest forwardable ingested_at after `since`, or None."""
+    got = ch_client.execute(
+        f"SELECT max(ingested_at) FROM {db}.{table} "
+        f"WHERE forward_to_pskreporter = 1 AND ingested_at > %(since)s",
+        {"since": since})
+    t = got[0][0] if got and got[0] else None
+    if t is None or getattr(t, "year", 1970) <= 1970:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 PSK_REPORTER_DB    = "psk"
@@ -488,6 +533,10 @@ class ForwarderConfig:
     # the gw1 elector is stood up.
     pin_leader: Optional[str] = None
     psk_cache: Dict[Tuple[str, str], object] = field(default_factory=dict)
+    # Newest-first catch-up (forward_cursor.py); 0 = off.  Off in this
+    # object, DEFAULT_CATCHUP_AFTER_SEC from the command line.
+    catchup_after_sec: int = 0
+    backlog_batch: int = DEFAULT_BACKLOG_BATCH
 
 
 def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
@@ -512,6 +561,11 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                           log=logger.warning).start()
     role_path = cfg.watermark_path.with_name("role")
     last_role = fe.read_role(role_path)
+    backlog = fc.Backlog.load(cfg.watermark_path.with_name("backlog.json"),
+                              log=logger.error)
+    if backlog:
+        logger.warning("backlog to catch up, newest first: %s",
+                       backlog.rows_pending_hint())
     # Until the first clean pass, "last good" is the start (see wsprnet's).
     last_ok: Optional[datetime] = datetime.now(timezone.utc)
     was_leader: Optional[bool] = None
@@ -555,62 +609,121 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                                    why, watermark.isoformat())
                     watermark = start
                     write_watermark(cfg.watermark_path, watermark)
+                if last_role != "leader":
+                    backlog.clear()
             role = ("dry-run" if cfg.dummy else "leader") if is_leader else "idle"
             if role != last_role:
                 fe.write_role(role_path, role, log=logger.warning)
                 last_role = role
             was_leader = is_leader
+        oldest = backlog.oldest()
         status.update(role=last_role or "idle",
-                      posted=watermark if last_role == "leader" else None,
+                      posted=(min(oldest, watermark) if oldest else watermark)
+                      if last_role == "leader" else None,
                       ok=last_ok, error=leader.last_error or "")
 
         if not is_leader:
-            # Idle.  Keep watermark fresh-ish so failover finds a small
-            # lookback window, not a year-old replay.  Bump only when
-            # the source has clearly moved past us.
+            # Idle.  Keep watermark fresh so failover finds a small
+            # lookback window, not a year-old replay.
+            # ⛔ To the NEWEST row.  This used fetch_pending(batch_size=1),
+            # which is the OLDEST row after the cursor: an idle server
+            # crept forward one row per poll while ~10,000 arrived a
+            # minute (wd10/wd20, 2026-12-18).
             try:
-                rows = fetch_pending(
-                    ch, since=watermark, batch_size=1,
-                    # Use a tiny LIMIT just to find the max ingested_at.
-                )
-                if rows:
-                    new_wm = max(r.ingested_at for r in rows)
-                    if new_wm > watermark:
-                        watermark = new_wm
-                        write_watermark(cfg.watermark_path, watermark)
+                new_wm = newest_ingested(ch, since=watermark)
+                if new_wm is not None and new_wm > watermark:
+                    watermark = new_wm
+                    write_watermark(cfg.watermark_path, watermark)
             except Exception as exc:
                 logger.warning("idle-watermark refresh failed: %s", exc)
             _interruptible_sleep(cfg.poll_sec)
             continue
 
-        # Leader path: ship until either the batch goes empty or stop is set.
+        # Leader path.  ⚡ Newest first when behind: set the gap aside and
+        # post live rows first, then one backlog batch (forward_cursor.py).
+        split = fc.floor_second(datetime.now(timezone.utc) - timedelta(seconds=60))
+        if fc.should_set_aside(watermark, split, cfg.catchup_after_sec) \
+                and backlog.set_aside(watermark, split):
+            logger.warning("behind by %s: set aside %s..%s to send newest "
+                           "first; live rows go first from here",
+                           split - watermark, watermark.isoformat(),
+                           split.isoformat())
+            watermark = split
+            write_watermark(cfg.watermark_path, watermark)
+
+        def whole_group(t):
+            return fetch_pending(ch, since=t - fc.ONE_SECOND,
+                                 batch_size=10 ** 7, until=t)
         try:
-            rows = fetch_pending(
-                ch, since=watermark, batch_size=cfg.batch_size,
-            )
+            raw = fetch_pending(ch, since=watermark, batch_size=cfg.batch_size)
+            # ⛔ Never stop the cursor inside one ingested_at value.
+            rows, full, bound = fc.trim_group(
+                raw, cfg.batch_size, fetched=getattr(raw, "fetched", None),
+                edge=getattr(raw, "last_ingested", None),
+                fetch_group=whole_group)
         except Exception as exc:
             logger.exception("fetch_pending failed: %s", exc)
             _interruptible_sleep(cfg.poll_sec)
             continue
         last_ok = datetime.now(timezone.utc)
-        if not rows:
-            _interruptible_sleep(cfg.poll_sec)
-            continue
-        overrides = load_declared_identities(ch)
-        enq = forward_rows(rows, psk_cache=cfg.psk_cache,
-                           overrides=overrides, dummy=cfg.dummy)
-        new_wm = max(r.ingested_at for r in rows)
-        watermark = new_wm
-        write_watermark(cfg.watermark_path, watermark)
-        logger.info("leader: enqueued %d/%d rows; watermark now %s",
-                    enq, len(rows), watermark.isoformat())
+        if rows:
+            overrides = load_declared_identities(ch)
+            enq = forward_rows(rows, psk_cache=cfg.psk_cache,
+                               overrides=overrides, dummy=cfg.dummy)
+            logger.info("leader: enqueued %d/%d rows; watermark now %s",
+                        enq, len(rows), (bound or max(r.ingested_at for r in rows)).isoformat())
+        new_wm = bound if full else (max(r.ingested_at for r in rows) if rows else None)
+        if new_wm is not None and new_wm > watermark:
+            watermark = new_wm
+            write_watermark(cfg.watermark_path, watermark)
+        if backlog:
+            more = _backlog_step(ch, cfg, backlog)
+            full = full or more
         # If we got a full batch, loop again immediately to drain.
-        if len(rows) >= cfg.batch_size:
+        if full:
             continue
         _interruptible_sleep(cfg.poll_sec)
     status.stop()
     logger.info("stop requested; exiting")
     return 0
+
+
+def _backlog_step(ch, cfg: ForwarderConfig, backlog: "fc.Backlog") -> bool:
+    """Send one batch of the newest backlog range, newest first.  True
+    while more backlog remains."""
+    r = backlog.ranges[0]
+
+    def whole_group(t):
+        return fetch_pending(ch, since=t - fc.ONE_SECOND,
+                             batch_size=10 ** 7, until=t)
+    try:
+        raw = fetch_pending(ch, since=r.low, until=r.high,
+                            batch_size=cfg.backlog_batch, desc=True)
+        rows, full, bound = fc.trim_group(
+            raw, cfg.backlog_batch, desc=True,
+            fetched=getattr(raw, "fetched", None),
+            edge=getattr(raw, "last_ingested", None), fetch_group=whole_group)
+    except Exception as exc:
+        logger.warning("backlog fetch failed: %s", exc)
+        return False
+    if not full and not rows:
+        backlog.finish_current()
+        logger.warning("backlog range %s..%s done", r.low.isoformat(),
+                       r.high.isoformat())
+        return bool(backlog)
+    overrides = load_declared_identities(ch)
+    enq = forward_rows(rows, psk_cache=cfg.psk_cache, overrides=overrides,
+                       dummy=cfg.dummy) if rows else 0
+    # Complete down through `bound`; next time start just below it.
+    nxt = bound - fc.ONE_SECOND if full else None
+    if nxt is None:
+        backlog.finish_current()
+    else:
+        backlog.done_through(nxt)
+    logger.info("backlog: enqueued %d/%d rows, newest first; %s", enq,
+                len(rows), "pending: " + backlog.rows_pending_hint()
+                if backlog else "caught up")
+    return bool(backlog)
 
 
 def _interruptible_sleep(seconds: float) -> None:
@@ -653,6 +766,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "single-server staging rollouts before the gw1 "
                         "elector is in place. Also reads "
                         "PSKREPORTER_FORWARDER_PIN_LEADER env var.")
+    p.add_argument("--catchup-after-sec", type=int,
+                   default=int(os.environ.get(
+                       "PSKREPORTER_FORWARDER_CATCHUP_AFTER_SEC")
+                       or DEFAULT_CATCHUP_AFTER_SEC),
+                   help="behind by more than this, send the gap newest "
+                        "first after the live rows (0 = oldest first). "
+                        "Env: PSKREPORTER_FORWARDER_CATCHUP_AFTER_SEC")
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     p.add_argument("-v", "--verbose", action="count", default=0)
     args = p.parse_args(argv)
@@ -679,6 +799,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         poll_sec=args.poll_sec,
         leader_poll_sec=args.leader_poll_sec,
         dummy=args.dummy,
+        catchup_after_sec=max(0, args.catchup_after_sec),
         pin_leader=args.pin_leader,
     )
     return run_loop(cfg)

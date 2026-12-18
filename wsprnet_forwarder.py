@@ -63,10 +63,11 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("wsprnet_forwarder")
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forward_election as fe  # noqa: E402
+import forward_cursor as fc  # noqa: E402
 
 SERVICE = "wsprnet"
 DEFAULT_WATERMARK_PATH = Path("/var/lib/wsprdaemon/wsprnet_forwarder/watermark")
@@ -162,6 +163,8 @@ DEFAULT_POST_INTERVAL_SEC = 300
 # latency only -- wsprnet stores the spot's own time.  0 restores 1.2.0
 # behaviour exactly: no delay, no sibling query.
 DEFAULT_SETTLE_SEC = 120
+DEFAULT_CATCHUP_AFTER_SEC = 1800
+DEFAULT_BACKLOG_BATCH = 5000
 
 # Byte-identical to wd-upload-wsprnet and hs_uploader.transports.wsprnet.
 _BOUNDARY = b"--------WD4MeptBoundary"
@@ -268,7 +271,7 @@ SELECT_COLUMNS = ("time, ingested_at, rx_sign, rx_loc, rx_id, tx_sign, tx_loc, "
 
 
 def fetch_pending(ch_client, *, since: datetime, batch_size: int,
-                  until: Optional[datetime] = None,
+                  until: Optional[datetime] = None, desc: bool = False,
                   db: str = "wsprdaemon", table: str = "spots") -> List[SpotRow]:
     """Rows newer than ``since`` that a station asked us to forward.
 
@@ -282,13 +285,18 @@ def fetch_pending(ch_client, *, since: datetime, batch_size: int,
     cutoff, see DEFAULT_SETTLE_SEC).  The watermark still only ever moves
     to the newest row FETCHED, so rows past `until` are not skipped: the
     next pass's `since` is below them.
+
+    `desc` reads newest first: the backlog's order (forward_cursor.py).
+    Callers pass the result through forward_cursor.trim_group before
+    moving a cursor over it.
     """
+    order = ("ORDER BY ingested_at DESC, time DESC, rx_sign, frequency_mhz "
+             if desc else "ORDER BY ingested_at, time, rx_sign, frequency_mhz ")
     sql = (
         f"SELECT {SELECT_COLUMNS} FROM {db}.{table} "
         f"WHERE proxy_upload = 1 AND ingested_at > %(since)s "
         + ("AND ingested_at <= %(until)s " if until is not None else "")
-        + f"ORDER BY ingested_at, time, rx_sign, frequency_mhz "
-        f"LIMIT %(lim)s"
+        + order + "LIMIT %(lim)s"
     )
     params = {"since": since, "lim": batch_size}
     if until is not None:
@@ -897,7 +905,8 @@ def forward_rows(rows: List[SpotRow], *, url: str, version: str = "",
                  max_per_upload: int = DEFAULT_MAX_PER_UPLOAD,
                  opener=None,
                  on_wsprnet=None,
-                 parallel: int = DEFAULT_PARALLEL_POSTS
+                 parallel: int = DEFAULT_PARALLEL_POSTS,
+                 latest_cut: bool = False
                  ) -> Tuple[int, int, Optional[datetime]]:
     """Dedup, group by reporter, POST — up to `parallel` reporters at once.
 
@@ -968,8 +977,11 @@ def forward_rows(rows: List[SpotRow], *, url: str, version: str = "",
         posted += p
         failed += f
         # Take the EARLIEST cut across groups: one cursor serves them all,
-        # so the safe answer is the most conservative one.
-        if here is not None and (stopped_at is None or here < stopped_at):
+        # so the safe answer is the most conservative one.  Rows posted
+        # newest first (`latest_cut`, the backlog) read downward, so there
+        # the most conservative cut is the LATEST.
+        if here is not None and (stopped_at is None or (
+                here > stopped_at if latest_cut else here < stopped_at)):
             stopped_at = here
     return posted, failed, stopped_at
 
@@ -1002,6 +1014,14 @@ class ForwarderConfig:
     skip_known: bool = True
     # Wait this long for a spot's late sibling reports (see DEFAULT_SETTLE_SEC).
     settle_sec: int = DEFAULT_SETTLE_SEC
+    # Newest-first catch-up (forward_cursor.py): behind by more than this,
+    # set the gap aside and post it newest first after the live rows.
+    # 0 = off (oldest first, as before 1.5.0).  Off in this object, ON
+    # (DEFAULT_CATCHUP_AFTER_SEC) from the command line the service uses.
+    catchup_after_sec: int = 0
+    # Backlog rows per pass: small enough that live rows wait at most a few
+    # minutes behind it (wsprnet takes ~10 min per 5,000 when busy).
+    backlog_batch: int = DEFAULT_BACKLOG_BATCH
 
 
 def _interruptible_sleep(seconds: float) -> None:
@@ -1032,6 +1052,11 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                           log=logger.warning).start()
     role_path = cfg.watermark_path.with_name("role")
     last_role = fe.read_role(role_path)
+    backlog = fc.Backlog.load(cfg.watermark_path.with_name("backlog.json"),
+                              log=logger.error)
+    if backlog:
+        logger.warning("backlog to catch up, newest first: %s",
+                       backlog.rows_pending_hint())
     # ⛔ Until the first clean pass, "last good" is the start: None read as
     # "never" and made every freshly restarted leader look stalled since
     # 1970 (first live probe, 2026-12-18).
@@ -1096,13 +1121,21 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                                    why, since.isoformat())
                     since = start
                     write_watermark(cfg.watermark_path, since)
+                if last_role != "leader":
+                    # A backlog left from an earlier term is covered by the
+                    # start just chosen; keeping it would post it twice.
+                    backlog.clear()
             role = ("dry-run" if cfg.dry_run else "leader") if leader else "idle"
             if role != last_role:
                 fe.write_role(role_path, role, log=logger.warning)
                 last_role = role
             was_leader = leader
+        # The posted point is the OLDEST unfinished bound: a successor
+        # starting there misses nothing this host had not yet posted.
+        oldest = backlog.oldest()
         status.update(role=last_role or "idle",
-                      posted=since if last_role == "leader" else None,
+                      posted=(min(oldest, since) if oldest else since)
+                      if last_role == "leader" else None,
                       ok=last_ok, error=last_error)
 
         # ⚡ THE BATCHING WINDOW.  We keep POLLING at poll_sec — that is
@@ -1121,20 +1154,41 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
             continue
         last_post = now
 
+        until = (datetime.now(timezone.utc)
+                 - timedelta(seconds=cfg.settle_sec)
+                 if cfg.settle_sec > 0 else None)
+        posting = leader and not cfg.dry_run
+        if posting:
+            # ⚡ NEWEST FIRST WHEN BEHIND.  Set the gap aside and jump the
+            # live cursor to the present; the backlog step below posts the
+            # gap newest first, after each pass's live rows.
+            split = fc.floor_second(until or datetime.now(timezone.utc))
+            if fc.should_set_aside(since, split, cfg.catchup_after_sec) \
+                    and backlog.set_aside(since, split):
+                logger.warning("behind by %s: set aside %s..%s to post newest "
+                               "first; live rows go first from here",
+                               split - since, since.isoformat(), split.isoformat())
+                since = split
+                write_watermark(cfg.watermark_path, since)
+
+        def whole_group(t, _until=until):
+            return fetch_pending(client, since=t - fc.ONE_SECOND,
+                                 batch_size=10 ** 7, until=t)
         try:
-            until = (datetime.now(timezone.utc)
-                     - timedelta(seconds=cfg.settle_sec)
-                     if cfg.settle_sec > 0 else None)
             rows = fetch_pending(client, since=since, batch_size=cfg.batch,
                                  until=until)
+            # ⛔ Never move the cursor into the middle of one ingested_at
+            # value (forward_cursor.py): the rest of it would be skipped.
+            rows, drained_full, _bound = fc.trim_group(
+                rows, cfg.batch, fetch_group=whole_group)
         except Exception as exc:                    # noqa: BLE001
             logger.error("ClickHouse query failed: %s", exc)
-            rows = []
+            rows, drained_full = [], False
             last_error = "ClickHouse query failed: %s" % exc
         else:
-            if not rows and leader and not cfg.dry_run:
+            if not rows and posting:
                 last_ok, last_error = datetime.now(timezone.utc), ""
-        drained_full = len(rows) >= cfg.batch
+        head_failed = False
 
         if rows:
             high = max(r.ingested_at for r in rows)
@@ -1178,19 +1232,27 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                     # Advance only as far as it actually READ, never to
                     # `high`: the tail it never looked at must come back
                     # on the next pass, not be marked done.
-                    since = stopped_at
+                    # ⛔ And to just BELOW the cut row's second, not to it:
+                    # `> stopped_at` would skip the unread rest of that
+                    # ingested_at value.  Its read part comes back too;
+                    # the hold-off lets the scraper see it first, so
+                    # skip-known drops it instead of re-posting.
+                    since = stopped_at - fc.ONE_SECOND
                     write_watermark(cfg.watermark_path, since)
+                    not_before = time.monotonic() + cfg.retry_holdoff_sec
+                    head_failed = True
                     logger.warning(
                         "wsprnet stopped early (duplicate cutoff) — "
                         "watermark advanced only to %s, not %s, so the "
                         "unread tail is retried rather than skipped",
-                        stopped_at.isoformat(), high.isoformat())
+                        since.isoformat(), high.isoformat())
                 elif failed == 0:
                     since = high
                     write_watermark(cfg.watermark_path, since)
                 if not failed:
                     last_ok, last_error = datetime.now(timezone.utc), ""
                 else:
+                    head_failed = True
                     last_error = "%d spot(s) failed to post" % failed
                     # ⛔ HOLD OFF BEFORE THE RETRY.  A timed-out POST is often
                     # still being recorded by wsprnet, and re-posting while it
@@ -1223,6 +1285,18 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                 since = high
                 write_watermark(cfg.watermark_path, since)
 
+        # ⚡ ONE BACKLOG STEP, after the live rows and only after a clean
+        # live pass (a failure means wsprnet needs the hold-off).
+        if posting and backlog and not head_failed:
+            ok, more = _backlog_step(client, cfg, backlog, on_wsprnet)
+            if ok:
+                last_ok, last_error = datetime.now(timezone.utc), ""
+            else:
+                last_error = "backlog batch failed to post"
+                not_before = time.monotonic() + cfg.retry_holdoff_sec
+            if ok and more:
+                drained_full = True
+
         if cfg.once:
             break
         if drained_full:
@@ -1234,6 +1308,60 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         _interruptible_sleep(cfg.poll_sec)
     status.stop()
     return 0
+
+
+def _backlog_step(client, cfg: ForwarderConfig, backlog: "fc.Backlog",
+                  on_wsprnet) -> Tuple[bool, bool]:
+    """Post one batch of the newest backlog range, newest first.
+
+    Returns (ok, more).  Siblings are not pooled here: a backlog row's
+    siblings were ingested with it, and dedup inside the batch picks the
+    best SNR among them."""
+    r = backlog.ranges[0]
+
+    def whole_group(t):
+        return fetch_pending(client, since=t - fc.ONE_SECOND,
+                             batch_size=10 ** 7, until=t)
+    try:
+        rows = fetch_pending(client, since=r.low, until=r.high,
+                             batch_size=cfg.backlog_batch, desc=True)
+        rows, full, bound = fc.trim_group(rows, cfg.backlog_batch, desc=True,
+                                          fetch_group=whole_group)
+    except Exception as exc:                        # noqa: BLE001
+        logger.error("backlog query failed: %s", exc)
+        return False, True
+    if not rows:
+        backlog.finish_current()
+        logger.warning("backlog range %s..%s done", r.low.isoformat(),
+                       r.high.isoformat())
+        return True, bool(backlog)
+    overrides = load_declared_identities(client)
+    overrides.update(load_reporter_overrides(cfg.reporters_path))
+    posted, failed, stopped_at = forward_rows(
+        rows, url=cfg.url, version=VERSION, overrides=overrides,
+        timeout=cfg.http_timeout, max_per_upload=cfg.max_per_upload,
+        on_wsprnet=on_wsprnet, parallel=cfg.parallel_posts, latest_cut=True)
+    if failed:
+        logger.warning("backlog: %d spot(s) failed — range held at %s",
+                       failed, r.high.isoformat())
+        return False, True
+    if stopped_at is not None:
+        # Read down to stopped_at's second; that second comes back whole.
+        backlog.done_through(stopped_at)
+        logger.warning("backlog: wsprnet stopped early (duplicate cutoff) "
+                       "— range now ends at %s", stopped_at.isoformat())
+        return False, True
+    # Complete down through `bound`; next time start just below it.
+    nxt = bound - fc.ONE_SECOND if full else None
+    lowest = min(x.ingested_at for x in rows)
+    if nxt is None:
+        backlog.finish_current()
+    else:
+        backlog.done_through(nxt)
+    logger.info("backlog: posted %d row(s) down to %s; %s", len(rows),
+                lowest.isoformat(),
+                "pending: " + backlog.rows_pending_hint() if backlog else "caught up")
+    return True, bool(backlog)
 
 
 def _env_flag(name: str) -> bool:
@@ -1308,6 +1436,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "and let a spot's later reports from other hosts "
                         "compete for best SNR (0 = 1.2.0 behaviour). "
                         "Env: WSPRNET_FORWARDER_SETTLE_SEC")
+    p.add_argument("--catchup-after-sec", type=int,
+                   default=int(os.environ.get(
+                       "WSPRNET_FORWARDER_CATCHUP_AFTER_SEC")
+                       or DEFAULT_CATCHUP_AFTER_SEC),
+                   help="behind by more than this, post the gap newest "
+                        "first after the live rows (0 = oldest first). "
+                        "Env: WSPRNET_FORWARDER_CATCHUP_AFTER_SEC")
     p.add_argument("--once", action="store_true")
     p.add_argument("-v", "--verbose", action="count", default=0)
     a = p.parse_args(argv)
@@ -1334,7 +1469,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         post_interval_sec=max(0, a.post_interval_sec),
         parallel_posts=max(1, a.parallel_posts),
         dry_run=a.dry_run, once=a.once, skip_known=a.skip_known,
-        settle_sec=max(0, a.settle_sec))
+        settle_sec=max(0, a.settle_sec),
+        catchup_after_sec=max(0, a.catchup_after_sec))
     logger.info("wsprnet_forwarder %s on %s → %s (leader: %s)",
                 VERSION, cfg.this_host, cfg.url,
                 "pinned " + cfg.pin_leader if cfg.pin_leader

@@ -612,6 +612,41 @@ holds, drops them, and counts them as delivered.
 attribution (we post under operators' callsigns from our IP) and wsprnet's
 rate limiting from a single address.
 
+## Exact cursors and newest-first catch-up (`forward_cursor.py`, 2026-12-18)
+
+Both forwarders (wsprnet 1.5.0, PSKReporter 0.3.0).
+
+- **⛔ A cursor on `ingested_at` must never split one value.**  It is a
+  whole-second DateTime stamped once per ingest flush, so thousands of rows
+  share each value (up to 14,926 in psk.spots, 3,458 in wsprdaemon.spots).
+  Fetching `> cursor ... LIMIT n` and moving to the last row's value skipped
+  the rest of its group every time a pass stopped inside one.  The PSK
+  forwarder (LIMIT 500) sent **108,774 of 606,784** spots 19-20Z on wd30:
+  82 % lost while its cursor looked current.  `trim_group` drops a full
+  fetch's last group (fetched whole next pass; a group larger than a fetch
+  is fetched on its own), and wsprnet's duplicate cutoff now moves the
+  cursor to one second BELOW the cut row (re-read part dropped by
+  skip-known after the hold-off).
+- PSK: batch 500 → 20,000; "full" is counted on rows FETCHED, not rows kept
+  after skipping unsendable ones (499 of 500 looked short → slept).  Idle
+  PSK forwarders now jump to the newest row (`newest_ingested`); they used
+  to take ONE row per poll, the oldest.
+- **Newest first when behind** (Rob: "when catching up upload the newest
+  spots, not the oldest").  Behind by more than `--catchup-after-sec`
+  (wsprnet 1800, PSK 600; 0 = off; off by default in the config OBJECT so
+  old tests keep their meaning), the gap is set aside in `backlog.json`
+  beside the watermark and the live cursor jumps to now.  Each pass posts
+  live rows first, then one batch of the newest backlog range, newest first
+  (wsprnet 5,000 rows, so live rows never wait long behind it).  Ranges
+  survive restarts; an unreadable file is logged as NOT being caught up.
+  The posted point reported to the electors is the OLDEST unfinished bound.
+  A newly promoted host drops a backlog left from an earlier term (its
+  start point already covers it).
+
+Tests: `tests/test_forward_cursor.py` (18): in-memory table with heavy ties,
+both forwarders' real loops, every row exactly once, newest first;
+10 mutations all caught.
+
 ## Forwarder election (`forward_election.py`, `forward_elector.py`, 2026-12-18)
 
 **Why.**  Dec 17-18 2026 wd30's root disk fell under the reflector's
