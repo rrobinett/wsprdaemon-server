@@ -1,5 +1,10 @@
 #!/bin/bash
 ###############################################################################
+### ⛔ RETIRED 2026-12-18 (Rob): do not use this script to register stations.
+###    WSPRDAEMON stations now enroll by trust-on-first-use (TOFU); see
+###    frp/frps-tofu-plugin.py and frp/HAMSCI-GATEWAY-TODO.md.  Kept only for
+###    reference; gw1's installed copy was renamed *.retired-20261218.
+###############################################################################
 ### wd-register-client.sh v3.25.0
 ###
 ### Script to register WSPRDAEMON client stations for SFTP uploads
@@ -2804,5 +2809,7 @@ if ! is_uint "$1"; then
     echo "  $0 129"
     exit 1
 fi
+
+echo "WARNING: wd-register-client.sh is RETIRED (2026-12-18): stations now enroll by TOFU (frp/frps-tofu-plugin.py)." >&2
 
 wd-client-to-server-setup $@
