@@ -413,7 +413,7 @@ def test_a_PINNED_host_never_probes_the_elector():
         cfg = wf.ForwarderConfig(this_host="wd20", pin_leader="wd20",
                                  watermark_path=Path(tmp) / "wm", once=True)
         with mock.patch.object(wf, "fetch_pending", return_value=[]), \
-             mock.patch.object(wf, "fetch_leader") as probe:
+             mock.patch.object(wf, "fetch_documents") as probe:
             wf._STOP = False
             wf.run_loop(cfg, ch_client_factory=lambda: object())
         probe.assert_not_called()
@@ -425,8 +425,8 @@ def test_an_UNPINNED_host_DOES_probe_the_elector():
         cfg = wf.ForwarderConfig(this_host="wd20", watermark_path=Path(tmp) / "wm",
                                  once=True)
         with mock.patch.object(wf, "fetch_pending", return_value=[]), \
-             mock.patch.object(wf, "fetch_leader",
-                               return_value="wd20") as probe:
+             mock.patch.object(wf, "fetch_documents",
+                               return_value=[]) as probe:
             wf._STOP = False
             wf.run_loop(cfg, ch_client_factory=lambda: object())
         probe.assert_called_once()

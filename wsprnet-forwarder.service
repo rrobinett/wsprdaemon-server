@@ -1,13 +1,15 @@
 # /etc/systemd/system/wsprnet-forwarder.service
 #
 # Per-wd wsprnet.org forwarder.  Runs on wd10, wd20, wd30; only the
-# gw1-elected leader actually POSTs, the others idle but keep their
-# watermark fresh so failover is gap-free.  See wsprnet_forwarder.py.
+# elected leader POSTs (forward-elector.service on both gateways, order
+# wd30 > wd20 > wd10), the others idle but keep their watermark fresh.
+# Every poll it writes its status row to wsprdaemon.forwarder_status, which
+# is what the electors judge it by.  See forward_election.py.
 #
-# ⚠ There is NO ELECTOR yet: gw1 serves no wsprnet-leader.txt, so a host
-# without WSPRNET_FORWARDER_PIN_LEADER stays idle forever, and enabling this
-# on two hosts WITHOUT a pin would have both post everything.  Pin exactly
-# one, the way /etc/default/pskreporter-forwarder already does.
+# ⚠ Until the electors are running on BOTH gateways, keep
+# WSPRNET_FORWARDER_PIN_LEADER=wd30 on every host that runs this: with no
+# elector reachable a host never becomes leader, but a pin on two hosts
+# would have both post everything.
 #
 # ⚠ INERT UNTIL A STATION OPTS IN.  It forwards only rows carrying
 # proxy_upload = 1, and no station sets that today, so enabling this
@@ -30,8 +32,10 @@
 #        # single-receiver site.
 #        #   /etc/wsprdaemon/wsprnet_reporters.json
 #        #   { "KA9Q_0": {"call": "AC0G", "grid": "EM38ww"} }
-#        # Optional during staging — pin leadership and skip the elector:
-#        #   WSPRNET_FORWARDER_PIN_LEADER=wd20
+#        # Optional during staging — pin leadership and skip the electors:
+#        #   WSPRNET_FORWARDER_PIN_LEADER=wd30
+#        # Optional — elector addresses (default 10.112.0.1 10.112.0.2):
+#        #   WSPRNET_FORWARDER_ELECTORS="10.112.0.1 10.112.0.2"
 #        # Optional — read and log, POST nothing:
 #        #   WSPRNET_FORWARDER_DRY_RUN=1
 #        # Optional — seconds between wsprnet transactions (default 300).

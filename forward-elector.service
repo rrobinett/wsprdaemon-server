@@ -1,0 +1,47 @@
+# /etc/systemd/system/forward-elector.service
+#
+# Forwarder elector.  Runs on EACH gateway (wd-gw1 AND wd-gw2), never on a
+# wd server.  Judges wd30, wd20, wd10 for both forwarded services (wsprnet,
+# pskreporter) every 60 s and serves the verdicts on the wd-mesh at
+#     http://<this gateway's wg-mesh address>:8098/{wsprnet,pskreporter}.json
+# Each wsprnet-forwarder / pskreporter-forwarder reads both gateways and
+# picks the first candidate every reachable elector calls healthy.
+# Rules and the incident behind them: forward_election.py.
+#
+# Standard library only: runs on the gateway's system python3, from the
+# wsprdaemon user's checkout (git pull there deploys it).
+#
+# Operator setup (each gateway):
+#   1. mkdir -p /var/lib/wsprdaemon/forward_elector
+#      chown wsprdaemon:wsprdaemon /var/lib/wsprdaemon/forward_elector
+#   2. cp forward-elector.service /etc/systemd/system/
+#      systemctl daemon-reload && systemctl enable --now forward-elector
+#   3. check:  curl -s http://10.112.0.1:8098/wsprnet.json   (gw2: 10.112.0.2)
+# Optional /etc/default/forward-elector:
+#   FORWARD_ELECTOR_PIN="wsprnet=wd30 pskreporter=wd30"   # operator override
+#   FORWARD_ELECTOR_BIND=10.112.0.1                       # default: wg-mesh address
+#
+# ⚠ Electing is not the same as switching over: forwarders that still carry
+# WSPRNET_FORWARDER_PIN_LEADER / PSKREPORTER_FORWARDER_PIN_LEADER ignore the
+# electors.  Remove those pins only after the electors' documents have been
+# watched for a while and every forwarder writes its status row.
+[Unit]
+Description=wsprdaemon forwarder elector (wsprnet, pskreporter)
+Documentation=https://github.com/rrobinett/wsprdaemon-server
+After=network-online.target wg-quick@wg-mesh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wsprdaemon
+Group=wsprdaemon
+EnvironmentFile=-/etc/default/forward-elector
+ExecStart=/usr/bin/python3 /home/wsprdaemon/wsprdaemon-server/forward_elector.py
+Restart=always
+RestartSec=10s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=forward-elector
+
+[Install]
+WantedBy=multi-user.target

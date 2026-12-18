@@ -10,15 +10,12 @@ themselves on the direct path.
 Leadership
 ----------
 To avoid 3× delivery (one per wd server), only the elected leader
-forwards.  Leadership comes from a small HTTP-published file on
-gw1.wsprdaemon.org:
-
-    http://gw1.wsprdaemon.org/pskreporter-leader.txt   →  "wd10\n"
-
-The gw1 elector (``pskreporter_forward_elector.py``) writes that
-file based on ClickHouse-port probes.  Non-leaders idle but keep
-their watermark synced with the source clock so a fail-over takes
-over with no replay gap.
+forwards.  An elector on each gateway (``forward_elector.py``) publishes
+every candidate's health; this forwarder reads both and takes the first
+candidate every reachable elector calls healthy, in the order wd30, wd20,
+wd10 (``forward_election.py``).  Non-leaders idle but keep their watermark
+synced with the source clock; a promoted server starts from its
+predecessor's posted point when the electors know it, else its own.
 
 Watermark
 ---------
@@ -61,12 +58,15 @@ from typing import Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger("pskreporter-forwarder")
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 # ── Constants / defaults ────────────────────────────────────────────────────
 
-DEFAULT_LEADER_URL = "http://gw1.wsprdaemon.org/pskreporter-leader.txt"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forward_election as fe  # noqa: E402
+
+SERVICE = "pskreporter"
 DEFAULT_WATERMARK_PATH = Path("/var/lib/wsprdaemon/pskreporter_forwarder/watermark")
 DEFAULT_DB_HOST = "localhost"
 DEFAULT_DB_NATIVE_PORT = 9000
@@ -139,18 +139,13 @@ class LeaderState:
     elected: Optional[str] = None      # short hostname, e.g. "wd10"
     last_fetch: float = 0.0
     last_error: Optional[str] = None
+    vote: "fe.Vote" = field(default_factory=lambda: fe.Vote())
 
 
-def fetch_leader(url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT) -> str:
-    """Fetch the elected leader hostname from the gw1 elector.
-
-    Returns the stripped hostname string.  Raises ``urllib.error.URLError``
-    or ``OSError`` on transport failure — caller decides whether to
-    treat that as "stay in current state" or "fail closed".
-    """
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-    return body.strip()
+def fetch_documents(urls, *, timeout: float = DEFAULT_HTTP_TIMEOUT):
+    """Every reachable, fresh elector document (forward_election.py)."""
+    return fe.fetch_documents(urls, now=time.time(), timeout=timeout,
+                              log=logger.warning)
 
 
 def is_self_leader(state: LeaderState, *, this_host: str,
@@ -477,7 +472,7 @@ def forward_rows(
 @dataclass
 class ForwarderConfig:
     this_host: str
-    leader_url: str = DEFAULT_LEADER_URL
+    elector_urls: List[str] = field(default_factory=lambda: fe.elector_urls(SERVICE))
     watermark_path: Path = DEFAULT_WATERMARK_PATH
     ch_host: str = DEFAULT_DB_HOST
     ch_port: int = DEFAULT_DB_NATIVE_PORT
@@ -513,6 +508,11 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         logger.info("cold start: watermark seeded to %s", watermark.isoformat())
 
     leader = LeaderState()
+    status = fe.StatusWriter(ch, SERVICE, cfg.this_host, VERSION, log=logger.warning)
+    role_path = cfg.watermark_path.with_name("role")
+    last_role = fe.read_role(role_path)
+    last_ok: Optional[datetime] = None
+    was_leader: Optional[bool] = None
     if cfg.pin_leader is not None:
         logger.info(
             "leader: static pin to %r — gw1 elector URL fetch skipped",
@@ -526,20 +526,43 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
             now - leader.last_fetch >= cfg.leader_poll_sec
             or leader.elected is None
         ):
-            try:
-                elected = fetch_leader(cfg.leader_url)
-                if elected != (leader.elected or ""):
-                    logger.info("leader: %r → %r", leader.elected, elected)
-                leader.elected = elected
-                leader.last_error = None
-            except Exception as exc:
-                leader.last_error = str(exc)
-                logger.warning("leader fetch failed (%s); current=%r",
-                               exc, leader.elected)
+            docs = fetch_documents(cfg.elector_urls)
+            if not docs:
+                # No elector reachable: keep the last decision (see
+                # forward_election.py).
+                leader.last_error = "no elector reachable"
+                logger.warning("no elector document; current=%r", leader.elected)
+            elif leader.vote.update(docs):
+                logger.warning("election: leader %r → %r (%d elector(s))",
+                               leader.vote.previous, leader.vote.leader, len(docs))
+            leader.elected = leader.vote.leader
             leader.last_fetch = now
 
-        if not is_self_leader(leader, this_host=cfg.this_host,
-                              pin=cfg.pin_leader):
+        is_leader = is_self_leader(leader, this_host=cfg.this_host,
+                                   pin=cfg.pin_leader)
+        if is_leader != was_leader:
+            if is_leader and cfg.pin_leader is None and not cfg.dummy:
+                # ⛔ fallback 0: PSKReporter has no skip-known filter, so an
+                # unknown predecessor means our own cursor, never a replay.
+                start, why = fe.promotion_start(
+                    leader.vote, this_host=cfg.this_host, last_role=last_role,
+                    own=watermark, now=datetime.now(timezone.utc), fallback_s=0)
+                if start != watermark:
+                    logger.warning("promoted: starting at %s, %s (own "
+                                   "watermark was %s)", start.isoformat(),
+                                   why, watermark.isoformat())
+                    watermark = start
+                    write_watermark(cfg.watermark_path, watermark)
+            role = ("dry-run" if cfg.dummy else "leader") if is_leader else "idle"
+            if role != last_role:
+                fe.write_role(role_path, role, log=logger.warning)
+                last_role = role
+            was_leader = is_leader
+        status.maybe_write(last_role or "idle",
+                           watermark if last_role == "leader" else None,
+                           last_ok, leader.last_error or "")
+
+        if not is_leader:
             # Idle.  Keep watermark fresh-ish so failover finds a small
             # lookback window, not a year-old replay.  Bump only when
             # the source has clearly moved past us.
@@ -567,6 +590,7 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
             logger.exception("fetch_pending failed: %s", exc)
             _interruptible_sleep(cfg.poll_sec)
             continue
+        last_ok = datetime.now(timezone.utc)
         if not rows:
             _interruptible_sleep(cfg.poll_sec)
             continue
@@ -601,9 +625,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--this-host", required=True,
                    help="this server's short hostname (e.g. wd10, wd20, wd30); "
                         "compared case-insensitively to the leader file")
-    p.add_argument("--leader-url", default=DEFAULT_LEADER_URL,
-                   help=f"URL of the gw1-published leader name "
-                        f"(default: {DEFAULT_LEADER_URL})")
+    p.add_argument("--elector", action="append", default=None,
+                   help="gateway elector address, repeat (default: "
+                        + " ".join(fe.DEFAULT_ELECTOR_HOSTS)
+                        + "; env PSKREPORTER_FORWARDER_ELECTORS, space-separated)")
     p.add_argument("--watermark-path", default=str(DEFAULT_WATERMARK_PATH),
                    type=Path,
                    help=f"watermark file (default: {DEFAULT_WATERMARK_PATH})")
@@ -638,8 +663,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     _install_signal_handlers()
 
     cfg = ForwarderConfig(
-        this_host=args.this_host,
-        leader_url=args.leader_url,
+        this_host=args.this_host.lower(),
+        elector_urls=fe.elector_urls(SERVICE, args.elector or (
+            os.environ.get("PSKREPORTER_FORWARDER_ELECTORS") or "").split()
+            or fe.DEFAULT_ELECTOR_HOSTS),
         watermark_path=args.watermark_path,
         ch_host=args.clickhouse_host,
         ch_port=args.clickhouse_port,

@@ -1,4 +1,4 @@
-"""Tests for pskreporter_forwarder + pskreporter_forward_elector.
+"""Tests for pskreporter_forwarder (the election itself: tests/test_forward_election.py).
 
 No live ClickHouse, no network, no real PSKReporter delivery — we
 inject fakes for the CH client, the leader-URL fetch, and ftlib's
@@ -61,7 +61,6 @@ for _mod in ("clickhouse_connect", "clickhouse_driver"):
 
 
 import pskreporter_forwarder as pf            # noqa: E402
-import pskreporter_forward_elector as pfe     # noqa: E402
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -264,47 +263,6 @@ class TestLeaderState(unittest.TestCase):
         s = pf.LeaderState(elected=None)
         self.assertTrue(pf.is_self_leader(s, this_host="wd30", pin="wd30"))
         self.assertFalse(pf.is_self_leader(s, this_host="wd10", pin="wd30"))
-
-
-# ── elector ─────────────────────────────────────────────────────────────────
-
-class TestElector(unittest.TestCase):
-
-    def test_picks_first_healthy(self):
-        # wd10 down, wd20 up, wd30 up → wd20.
-        probes = {"wd10.wsprdaemon.org": False,
-                  "wd20.wsprdaemon.org": True,
-                  "wd30.wsprdaemon.org": True}
-        leader = pfe.pick_leader(
-            ["wd10.wsprdaemon.org", "wd20.wsprdaemon.org", "wd30.wsprdaemon.org"],
-            probe_fn=lambda h: probes[h],
-        )
-        self.assertEqual(leader, "wd20")
-
-    def test_returns_none_when_all_down(self):
-        leader = pfe.pick_leader(
-            ["wd10.wsprdaemon.org", "wd20.wsprdaemon.org"],
-            probe_fn=lambda h: False,
-        )
-        self.assertIsNone(leader)
-
-    def test_prefers_first_when_all_healthy(self):
-        leader = pfe.pick_leader(
-            ["wd10.wsprdaemon.org", "wd20.wsprdaemon.org"],
-            probe_fn=lambda h: True,
-        )
-        self.assertEqual(leader, "wd10")
-
-    def test_write_then_read(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "leader"
-            pfe.write_leader(p, "wd10")
-            self.assertEqual(pfe.read_current(p), "wd10")
-
-    def test_short_name(self):
-        self.assertEqual(pfe.short_name("wd10.wsprdaemon.org"), "wd10")
-        self.assertEqual(pfe.short_name("WD20"), "wd20")
-        self.assertEqual(pfe.short_name("wd30.foo.bar.baz"), "wd30")
 
 
 if __name__ == "__main__":

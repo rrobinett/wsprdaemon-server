@@ -4,8 +4,9 @@
 Runs on each wd{10,20,30}.  Polls `wsprdaemon.spots` for rows a station
 asked us to forward, collapses multi-receiver duplicates, renders
 wsprnet.org MEPT lines and POSTs them to /meptspots.php.  Only the
-gw1-elected leader actually posts; the others idle but keep their
-watermark fresh so failover is gap-free.  Mirrors
+elected leader actually posts (forward_election.py: both gateways'
+electors, wd30 > wd20 > wd10); the others idle but keep their watermark
+fresh, and a promoted server starts from its predecessor's posted point.  Mirrors
 `pskreporter_forwarder.py` in every structural respect.
 
 WHY THIS EXISTS, AND WHY IT SAVES MORE THAN IT LOOKS
@@ -62,9 +63,12 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("wsprnet_forwarder")
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
-DEFAULT_LEADER_URL = "http://gw1.wsprdaemon.org/wsprnet-leader.txt"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forward_election as fe  # noqa: E402
+
+SERVICE = "wsprnet"
 DEFAULT_WATERMARK_PATH = Path("/var/lib/wsprdaemon/wsprnet_forwarder/watermark")
 DEFAULT_REPORTERS_PATH = Path("/etc/wsprdaemon/wsprnet_reporters.json")
 DEFAULT_DB_HOST = "localhost"
@@ -183,11 +187,13 @@ class LeaderState:
     elected: Optional[str] = None
     last_fetch: float = 0.0
     last_error: Optional[str] = None
+    vote: fe.Vote = field(default_factory=fe.Vote)
 
 
-def fetch_leader(url: str, *, timeout: float = DEFAULT_HTTP_TIMEOUT) -> str:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace").strip()
+def fetch_documents(urls: List[str], *, timeout: float = DEFAULT_HTTP_TIMEOUT) -> List[dict]:
+    """Every reachable, fresh elector document (forward_election.py)."""
+    return fe.fetch_documents(urls, now=time.time(), timeout=timeout,
+                              log=logger.warning)
 
 
 def is_self_leader(state: LeaderState, *, this_host: str,
@@ -973,7 +979,7 @@ def forward_rows(rows: List[SpotRow], *, url: str, version: str = "",
 @dataclass
 class ForwarderConfig:
     this_host: str
-    leader_url: str = DEFAULT_LEADER_URL
+    elector_urls: List[str] = field(default_factory=lambda: fe.elector_urls(SERVICE))
     pin_leader: Optional[str] = None
     watermark_path: Path = DEFAULT_WATERMARK_PATH
     reporters_path: Path = DEFAULT_REPORTERS_PATH
@@ -1022,6 +1028,12 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
 
     client = ch_client_factory()
     state = LeaderState()
+    status = fe.StatusWriter(client, SERVICE, cfg.this_host, VERSION,
+                             log=logger.warning)
+    role_path = cfg.watermark_path.with_name("role")
+    last_role = fe.read_role(role_path)
+    last_ok: Optional[datetime] = None
+    last_error = ""
     # One instance for the life of the loop, so a failing lookup warns once
     # per failure streak rather than once per pass.
     on_wsprnet = WsprRxLookup(client) if cfg.skip_known else None
@@ -1050,14 +1062,19 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         # gw1 is unreachable, a full HTTP timeout per poll -- to compute an
         # answer the pin has already decided.
         if cfg.pin_leader is None and now - state.last_fetch >= cfg.leader_poll_sec:
-            try:
-                state.elected = fetch_leader(cfg.leader_url,
-                                             timeout=cfg.http_timeout)
-                state.last_error = None
-            except Exception as exc:                # noqa: BLE001
-                state.last_error = str(exc)
-                logger.warning("leader probe failed (%s) — staying %s",
-                               exc, "leader" if was_leader else "idle")
+            docs = fetch_documents(cfg.elector_urls, timeout=cfg.http_timeout)
+            if not docs:
+                # ⛔ NO ELECTOR: KEEP THE LAST DECISION.  Both gateways
+                # unreachable from here is a network fault on our side or
+                # theirs; flipping to idle would stop all posting, and
+                # flipping to leader could start a second poster.
+                state.last_error = "no elector reachable"
+                logger.warning("no elector document — staying %s",
+                               "leader" if was_leader else "idle")
+            elif state.vote.update(docs):
+                logger.warning("election: leader %s -> %s (%d elector(s))",
+                               state.vote.previous, state.vote.leader, len(docs))
+            state.elected = state.vote.leader
             state.last_fetch = now
 
         leader = is_self_leader(state, this_host=cfg.this_host,
@@ -1065,8 +1082,25 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         if leader != was_leader:
             logger.info("role: %s (elected=%s)",
                         "LEADER — forwarding" if leader else "idle",
-                        state.elected)
+                        cfg.pin_leader or state.elected)
+            if leader and cfg.pin_leader is None and not cfg.dry_run:
+                start, why = fe.promotion_start(
+                    state.vote, this_host=cfg.this_host, last_role=last_role,
+                    own=since, now=datetime.now(timezone.utc))
+                if start != since:
+                    logger.warning("promoted: starting at %s, %s (own "
+                                   "watermark was %s)", start.isoformat(),
+                                   why, since.isoformat())
+                    since = start
+                    write_watermark(cfg.watermark_path, since)
+            role = ("dry-run" if cfg.dry_run else "leader") if leader else "idle"
+            if role != last_role:
+                fe.write_role(role_path, role, log=logger.warning)
+                last_role = role
             was_leader = leader
+        status.maybe_write(last_role or "idle",
+                           since if last_role == "leader" else None,
+                           last_ok, last_error)
 
         # ⚡ THE BATCHING WINDOW.  We keep POLLING at poll_sec — that is
         # how the role stays current and how a shutdown stays responsive —
@@ -1093,6 +1127,10 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         except Exception as exc:                    # noqa: BLE001
             logger.error("ClickHouse query failed: %s", exc)
             rows = []
+            last_error = "ClickHouse query failed: %s" % exc
+        else:
+            if not rows and leader and not cfg.dry_run:
+                last_ok, last_error = datetime.now(timezone.utc), ""
         drained_full = len(rows) >= cfg.batch
 
         if rows:
@@ -1147,7 +1185,10 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                 elif failed == 0:
                     since = high
                     write_watermark(cfg.watermark_path, since)
+                if not failed:
+                    last_ok, last_error = datetime.now(timezone.utc), ""
                 else:
+                    last_error = "%d spot(s) failed to post" % failed
                     # ⛔ HOLD OFF BEFORE THE RETRY.  A timed-out POST is often
                     # still being recorded by wsprnet, and re-posting while it
                     # is is exactly how both copies end up on wsprnet (wd30,
@@ -1216,8 +1257,10 @@ def _env_flag_default_on(name: str) -> bool:
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--leader-url", default=os.environ.get(
-        "WSPRNET_FORWARDER_LEADER_URL", DEFAULT_LEADER_URL))
+    p.add_argument("--elector", action="append", default=None,
+                   help="gateway elector address, repeat (default: "
+                        + " ".join(fe.DEFAULT_ELECTOR_HOSTS)
+                        + "; env WSPRNET_FORWARDER_ELECTORS, space-separated)")
     p.add_argument("--pin-leader", default=os.environ.get(
         "WSPRNET_FORWARDER_PIN_LEADER") or None,
         help="static leader override for staging; at most one host may set it")
@@ -1275,7 +1318,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     for noisy in ("clickhouse_driver", "urllib3", "tzlocal"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     cfg = ForwarderConfig(
-        this_host=a.this_host, leader_url=a.leader_url,
+        this_host=a.this_host.lower(),
+        elector_urls=fe.elector_urls(SERVICE, a.elector or (
+            os.environ.get("WSPRNET_FORWARDER_ELECTORS") or "").split()
+            or fe.DEFAULT_ELECTOR_HOSTS),
         pin_leader=a.pin_leader, watermark_path=a.watermark,
         reporters_path=a.reporters, db_host=a.clickhouse_host,
         db_port=a.clickhouse_port, db_user=a.clickhouse_user,
@@ -1287,7 +1333,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         settle_sec=max(0, a.settle_sec))
     logger.info("wsprnet_forwarder %s on %s → %s (leader: %s)",
                 VERSION, cfg.this_host, cfg.url,
-                cfg.pin_leader or cfg.leader_url)
+                "pinned " + cfg.pin_leader if cfg.pin_leader
+                else "elected by " + " ".join(cfg.elector_urls))
     return run_loop(cfg)
 
 

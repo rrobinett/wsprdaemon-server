@@ -235,22 +235,8 @@ Two new daemons:
   their watermark fresh so failover is gap-free. systemd unit:
   `pskreporter-forwarder.service`.
 
-* `pskreporter_forward_elector.py` — runs on gw1. TCP-probes the
-  ClickHouse port on each wd candidate (default order: wd10, wd20,
-  wd30) every 30 s and writes the first-healthy short hostname to
-  `/var/www/html/pskreporter-leader.txt`. nginx serves the file at
-  `http://gw1.wsprdaemon.org/pskreporter-leader.txt` — each forwarder
-  polls that URL. systemd unit: `pskreporter-forward-elector.service`.
-
-Why a static file via nginx: gw1 doesn't need SSH into the wd
-servers (and shouldn't), and the wd servers don't need to coordinate
-with each other. Failure mode: if gw1 is unreachable, each wd's
-forwarder falls back to its last-known leader state — losing
-contact with gw1 doesn't drop PSKReporter delivery.
-
-Operator override: pin a leader with `--pin wd20` on the elector,
-or by hand-editing the published file. Auto mode resumes on
-restart.
+* `forward_elector.py` — runs on BOTH gateways and elects for both
+  services.  See "Forwarder election" below.
 
 Per-spot routing flag (set by psk-recorder Phase 2 PR 3):
 
@@ -331,11 +317,9 @@ Two daemons, mirroring the PSKReporter pair:
   renders MEPT, POSTs to `http://wsprnet.org/meptspots.php`.  Only the
   elected leader posts; the others idle but keep their watermark fresh.
   Unit: `wsprnet-forwarder.service`.
-* `wsprnet_forward_elector.py` (the existing elector, second instance) — on
-  gw1, candidate order **wd20, wd10, wd30** (rob's: wd20 serves fewer public
-  queries), writing `/var/www/html/wsprnet-leader.txt`.  Separate from the
-  PSKReporter leader file on purpose: the orders differ, so the two must be
-  able to elect different leaders.  Unit: `wsprnet-forward-elector.service`.
+* The leader comes from `forward_elector.py` on both gateways (order
+  **wd30, wd20, wd10**), shared with PSKReporter but judged and published
+  separately per service.  See "Forwarder election" below.
 
 Four properties carry the weight, and each would be a real incident:
 
@@ -475,6 +459,9 @@ wsprnet stores the spot's OWN timestamp, so nothing is distorted — only its
 appearance is later.  `0` restores posting on every poll.
 
 ### Staging state (2026-10-27): LIVE on wd30 for AC0G/B4
+
+(Superseded in part: the electors now exist; see "Forwarder election".  The
+pin on wd30 stays until the rollout there is done.)
 
 There is **no elector**.  gw1 serves neither `wsprnet-leader.txt` nor
 `pskreporter-leader.txt`; the PSKReporter forwarder has never been elected
@@ -624,6 +611,59 @@ holds, drops them, and counts them as delivered.
 **Before widening beyond one station**, two things are relations, not code:
 attribution (we post under operators' callsigns from our IP) and wsprnet's
 rate limiting from a single address.
+
+## Forwarder election (`forward_election.py`, `forward_elector.py`, 2026-12-18)
+
+**Why.**  Dec 17-18 2026 wd30's root disk fell under the reflector's
+25%-free rule; gw1 and gw2 queued everything for it and wd30 stored nothing
+for 16 h.  wd30 was the only forwarder (pinned), so every proxied station
+vanished from wsprnet though wd10 and wd20 held every spot.  The old
+gw1-only elector (deleted) would not have helped: it TCP-probed ClickHouse
+port 9000, which answered all night.
+
+**Shape.**
+- `forward_elector.py` runs on **each** gateway (`forward-elector.service`,
+  system python3, stdlib only).  Every 60 s, for each candidate and each
+  service, it checks: its own reflector queue to the candidate (oldest file
+  ≤ 10 min); the candidate's row in `wsprdaemon.forwarder_status`, read via
+  the public read-only HTTP port on the wd-mesh (10.112.0.x:80; `public_web`
+  can read `wsprdaemon.*` but not `psk.*`, which is why the forwarder
+  reports the newest source row itself): row ≤ 10 min old, newest
+  forwardable row ≤ 15 min behind the freshest candidate, and a leader not
+  stalled (> 30 min behind AND no good post for 15 min).  Hysteresis: 5 bad
+  probes demote, 30 good restore, kept across restarts in
+  `/var/lib/wsprdaemon/forward_elector/health.json`.  Serves
+  `http://<wg-mesh addr>:8098/{wsprnet,pskreporter}.json` with every
+  candidate's verdict and reasons, not just a winner.
+- Each forwarder reads both documents (fresh ≤ 5 min).  Leader = first in
+  `PREFERENCE` that **every reachable elector** calls healthy (stations
+  upload to both gateways, so a server one gateway can't feed lacks those
+  stations); failing that, the first any elector calls healthy.  No
+  document, or nobody healthy: **keep the last decision**.  Cold start with
+  no document: idle.  A pin in any document wins; conflicting pins cancel.
+- Every forwarder writes its status row once a minute (`StatusWriter`, a
+  passenger: failures warn once and never touch forwarding): role,
+  `posted_through` (leader only), `last_ok_at`, `newest_source`.
+- **⛔ A promoted forwarder starts from its PREDECESSOR'S POSTED POINT**, not
+  its own idle watermark: the idle cursor tracks arrivals, and on Dec 18
+  wd30 had posted 16 h less than had arrived.  The electors remember each
+  candidate's last posted point, because the dead leader is exactly the one
+  that can't be asked.  Unknown predecessor: wsprnet goes back 24 h
+  (skip-known drops what wsprnet holds); PSKReporter, with no such filter,
+  keeps its own cursor.  A host whose role file says it was already leader
+  keeps its own watermark.  Never more than 48 h back.
+- ⛔ The host name is **inlined** in the status query, validated as a bare
+  name: wd10/wd30's public port refuses query parameters
+  (UNKNOWN_QUERY_PARAMETER), found by the first live probe.
+
+**Rollout** (not yet done as of this commit): wd10/wd20 to current main;
+install both forwarders there in dry-run with the wd30 pin kept; start
+`forward-elector` on both gateways and watch the documents; failover drills;
+then remove the pins.
+
+Tests: `tests/test_forward_election.py` (49, incl. drills: Dec-17 disk
+full, wd30 unreachable, one gateway cut off, recovery, never-installed
+forwarder, restart) — no ClickHouse or network.  Mutation-checked.
 
 ## wsprnet.org delivery check (`wsprnet_validator.py`)
 
