@@ -10,12 +10,16 @@ Simple design:
   4. If ALL queues successful -> delete source file
   5. Rsync workers check free space on destination, then sync with --remove-source-files
 
+v2.7.0 changes:
+  - Receipts: one line per tarball verdict (queued or corrupt) in
+    /home/<login>/receipts/YYYY-MM-DD.tsv, written before the original goes.
+
 v2.6.5 changes:
   - FIX: Skip sync when disk space check times out (don't assume OK)
   - Treat timeout/error as "unknown" and skip sync to be safe
 """
 
-VERSION = "2.6.5"
+VERSION = "2.7.0"
 
 import sys as _sys
 if '--version' in _sys.argv:
@@ -726,6 +730,11 @@ class FileScanner(threading.Thread):
         self.delete_patterns = config.get('delete_patterns', ['AI6VN_25*'])
         self.heartbeat_interval = config.get('heartbeat_interval', 60)
         self.tar_timeout = config.get('tar_timeout', 30)
+        self.receipts: Optional[ReceiptLog] = None
+        if config.get('receipts_enabled', True):
+            self.receipts = ReceiptLog(
+                home_dir=Path(config.get('receipts_home_dir', '/home')),
+                retain_days=config.get('receipt_retain_days', 14))
         
         # Track validated files by inode to avoid re-validating
         self.validated_inodes: Set[int] = set()
@@ -753,6 +762,8 @@ class FileScanner(threading.Thread):
             os.makedirs(self.quarantine_dir, exist_ok=True)
         
         while not self.stop_event.is_set():
+            if self.receipts:
+                self.receipts.prune()
             try:
                 self.scan_and_queue()
                 self.maybe_log_heartbeat()
@@ -922,6 +933,8 @@ class FileScanner(threading.Thread):
 
     def delete_corrupt_file(self, filepath: str, filename: str, reason: str):
         """Delete or quarantine a corrupt file."""
+        if self.receipts:
+            self.receipts.record(filepath, "corrupt")
         if self.quarantine_dir:
             try:
                 quarantine_path = os.path.join(self.quarantine_dir, filename)
@@ -994,6 +1007,8 @@ class FileScanner(threading.Thread):
                 self.corrupt_inodes.pop(inode, None)
                 self.inconclusive_inodes.pop(inode, None)
             
+            if self.receipts:
+                self.receipts.record(filepath, "queued")
             try:
                 os.unlink(filepath)
                 log(f"Deleted source: {filename} (queued to {success_count}/{total_dests} destinations)", "INFO")

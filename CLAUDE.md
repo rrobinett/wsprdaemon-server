@@ -708,3 +708,14 @@ wsprnet_validator.py missing --reporter AB4EJ --hours 24
 ```
 
 Tests: `tests/test_wsprnet_validator.py` (no ClickHouse needed).
+
+## Gateway receipts
+
+The reflector writes one receipt line per tarball verdict. The file is `/home/<login>/receipts/YYYY-MM-DD.tsv`, dated in UTC.
+Each line has six tab-separated columns: UTC time, login, tar name, size in bytes, sha256, verdict.
+The verdict is `queued` or `corrupt`. The reflector writes `queued` once every destination queue holds the tarball, before it deletes the source. It writes `corrupt` before it deletes or quarantines a bad file.
+A receipt never holds a tarball, only its name, size and hash.
+The `noisegraphs` login gets receipts like any other login.
+The scanner reads only `uploads/`, so it never reads the `receipts/` directory.
+The reflector keeps receipts for 14 days (`receipt_retain_days`) and prunes them hourly. Set `receipts_enabled` to false to turn them off.
+A receipt failure never changes queueing, deletion or corrupt handling. The reflector logs it and counts it.

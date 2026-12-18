@@ -174,3 +174,146 @@ def test_name_with_newline_or_tab_writes_no_line(tmp_path):
         r.record(p, "queued")
     assert not list((tmp_path / "alice").glob("receipts/*.tsv"))
     assert r.failures == 3
+
+
+# ---- Task 2: wiring into FileScanner ----
+
+def _scanner(tmp_path, dests=("A", "B"), **extra):
+    cfg = {
+        'queue_base_dir': str(tmp_path / "queues"),
+        'destinations': [{'name': n} for n in dests],
+        'scan_interval': 1,
+        'receipts_home_dir': str(tmp_path / "home"),
+    }
+    cfg.update(extra)
+    full = dict(rf.DEFAULT_CONFIG)
+    full.update(cfg)
+    (tmp_path / "queues").mkdir(exist_ok=True)
+    return rf.FileScanner(full, threading.Event(), mock.Mock())
+
+
+def _receipt_lines(tmp_path, login="alice"):
+    d = tmp_path / "home" / login / "receipts"
+    out = []
+    if d.exists():
+        for f in sorted(d.glob("*.tsv")):
+            out += f.read_text().splitlines()
+    return out
+
+
+def test_process_file_writes_queued_receipt_before_unlink(tmp_path):
+    s = _scanner(tmp_path)
+    p = _mk(tmp_path / "home", "alice")
+    seen = []
+    real = os.unlink
+
+    def spy(path, *a, **k):
+        if str(path) == p:
+            seen.append(list(_receipt_lines(tmp_path)))
+        return real(path, *a, **k)
+
+    with mock.patch.object(rf.os, "unlink", spy):
+        s.process_file(p)
+    assert len(seen) == 1 and len(seen[0]) == 1
+    assert seen[0][0].split("\t")[5] == "queued"
+    assert not os.path.exists(p)
+
+
+def test_partial_queue_writes_no_receipt_then_exactly_one(tmp_path):
+    s = _scanner(tmp_path)
+    p = _mk(tmp_path / "home", "alice")
+    real_mkdir = Path.mkdir
+
+    def bad_mkdir(self, *a, **k):
+        if self.name == "B":
+            raise OSError(5, "boom")
+        return real_mkdir(self, *a, **k)
+
+    with mock.patch.object(Path, "mkdir", bad_mkdir):
+        s.process_file(p)
+    assert os.path.exists(p)
+    assert _receipt_lines(tmp_path) == []
+    s.process_file(p)
+    lines = _receipt_lines(tmp_path)
+    assert len(lines) == 1 and lines[0].split("\t")[5] == "queued"
+    assert not os.path.exists(p)
+
+
+def test_corrupt_writes_corrupt_receipt_before_delete(tmp_path):
+    s = _scanner(tmp_path)
+    p = _mk(tmp_path / "home", "alice")
+    seen = []
+    real = os.unlink
+
+    def spy(path, *a, **k):
+        if str(path) == p:
+            seen.append(list(_receipt_lines(tmp_path)))
+        return real(path, *a, **k)
+
+    with mock.patch.object(rf.os, "unlink", spy):
+        s.delete_corrupt_file(p, "a.tbz", "bad tar")
+    assert len(seen) == 1 and seen[0][0].split("\t")[5] == "corrupt"
+    assert not os.path.exists(p)
+
+
+def test_corrupt_receipt_before_quarantine(tmp_path):
+    q = tmp_path / "quar"
+    q.mkdir()
+    s = _scanner(tmp_path, quarantine_dir=str(q))
+    p = _mk(tmp_path / "home", "alice")
+    s.delete_corrupt_file(p, "a.tbz", "bad tar")
+    assert (q / "a.tbz").exists()
+    assert _receipt_lines(tmp_path)[0].split("\t")[5] == "corrupt"
+
+
+def _snapshot(tmp_path):
+    q = tmp_path / "queues"
+    return sorted((str(f.relative_to(q)), f.read_bytes()) for f in q.rglob("*") if f.is_file())
+
+
+def test_receipt_failure_still_queues_and_deletes(tmp_path):
+    s = _scanner(tmp_path)
+    (tmp_path / "home" / "alice").mkdir(parents=True)
+    p = _mk(tmp_path / "home", "alice")
+    # a regular file where the receipts dir should be: every record fails
+    (tmp_path / "home" / "alice" / "receipts").write_text("x")
+    s.process_file(p)
+    assert not os.path.exists(p)
+    assert [n for n, _ in _snapshot(tmp_path)] == ["A/a.tbz", "B/a.tbz"]
+    assert s.receipts.failures >= 1
+
+
+def test_receipts_disabled_writes_nothing(tmp_path):
+    s = _scanner(tmp_path, receipts_enabled=False)
+    assert s.receipts is None
+    p = _mk(tmp_path / "home", "alice")
+    s.process_file(p)
+    assert not os.path.exists(p)
+    assert not (tmp_path / "home" / "alice" / "receipts").exists()
+    assert len(_snapshot(tmp_path)) == 2
+
+
+def test_legacy_behaviour_unchanged_with_receipts(tmp_path):
+    res = {}
+    for flag in (True, False):
+        base = tmp_path / str(flag)
+        base.mkdir()
+        s = _scanner(base, receipts_enabled=flag)
+        ps = [_mk(base / "home", "alice", b"a.tbz", b"abc"),
+              _mk(base / "home", "bob", b"b.tbz", b"defg")]
+        for p in ps:
+            s.process_file(p)
+        res[flag] = (_snapshot(base), [os.path.exists(p) for p in ps])
+    assert res[True] == res[False]
+
+
+def test_run_cycle_prunes(tmp_path):
+    s = _scanner(tmp_path)
+    s.receipts = mock.Mock()
+    with mock.patch.object(s, "scan_and_queue", lambda: s.stop_event.set()):
+        s.run()
+    s.receipts.prune.assert_called_once()
+
+
+def test_version_is_2_7_0():
+    assert rf.VERSION == "2.7.0"
