@@ -509,11 +509,20 @@ class ReceiptLog:
         self.home_dir = Path(home_dir)
         self.retain_days = retain_days
         self.clock = clock
-        self.failures = 0
+        # Current failure streak per login, kept in this process only.
+        # Each login warns once per streak, so one broken login never
+        # floods the log between healthy ones.
+        self.failures_by_login: Dict[Optional[str], int] = {}
         self._last_prune: Optional[float] = None
+
+    @property
+    def failures(self) -> int:
+        """Total of every login's current failure streak."""
+        return sum(self.failures_by_login.values())
 
     def record(self, filepath: str, verdict: str) -> None:
         name = os.path.basename(filepath)
+        login: Optional[str] = None
         try:
             login = receipt_login(filepath, self.home_dir)
             if not login:
@@ -540,27 +549,42 @@ class ReceiptLog:
             line = (f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')}\t{login}\t{name}\t{size}\t"
                     f"{h.hexdigest()}\t{verdict}\n")
             rdir = self.home_dir / login / 'receipts'
+            # Root runs this. Every step works on an fd opened with
+            # O_NOFOLLOW, so a symlink swapped in after any check is refused,
+            # never followed. Modes are set only on what this call created,
+            # so an admin's own mode on an existing dir or file stays.
             try:
-                os.mkdir(rdir)
+                os.mkdir(rdir, 0o700)
+                created_dir = True
             except FileExistsError:
-                pass
-            # Root runs this; never follow a symlink the login planted.
-            if not stat.S_ISDIR(os.lstat(rdir).st_mode):
-                raise OSError(f"{rdir} is not a real directory")
-            os.chmod(rdir, 0o755)
-            path = rdir / f"{now.strftime('%Y-%m-%d')}.tsv"
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+                created_dir = False
             try:
-                os.fchmod(fd, 0o644)
+                dfd = os.open(rdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as exc:
+                raise OSError(f"{rdir} is not a real directory: {exc}") from exc
+            fd = -1
+            try:
+                if created_dir:
+                    os.fchmod(dfd, 0o755)
+                fname = f"{now.strftime('%Y-%m-%d')}.tsv"
+                flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+                try:
+                    fd = os.open(fname, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)
+                    os.fchmod(fd, 0o644)
+                except FileExistsError:
+                    fd = os.open(fname, flags | os.O_CREAT, 0o644, dir_fd=dfd)
                 os.write(fd, line.encode())
             finally:
-                os.close(fd)
-            self.failures = 0
+                if fd >= 0:
+                    os.close(fd)
+                os.close(dfd)
+            self.failures_by_login.pop(login, None)
         except Exception as exc:
-            self.failures += 1
-            if self.failures == 1:
+            streak = self.failures_by_login.get(login, 0) + 1
+            self.failures_by_login[login] = streak
+            if streak == 1:
                 try:
-                    log(f"receipt write failed for {name}: {exc} (further failures silent until one succeeds)", "WARNING")
+                    log(f"receipt write failed for {name}: {exc} (further failures for this login silent until one succeeds)", "WARNING")
                 except Exception:
                     pass
 

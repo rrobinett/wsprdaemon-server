@@ -341,3 +341,45 @@ def test_fifo_and_directory_uploads_refused_without_hang(tmp_path):
     r.record(str(up / "z.tbz"), "corrupt")
     assert not list((tmp_path / "alice").glob("receipts/*.tsv"))
     assert r.failures == 2
+
+
+# ---- Final review: G1 (no chmod on an existing dir), G2 (streak per login) ----
+
+def test_existing_receipts_dir_mode_left_alone(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir()
+    rd.chmod(0o750)
+    r = _log(tmp_path)
+    r.record(p, "queued")
+    assert (rd.stat().st_mode & 0o777) == 0o750
+    assert (rd / "2025-12-19.tsv").exists()
+    assert r.failures == 0
+
+
+def test_existing_day_file_mode_left_alone(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir()
+    f = rd / "2025-12-19.tsv"
+    f.write_text("")
+    f.chmod(0o640)
+    _log(tmp_path).record(p, "queued")
+    assert (f.stat().st_mode & 0o777) == 0o640
+    assert len(f.read_text().splitlines()) == 1
+
+
+def test_broken_login_interleaved_with_healthy_warns_once(tmp_path, caplog):
+    a = _mk(tmp_path, "alice")
+    (tmp_path / "alice" / "receipts").write_text("in the way")
+    b = _mk(tmp_path, "bob")
+    r = _log(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            r.record(a, "queued")
+            r.record(b, "queued")
+    warns = [x for x in caplog.records if x.levelno == logging.WARNING]
+    assert len(warns) == 1
+    assert r.failures == 2
+    assert r.failures_by_login == {"alice": 2}
+    assert len((tmp_path / "bob" / "receipts" / "2025-12-19.tsv").read_text().splitlines()) == 2
