@@ -2,8 +2,8 @@
 
 Every station refreshes these files daily with hf-timestd's scripts/update-iri-indices.sh.
 CHAIN's eCHAIM server is the only source updated daily, and it goes down for hours at a time;
-irimodel.org now blocks automated clients.  A station that missed CHAIN's last good copy then
-runs IRI on stale indices.  So wd30 fetches both files from CHAIN once a day
+irimodel.org serves only an old copy (2025-08-19 on 2026-12-18).  A station that missed CHAIN's last good copy then
+runs IRI on stale indices.  So wd30 fetches both files from CHAIN, trying hourly until each copy is under FRESH_S old
 (sigmondb-iri-fetch.timer, `python -m sigmondb iri-fetch`), keeps the last good copy of each in
 STATE_DIR, and publish copies them into sigmondb_public.iri_indices on the public hosts.  The
 station script reads that table when CHAIN fails.
@@ -42,6 +42,11 @@ MAX_BYTES = 20_000_000       # either file is under 2 MB; the cap keeps a runawa
 APF_MAX_AGE_DAYS = 10        # update-iri-indices.sh: IRI_MAX_AGE_DAYS
 IG_MAX_AGE_DAYS = 60         # update-iri-indices.sh: IG_MAX_AGE_DAYS
 TIMEOUT_S = 60.0
+# The timer runs hourly so a short CHAIN window is caught (2026-12-18: wd30's daily fetch
+# began during an outage and never held a copy).  A file whose kept copy came from this
+# same source less than FRESH_S ago is not fetched again; a seeded copy, or one from
+# another source, never counts as fresh.
+FRESH_S = 20 * 3600
 
 # ig_rz.dat's month-range line, as the station script's grep -E finds it (first match).
 _RANGE_LINE = re.compile(rb"^ *[0-9]+, *[0-9]+, *[0-9]+, *[0-9]+, *$")
@@ -215,6 +220,17 @@ def update(state_dir=STATE_DIR, base=CHAIN, urlopen=None, now=_now, out=print):
     for name in NAMES:
         url = "%s/%s" % (base.rstrip("/"), name)
         t = now()
+        path = _record_path(state_dir, name)
+        if path.exists():
+            try:
+                rec = _load(path)
+                age = t - float(rec.get("fetched_utc", 0))
+                if rec.get("source") == url and 0 <= age < FRESH_S:
+                    out("iri %s: kept copy from %s is %.1f h old; not fetched" % (
+                        name, url, age / 3600))
+                    continue
+            except (OSError, ValueError, TypeError):
+                pass
         try:
             body = fetch(url, urlopen=urlopen)
         except Exception as e:

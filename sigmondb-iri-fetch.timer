@@ -1,9 +1,10 @@
 [Unit]
-Description=Fetch IRI-2020's index files from CHAIN once a day
+Description=Fetch IRI-2020's index files from CHAIN (hourly; a copy under 20 h old is not fetched again)
 
 [Timer]
-# Before the stations' timestd-iri-update.timer (04:30 station local time), with an hourly publish between.
-OnCalendar=*-*-* 02:15:00 UTC
+# Hourly, so a short CHAIN window is caught; iri_indices.FRESH_S keeps a fresh copy from being
+# fetched again, so a healthy CHAIN sees about one fetch a day.  The hourly publish follows.
+OnCalendar=hourly
 RandomizedDelaySec=600
 Persistent=true
 Unit=sigmondb-iri-fetch.service

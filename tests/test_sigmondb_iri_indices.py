@@ -179,7 +179,8 @@ def test_chain_down_keeps_the_last_good_copy_and_exits_nonzero(tmp_path):
 def test_a_bad_file_never_replaces_a_good_one(tmp_path):
     _update(tmp_path, Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz()))
     rc, lines = _update(tmp_path, Chain(apf107_dat=b"404\n",
-                                        ig_rz_dat=igrz(last=(1, 2026))))
+                                        ig_rz_dat=igrz(last=(1, 2026))),
+                        now=T + iri_indices.FRESH_S)
     assert rc == 2
     recs = {r["name"]: r for r in iri_indices.read_state(tmp_path)}
     assert recs["apf107.dat"]["body"] == apf(TODAY).decode()
@@ -193,10 +194,47 @@ def test_one_file_failing_still_updates_the_other(tmp_path):
     assert [r["name"] for r in iri_indices.read_state(tmp_path)] == ["ig_rz.dat"]
 
 
+# Hourly retry (2026-12-18): wd30's daily fetch began during a CHAIN outage and never
+# held a copy, though CHAIN answered briefly around 12-10.  The timer now runs hourly;
+# a file whose kept copy came from this source within FRESH_S is not fetched again.
+def test_a_fresh_copy_from_the_source_is_not_fetched_again(tmp_path):
+    _update(tmp_path, Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz()))
+    chain = Chain()
+    rc, lines = _update(tmp_path, chain, now=T + 3600)
+    assert rc == 0 and chain.requests == []
+    assert any("not fetched" in ln for ln in lines)
+
+
+def test_a_copy_older_than_fresh_s_is_fetched_again(tmp_path):
+    _update(tmp_path, Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz()))
+    chain = Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz())
+    _update(tmp_path, chain, now=T + iri_indices.FRESH_S + 1)
+    assert len(chain.requests) == 2
+
+
+def test_a_seeded_copy_does_not_stop_the_hourly_retry(tmp_path):
+    iri_indices._write(tmp_path, {"name": "ig_rz.dat", "body": igrz().decode(),
+                                  "sha256": "x", "fetched_utc": T,
+                                  "source": "seed: AC0G/B4 copy"})
+    chain = Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz())
+    _update(tmp_path, chain, now=T + 3600)
+    assert [r.full_url.rsplit("/", 1)[-1] for r in chain.requests] == [
+        "apf107.dat", "ig_rz.dat"]
+
+
+def test_only_the_file_that_failed_is_retried_next_hour(tmp_path):
+    _update(tmp_path, Chain(ig_rz_dat=igrz()))
+    chain = Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz())
+    rc, _ = _update(tmp_path, chain, now=T + 3600)
+    assert rc == 0
+    assert [r.full_url.rsplit("/", 1)[-1] for r in chain.requests] == ["apf107.dat"]
+
+
 def test_an_older_copy_from_chain_does_not_replace_a_newer_one(tmp_path):
     _update(tmp_path, Chain(apf107_dat=apf(TODAY), ig_rz_dat=igrz()))
     rc, lines = _update(tmp_path, Chain(apf107_dat=apf(TODAY - timedelta(days=2)),
-                                        ig_rz_dat=igrz(created=TODAY - timedelta(days=5))))
+                                        ig_rz_dat=igrz(created=TODAY - timedelta(days=5))),
+                        now=T + iri_indices.FRESH_S)
     assert rc == 0
     recs = {r["name"]: r for r in iri_indices.read_state(tmp_path)}
     assert recs["apf107.dat"]["body"] == apf(TODAY).decode()
@@ -232,6 +270,7 @@ def test_cli_iri_fetch_writes_the_state_dir(tmp_path, monkeypatch):
     assert cli.main(["iri-fetch", "--state-dir", str(tmp_path)]) == 0
     assert len(iri_indices.read_state(tmp_path)) == 2
     monkeypatch.setattr(iri_indices, "_default_urlopen", Chain())
+    monkeypatch.setattr(iri_indices, "_now", lambda: T + iri_indices.FRESH_S)
     assert cli.main(["iri-fetch", "--state-dir", str(tmp_path)]) == 1
     assert len(iri_indices.read_state(tmp_path)) == 2
 
@@ -314,11 +353,11 @@ def _read(name):
         return f.read()
 
 
-def test_the_fetch_unit_runs_daily_as_wsprdaemon_with_its_own_state_dir():
+def test_the_fetch_unit_runs_hourly_as_wsprdaemon_with_its_own_state_dir():
     svc, tmr = _read("sigmondb-iri-fetch.service"), _read("sigmondb-iri-fetch.timer")
     assert "User=wsprdaemon" in svc and "Type=oneshot" in svc
     assert "ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb iri-fetch" in svc
     assert "StateDirectory=sigmondb-iri" in svc
     assert iri_indices.STATE_DIR == "/var/lib/sigmondb-iri"
-    assert "OnCalendar=*-*-* 02:15:00 UTC" in tmr and "Persistent=true" in tmr
+    assert "OnCalendar=hourly" in tmr and "Persistent=true" in tmr
     assert "Unit=sigmondb-iri-fetch.service" in tmr
