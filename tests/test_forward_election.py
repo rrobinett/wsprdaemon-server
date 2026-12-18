@@ -78,7 +78,7 @@ def test_no_status_row_means_no_forwarder():
 def test_a_STALLED_LEADER_is_a_problem():
     """Stores data, forwarder runs, but posts nothing: wsprnet unreachable
     from this server, say.  Another server must take over."""
-    o = _ok_obs(T0, role="leader", posted=T0 - 3 * 3600, last_ok=T0 - 2 * 3600)
+    o = _ok_obs(T0, role="leader", posted=T0 - 4 * 3600, last_ok=T0 - 3 * 3600)
     assert any("stalled" in r for r in fe.problems(o, T0 - 60, T0))
 
 
@@ -95,7 +95,7 @@ def test_ONE_LONG_CATCH_UP_PASS_is_not_a_stall():
     stuck."""
     o = _ok_obs(T0, role="leader", posted=T0 - 4 * 3600, last_ok=T0 - 25 * 60)
     assert fe.problems(o, T0 - 60, T0) == []
-    assert fe.LEADER_STALL_S >= 2 * 18 * 60
+    assert fe.LEADER_STALL_S >= 2 * 41 * 60   # slowest pass measured
 
 
 def test_the_heartbeat_reports_from_its_own_thread_and_connection():

@@ -60,9 +60,9 @@ QUEUE_MAX_AGE_S = 600   # reflector rsyncs every few seconds when healthy
 INGEST_BEHIND_S = 900   # newest forwardable row vs the freshest candidate's
 STATUS_STALE_S = 600    # a forwarder writes its row every poll
 # A leader with work pending and no clean pass this long.  ⛔ Above the
-# slowest PASS, not the slowest post: a catch-up pass of 20,000 spots ran
-# ~18 min on wd30 2026-12-18 and only reports success when it ends.
-LEADER_STALL_S = 3600
+# slowest PASS, not the slowest post: catch-up passes of 20,000 spots ran
+# 18-41 min on wd30 2026-12-18 and report success only when they end.
+LEADER_STALL_S = 2 * 3600
 LEADER_BEHIND_S = 1800  # ...counts as stalled only once this far behind
 DOC_STALE_S = 300       # an elector document older than this is ignored
 HANDOVER_MAX_S = 48 * 3600

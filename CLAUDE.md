@@ -630,8 +630,8 @@ port 9000, which answered all night.
   can read `wsprdaemon.*` but not `psk.*`, which is why the forwarder
   reports the newest source row itself): row ≤ 10 min old, newest
   forwardable row ≤ 15 min behind the freshest candidate, and a leader not
-  stalled (> 30 min behind AND no clean pass for 1 h — a catch-up pass alone
-  runs ~18 min).  Hysteresis: 5 bad
+  stalled (> 30 min behind AND no clean pass for 2 h — a catch-up pass alone
+  ran up to 41 min on Dec 18).  Hysteresis: 5 bad
   probes demote, 30 good restore, kept across restarts in
   `/var/lib/wsprdaemon/forward_elector/health.json`.  Serves
   `http://<wg-mesh addr>:8098/{wsprnet,pskreporter}.json` with every
