@@ -32,6 +32,7 @@ import subprocess
 import threading
 import shutil
 import hashlib
+import stat
 import datetime
 import signal
 from pathlib import Path
@@ -513,6 +514,8 @@ class ReceiptLog:
             login = receipt_login(filepath, self.home_dir)
             if not login:
                 return
+            if any(c in name for c in '\t\n\r'):
+                raise ValueError("tar name contains tab/newline/CR")
             h = hashlib.sha256()
             with open(filepath, 'rb') as f:
                 for chunk in iter(lambda: f.read(1 << 20), b''):
@@ -522,10 +525,16 @@ class ReceiptLog:
             line = (f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')}\t{login}\t{name}\t{size}\t"
                     f"{h.hexdigest()}\t{verdict}\n")
             rdir = self.home_dir / login / 'receipts'
-            rdir.mkdir(exist_ok=True)
+            try:
+                os.mkdir(rdir)
+            except FileExistsError:
+                pass
+            # Root runs this; never follow a symlink the login planted.
+            if not stat.S_ISDIR(os.lstat(rdir).st_mode):
+                raise OSError(f"{rdir} is not a real directory")
             os.chmod(rdir, 0o755)
             path = rdir / f"{now.strftime('%Y-%m-%d')}.tsv"
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
             try:
                 os.fchmod(fd, 0o644)
                 os.write(fd, line.encode())

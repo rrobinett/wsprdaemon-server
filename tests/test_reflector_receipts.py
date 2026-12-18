@@ -138,3 +138,39 @@ def test_scanner_never_yields_receipts_files(tmp_path):
     (rd / "y.tbz").write_bytes(b"y")
     files = list(rf.scan_upload_dirs(threading.Event(), home_dir=tmp_path))
     assert files and all("receipts" not in f for f in files)
+
+
+def test_symlinked_receipts_dir_refused_target_untouched(tmp_path):
+    p = _mk(tmp_path, "alice")
+    target = tmp_path / "victim"
+    target.mkdir(mode=0o700)
+    (tmp_path / "alice" / "receipts").symlink_to(target)
+    r = _log(tmp_path)
+    r.record(p, "queued")
+    assert not list(target.iterdir())
+    assert (target.stat().st_mode & 0o777) == 0o700
+    assert r.failures == 1
+
+
+def test_symlinked_day_file_refused_target_untouched(tmp_path):
+    p = _mk(tmp_path, "alice")
+    rd = tmp_path / "alice" / "receipts"
+    rd.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep\n")
+    victim.chmod(0o600)
+    (rd / "2025-12-19.tsv").symlink_to(victim)
+    r = _log(tmp_path)
+    r.record(p, "queued")
+    assert victim.read_text() == "keep\n"
+    assert (victim.stat().st_mode & 0o777) == 0o600
+    assert r.failures == 1
+
+
+def test_name_with_newline_or_tab_writes_no_line(tmp_path):
+    r = _log(tmp_path)
+    for bad in ("a\nb.tbz", "a\tb.tbz", "a\rb.tbz"):
+        p = _mk(tmp_path, "alice", bad.encode())
+        r.record(p, "queued")
+    assert not list((tmp_path / "alice").glob("receipts/*.tsv"))
+    assert r.failures == 3
