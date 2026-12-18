@@ -543,10 +543,17 @@ def wsprnet_version(row: SpotRow) -> str:
     server-side posting must not silently start reporting as something
     else — every proxied site would collapse into one bogus version and
     the real spread across the fleet would disappear from wsprnet's view.
-    Stations send `WD_<version>` (hs-uploader
-    `transports/wsprnet.py`: `version=f"WD_{self.version}"`), and the
-    version each tar declared is already stored per row, so we reproduce
-    exactly what the station itself would have sent.
+    wsprdaemon stations send `WD_<version>`, and the version each tar
+    declared is already stored per row, so we reproduce exactly what the
+    station itself would have sent.
+
+    A station that DECLARES its software (CLIENT_SOFTWARE in
+    uploads_config.txt; SigMonD since spot-software-name-sigmond) has its
+    rows stored as `<name>_<version>` at ingest (`declared_spot_version`),
+    and that string goes out as it stands: `SigMonD_3.99`, which is what
+    hs-uploader on that station posts directly too.  Only such a stored
+    value passes through; a bare version, or one that already begins
+    `WD_`, gets the `WD_` prefix exactly as before.
 
     ⚠ Unknown is reported as unknown, not guessed.  Filling in a
     plausible "4.0" would be a false claim about someone else's software.
@@ -554,7 +561,17 @@ def wsprnet_version(row: SpotRow) -> str:
     version, so a missing one means something upstream changed.
     """
     v = (row.version or "").strip()
-    return f"WD_{v}" if v else WSPRNET_VERSION_UNKNOWN
+    if not v:
+        return WSPRNET_VERSION_UNKNOWN
+    if _DECLARED_VERSION_RE.match(v) and not v.startswith("WD_"):
+        return v
+    return f"WD_{v}"
+
+
+# `<name>_<version>` as ingest stores a declared software: a name that
+# starts with a letter, then a version that starts with a digit.  A bare
+# wsprdaemon version ("3.3.1", "4.0") starts with a digit and never matches.
+_DECLARED_VERSION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,15}_[0-9][0-9A-Za-z.+-]{0,15}$")
 
 
 def reporter_key(row: SpotRow) -> str:

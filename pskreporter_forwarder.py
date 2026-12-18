@@ -393,6 +393,30 @@ def _merge_base_enabled() -> bool:
 
 
 
+PSK_SOFTWARE_TABLE = "software"
+
+
+def load_declared_software(ch_client, *, db: str = PSK_REPORTER_DB,
+                           table: str = PSK_SOFTWARE_TABLE) -> Dict[str, str]:
+    """decodingSoftware strings STATIONS declared, keyed on `rx_sign`.
+
+    Written at ingest from the tar's CLIENT_SOFTWARE declaration
+    (`psk.software`, spot-software-name-sigmond): a SigMonD station's
+    receivers read `SigMonD 3.99`.  A receiver with no row keeps
+    forward_software().  A query failure returns {}, which is exactly the
+    behaviour before the table existed.
+    """
+    sql = (f"SELECT `key`, argMax(software, updated_at) "
+           f"FROM {db}.{table} GROUP BY `key`")
+    try:
+        rows = ch_client.execute(sql)
+    except Exception as exc:                        # noqa: BLE001
+        logger.warning("declared PSKReporter software unreadable (%s) — "
+                       "reporting %s for every receiver", exc, forward_software())
+        return {}
+    return {str(k): str(v) for k, v in rows if k and v}
+
+
 def forward_software() -> str:
     """The decoding-software name PSKReporter shows for forwarded spots.
     Without it ftlib reports its own default, "N1DQ-KA9Q-Radio/1.4"."""
@@ -430,8 +454,15 @@ def _pskreporter_for_station(
     rx_sign: str,
     rx_loc: str,
     dummy: bool,
+    software: Optional[str] = None,
 ):
     """Get or create the ftlib PskReporter instance for this rx station.
+
+    ``software`` is the receiver's DECLARED decodingSoftware
+    (load_declared_software), or None for forward_software().  ftlib fixes
+    the string per instance, so a declared one is part of the cache key:
+    a station that moves to a new release gets a new instance.  An
+    undeclared receiver keeps the (callsign, grid) key it always had.
 
     One instance per (callsign, grid) — the library is keyed on the
     reporter's identity.  Two receivers share an instance only when they
@@ -447,7 +478,7 @@ def _pskreporter_for_station(
     # the old code stripped the callsign suffix itself, which is how
     # AC0G/B4 (Missouri) and AC0G/ND (North Dakota) came to share one
     # instance — and therefore one map pin and one dedup pool.
-    key = (rx_sign, rx_loc)
+    key = (rx_sign, rx_loc) if not software else (rx_sign, rx_loc, software)
     inst = cache.get(key)
     if inst is None:
         from pskreporter import PskReporter   # ftlib-pskreporter
@@ -464,7 +495,7 @@ def _pskreporter_for_station(
             # PSKReporter's end has identical session-id behavior.
             tcp=True,
         )
-        software = forward_software()
+        software = software or forward_software()
         try:
             inst = PskReporter(software=software, **kwargs)
         except TypeError:
@@ -538,8 +569,13 @@ def forward_rows(
     psk_cache: Dict[Tuple[str, str], object],
     overrides: Optional[Dict[str, Dict[str, str]]] = None,
     dummy: bool = False,
+    software: Optional[Dict[str, str]] = None,
 ) -> int:
     """Enqueue rows into PskReporter (ftlib).  Returns count enqueued.
+
+    ``software`` maps a row's own rx_sign to its station's declared
+    decodingSoftware (load_declared_software); a row absent from it is
+    reported as forward_software(), as before.
 
     Skips rows with an unrecognized mode and rows missing the spot
     timestamp.  Doesn't block on actual delivery — the library has
@@ -555,6 +591,7 @@ def forward_rows(
             call, grid = reporter_for(row, overrides)
             inst = _pskreporter_for_station(
                 psk_cache, rx_sign=call, rx_loc=grid, dummy=dummy,
+                software=(software or {}).get(row.rx_sign),
             )
             inst.spot(
                 callsign=row.tx_call,
@@ -728,8 +765,10 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         last_ok = datetime.now(timezone.utc)
         if rows:
             overrides = load_declared_identities(ch)
+            declared_sw = load_declared_software(ch)
             enq = forward_rows(rows, psk_cache=cfg.psk_cache,
-                               overrides=overrides, dummy=cfg.dummy)
+                               overrides=overrides, dummy=cfg.dummy,
+                               software=declared_sw)
             logger.info("leader: enqueued %d/%d rows; watermark now %s",
                         enq, len(rows), (bound or max(r.ingested_at for r in rows)).isoformat())
         new_wm = bound if full else (max(r.ingested_at for r in rows) if rows else None)

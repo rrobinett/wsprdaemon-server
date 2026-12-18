@@ -299,6 +299,33 @@ half of `tests/test_psk_ingest.py` (22) — fakes for clickhouse-driver,
 ftlib PskReporter, and the leader URL fetch.  No ClickHouse or network
 required.  13 mutations across the two, all caught.
 
+## The software a spot names (`CLIENT_SOFTWARE`)
+
+Ledger item spot-software-name-sigmond: a SigMonD station's spots reach
+wsprnet and PSKReporter naming SigMonD and its release, not "WD_4.0".
+The station's hs-uploader adds two keys to `uploads_config.txt`:
+
+```
+CLIENT_SOFTWARE=SigMonD
+CLIENT_SOFTWARE_VERSION=3.99
+```
+
+and leaves `CLIENT_VERSION` as it was.  At ingest, `get_client_software`
+reads them (both keys, well formed, and never the name `WD`; anything else
+is ignored whole):
+
+- WSPR spots are stored with `version = 'SigMonD_3.99'`
+  (`declared_spot_version`).  `wsprnet_forwarder.wsprnet_version` posts a
+  stored `<name>_<version>` as it stands; a bare version still gets `WD_`.
+- PSK rows mark their receiver in `psk.software` (`key` = rx_sign,
+  `software` = `SigMonD 3.99`; `schema/psk_software.sql`), a passenger
+  insert like `psk.reporter`.  `pskreporter_forwarder` reports that string
+  for the receiver, else `PSKREPORTER_FORWARD_SOFTWARE`.  ch-sync-peers
+  copies the table; a peer without it is skipped.
+
+⛔ A tar without the keys (every wsprdaemon classic station) ingests and
+forwards exactly as before.  Tests: `tests/test_spot_software.py`.
+
 ## wsprnet.org forwarder (`wsprnet_forwarder.py`)
 
 A station today sends its WSPR spots **twice** — once inside the .tbz to the

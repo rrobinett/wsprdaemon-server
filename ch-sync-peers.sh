@@ -53,7 +53,7 @@ LOCK_DIR="/run/lock"
 
 ALL_HOSTS="wd10 wd20 wd30"
 PEERS=""
-TABLES="wspr.rx wsprdaemon.spots wsprdaemon.noise psk.spots pskreporter.rx psk.reporter wsprdaemon.wsprnet_reporter"
+TABLES="wspr.rx wsprdaemon.spots wsprdaemon.noise psk.spots pskreporter.rx psk.reporter wsprdaemon.wsprnet_reporter psk.software"
 LOOKBACK_HOURS=48
 CUTOFF_MINUTES=20
 CHUNK_HOURS=48           # compare/copy at most this many hours per query batch (bounds memory on big tables)
@@ -99,6 +99,7 @@ select_cols() {
 
 declare -A TABLE_TIME_COL
 TABLE_TIME_COL[psk.reporter]="updated_at"
+TABLE_TIME_COL[psk.software]="updated_at"
 TABLE_TIME_COL[wsprdaemon.wsprnet_reporter]="updated_at"
 
 DRY_RUN=0

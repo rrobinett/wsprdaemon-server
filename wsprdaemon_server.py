@@ -404,6 +404,7 @@ def setup_clickhouse_tables(admin_user: str, admin_password: str,
         if config.get('ingest_psk'):
             setup_psk_tables(admin_client, config)
             setup_psk_reporter_table(admin_client, config)
+            setup_psk_software_table(admin_client, config)
 
         if config.get('ingest_status'):
             setup_status_tables(admin_client, config)
@@ -875,6 +876,70 @@ def insert_psk_reporters(client, rows: List[Dict], database: str) -> bool:
         return True
     except Exception as e:
         log(f"PSKReporter identity insert failed (continuing): {e}", "WARNING")
+        return False
+
+
+PSK_SOFTWARE_TABLE = 'software'
+
+
+def setup_psk_software_table(admin_client, config: Dict) -> None:
+    """Ensure `psk.software` exists (idempotent).
+
+    One row per receiver whose station DECLARED its software
+    (CLIENT_SOFTWARE in uploads_config.txt): `key` is the bare `rx_sign`,
+    as in `psk.reporter`, and `software` the string pskreporter_forwarder
+    reports for it (`SigMonD 3.99`).  A receiver with no row keeps the
+    forwarder's PSKREPORTER_FORWARD_SOFTWARE.
+
+    Ordered by (key, software) for the reason `_reporter_table_layout_ok`
+    gives: a station that moves to a new release must make a NEW row, or
+    ch-sync-peers never copies it to the other servers and whichever one
+    is elected goes on reporting the old release.
+    """
+    db = config['clickhouse_psk_database']
+    admin_client.command(f"""
+    CREATE TABLE IF NOT EXISTS {db}.{PSK_SOFTWARE_TABLE}
+    (
+        `key`        String    CODEC(ZSTD(3)),
+        `software`   String    CODEC(ZSTD(3)),
+        `updated_at` DateTime  CODEC(Delta(4), ZSTD(3))
+    )
+    ENGINE = ReplacingMergeTree(updated_at)
+    ORDER BY (`key`, software)
+    SETTINGS index_granularity = 8192
+    """)
+    log(f"Table {db}.{PSK_SOFTWARE_TABLE} ready", "INFO")
+
+
+def psk_software_rows(rows: List[Dict]) -> List[Dict]:
+    """One `psk.software` row per receiver from rows stamped `_software`."""
+    seen: Dict[str, Dict] = {}
+    now = datetime.utcnow()
+    for row in rows:
+        sw = row.get('_software')
+        rx_sign = row.get('rx_sign') or ''
+        if not sw or not rx_sign:
+            continue
+        seen[rx_sign] = {'key': rx_sign, 'software': sw, 'updated_at': now}
+    return list(seen.values())
+
+
+def insert_psk_software(client, rows: List[Dict], database: str) -> bool:
+    """Insert declared software rows.  Never fails the flush (the PASSENGER
+    rule): losing this write only means PSKReporter sees the forwarder's
+    default name for that receiver, as before this table existed."""
+    if not rows:
+        return True
+    try:
+        column_names = list(rows[0].keys())
+        cols_sql = ','.join(f'`{c}`' for c in column_names)
+        sql = (f"INSERT INTO {database}.{PSK_SOFTWARE_TABLE} "
+               f"({cols_sql}) VALUES")
+        client.execute(sql, [tuple(r[c] for c in column_names) for r in rows])
+        log(f"Recorded {len(rows)} PSKReporter software declarations", "DEBUG")
+        return True
+    except Exception as e:
+        log(f"PSKReporter software insert failed (continuing): {e}", "WARNING")
         return False
 
 
@@ -1598,6 +1663,67 @@ def get_client_version(extraction_dir: Path) -> Tuple[Optional[str], Optional[st
         log(f"Error reading uploads_config.txt: {e}", "WARNING")
     
     return client_version, running_jobs, receiver_descriptions
+
+
+# A station's declaration of the software that made its spots (ledger item
+# spot-software-name-sigmond).  hs-uploader on a SigMonD station writes
+#     CLIENT_SOFTWARE=SigMonD
+#     CLIENT_SOFTWARE_VERSION=3.99
+# beside an unchanged CLIENT_VERSION.  A tar without both keys (every
+# wsprdaemon classic station) declares nothing and ingests exactly as before.
+_SOFTWARE_NAME_RE    = re.compile(r'^[A-Za-z][A-Za-z0-9-]{0,15}$')
+_SOFTWARE_VERSION_RE = re.compile(r'^[0-9][0-9A-Za-z.+-]{0,15}$')
+
+
+def get_client_software(extraction_dir: Path) -> Optional[Tuple[str, str]]:
+    """(name, version) from uploads_config.txt, or None.
+
+    Both keys must be present and well formed; anything else is ignored
+    whole, so a half or garbled declaration falls back to the classic
+    `WD_<CLIENT_VERSION>` rather than sending junk to wsprnet.  "WD" is
+    refused: that name belongs to wsprdaemon, which declares itself by
+    CLIENT_VERSION alone.
+    """
+    config_file = extraction_dir / "uploads_config.txt"
+    name = version = None
+    try:
+        with open(config_file, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('CLIENT_SOFTWARE='):
+                    name = line.split('=', 1)[1].strip().strip('"\'')
+                elif line.startswith('CLIENT_SOFTWARE_VERSION='):
+                    version = line.split('=', 1)[1].strip().strip('"\'')
+    except OSError:
+        return None
+    if not name or not version:
+        return None
+    if (not _SOFTWARE_NAME_RE.match(name) or name.upper() == 'WD'
+            or not _SOFTWARE_VERSION_RE.match(version)):
+        log(f"Ignoring malformed software declaration "
+            f"CLIENT_SOFTWARE={name!r} CLIENT_SOFTWARE_VERSION={version!r}",
+            "WARNING")
+        return None
+    return name, version
+
+
+def declared_spot_version(client_version: Optional[str],
+                          software: Optional[Tuple[str, str]]) -> Optional[str]:
+    """The `version` a spot is stored with.
+
+    A declared software makes it `<name>_<version>` (`SigMonD_3.99`), the
+    string wsprnet_forwarder then posts as it stands.  Without one it is
+    the bare CLIENT_VERSION, as always, and the forwarder adds `WD_`.
+    """
+    if software is None:
+        return client_version
+    return f"{software[0]}_{software[1]}"
+
+
+def psk_software_string(software: Tuple[str, str]) -> str:
+    """PSKReporter's decodingSoftware for a declared software: `SigMonD 3.99`
+    (pskdev.html: "The name and version of the decoding software")."""
+    return f"{software[0]} {software[1]}"
 
 
 def parse_wsprd_output(file_path: Path, client_version: Optional[str]) -> List[Dict]:
@@ -2357,7 +2483,9 @@ def extract_and_parse_tbz(tbz_file: Path, base_extraction_dir: Path,
         # wsprnet uploads.  Reading it only under `psk_modes` would make the
         # switch work or not depending on an unrelated mode being enabled.
         routing = load_routing(worker_dir)
-        spots = process_spot_files(worker_dir, client_version, routing)
+        software = get_client_software(worker_dir)
+        spots = process_spot_files(
+            worker_dir, declared_spot_version(client_version, software), routing)
         noise_records = process_noise_files(worker_dir, running_jobs, receiver_descriptions)
 
         psk_rows: List[Dict] = []
@@ -2365,6 +2493,12 @@ def extract_and_parse_tbz(tbz_file: Path, base_extraction_dir: Path,
             host_id = extract_host_id(worker_dir)
             for mode in psk_modes:
                 psk_rows.extend(process_mode_files(worker_dir, mode, routing, host_id))
+            if software is not None:
+                # Underscore-prefixed: collected by psk_software_rows, never
+                # a psk.spots column.
+                psk_sw = psk_software_string(software)
+                for row in psk_rows:
+                    row['_software'] = psk_sw
 
         status_rows: List[Dict] = []
         if status_subdir:
@@ -2718,6 +2852,9 @@ def main():
                             # Passenger: see insert_psk_reporters.
                             insert_psk_reporters(
                                 client, psk_reporter_rows(pending_psk),
+                                config['clickhouse_psk_database'])
+                            insert_psk_software(
+                                client, psk_software_rows(pending_psk),
                                 config['clickhouse_psk_database'])
                             ok = True
                             break
