@@ -317,3 +317,27 @@ def test_run_cycle_prunes(tmp_path):
 
 def test_version_is_2_7_0():
     assert rf.VERSION == "2.7.0"
+
+
+def test_symlinked_upload_refused_no_hash_oracle(tmp_path):
+    _mk(tmp_path, "alice")
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"root only")
+    link = tmp_path / "alice" / "uploads" / "x.tbz"
+    link.symlink_to(secret)
+    r = _log(tmp_path)
+    r.record(str(link), "corrupt")
+    assert not list((tmp_path / "alice").glob("receipts/*.tsv"))
+    assert r.failures == 1
+
+
+def test_fifo_and_directory_uploads_refused_without_hang(tmp_path):
+    _mk(tmp_path, "alice")
+    up = tmp_path / "alice" / "uploads"
+    os.mkfifo(up / "y.tbz")
+    (up / "z.tbz").mkdir()
+    r = _log(tmp_path)
+    r.record(str(up / "y.tbz"), "corrupt")
+    r.record(str(up / "z.tbz"), "corrupt")
+    assert not list((tmp_path / "alice").glob("receipts/*.tsv"))
+    assert r.failures == 2

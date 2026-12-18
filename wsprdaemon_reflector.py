@@ -521,10 +521,21 @@ class ReceiptLog:
             if any(c in name for c in '\t\n\r'):
                 raise ValueError("tar name contains tab/newline/CR")
             h = hashlib.sha256()
-            with open(filepath, 'rb') as f:
-                for chunk in iter(lambda: f.read(1 << 20), b''):
+            # Root runs this: never follow a planted symlink, never block on
+            # a FIFO, and hash only the regular file this fd names.
+            fd = os.open(filepath, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"{filepath} is not a regular file")
+                size = 0
+                while True:
+                    chunk = os.read(fd, 1 << 20)
+                    if not chunk:
+                        break
                     h.update(chunk)
-            size = os.stat(filepath).st_size
+                    size += len(chunk)
+            finally:
+                os.close(fd)
             now = datetime.datetime.fromtimestamp(self.clock(), datetime.timezone.utc)
             line = (f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')}\t{login}\t{name}\t{size}\t"
                     f"{h.hexdigest()}\t{verdict}\n")
