@@ -78,7 +78,7 @@ def test_no_status_row_means_no_forwarder():
 def test_a_STALLED_LEADER_is_a_problem():
     """Stores data, forwarder runs, but posts nothing: wsprnet unreachable
     from this server, say.  Another server must take over."""
-    o = _ok_obs(T0, role="leader", posted=T0 - 2 * 3600, last_ok=T0 - 3600)
+    o = _ok_obs(T0, role="leader", posted=T0 - 3 * 3600, last_ok=T0 - 2 * 3600)
     assert any("stalled" in r for r in fe.problems(o, T0 - 60, T0))
 
 
@@ -87,6 +87,38 @@ def test_a_leader_catching_up_is_NOT_stalled():
     leadership would only restart the catch-up somewhere slower."""
     o = _ok_obs(T0, role="leader", posted=T0 - 10 * 3600, last_ok=T0 - 30)
     assert fe.problems(o, T0 - 60, T0) == []
+
+
+def test_ONE_LONG_CATCH_UP_PASS_is_not_a_stall():
+    """wd30 2026-12-18: a 20,000-spot pass took ~18 min and reports success
+    only when it ends.  Hours behind, no clean pass for 25 min: busy, not
+    stuck."""
+    o = _ok_obs(T0, role="leader", posted=T0 - 4 * 3600, last_ok=T0 - 25 * 60)
+    assert fe.problems(o, T0 - 60, T0) == []
+    assert fe.LEADER_STALL_S >= 2 * 18 * 60
+
+
+def test_the_heartbeat_reports_from_its_own_thread_and_connection():
+    """⛔ Not from the loop: a busy leader must still look alive."""
+    import threading
+    made, wrote = [], threading.Event()
+
+    class CH(FakeCH):
+        def execute(self, sql, params=None):
+            r = super().execute(sql, params)
+            if sql.startswith("INSERT"):
+                wrote.set()
+            return r
+
+    def factory():
+        made.append(threading.current_thread().name)
+        return CH()
+    hb = fe.Heartbeat(factory, "wsprnet", "wd30", "x", every_s=0.05)
+    hb.update(role="leader", posted=NOW, ok=NOW, error="")
+    hb.start()
+    assert wrote.wait(2)
+    hb.stop()
+    assert made and made[0] == "wsprnet-status"
 
 
 def test_a_quiet_leader_that_is_up_to_date_is_NOT_stalled():

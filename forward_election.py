@@ -59,7 +59,10 @@ RECOVER_AFTER = 30      # ~30 min of passing probes restores
 QUEUE_MAX_AGE_S = 600   # reflector rsyncs every few seconds when healthy
 INGEST_BEHIND_S = 900   # newest forwardable row vs the freshest candidate's
 STATUS_STALE_S = 600    # a forwarder writes its row every poll
-LEADER_STALL_S = 900    # a leader with work pending and no good post this long
+# A leader with work pending and no clean pass this long.  ⛔ Above the
+# slowest PASS, not the slowest post: a catch-up pass of 20,000 spots ran
+# ~18 min on wd30 2026-12-18 and only reports success when it ends.
+LEADER_STALL_S = 3600
 LEADER_BEHIND_S = 1800  # ...counts as stalled only once this far behind
 DOC_STALE_S = 300       # an elector document older than this is ignored
 HANDOVER_MAX_S = 48 * 3600
@@ -394,6 +397,57 @@ class StatusWriter:
             self.log("status row writes recovered")
         self.failing = False
         return True
+
+
+class Heartbeat:
+    """Writes the status row from its own thread, on its own connection.
+
+    ⛔ NOT FROM THE FORWARDING LOOP.  A catch-up pass of 20,000 spots takes
+    ~18 min at wsprnet's speed (wd30, 2026-12-18), longer than
+    STATUS_STALE_S, so a loop-driven row goes stale exactly while the
+    leader is working hardest, and the electors would demote it for being
+    busy.  The loop only updates `state`; this thread reports it."""
+
+    def __init__(self, client_factory, service: str, host: str, version: str,
+                 log=None, every_s: float = 60.0):
+        import threading
+        self.state = {"role": "idle", "posted": None, "ok": None, "error": ""}
+        self.factory, self.service, self.host, self.version = client_factory, service, host, version
+        self.log, self.every_s = log, every_s
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name=f"{service}-status")
+
+    def update(self, **kw) -> None:
+        with self.lock:
+            self.state.update(kw)
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return dict(self.state)
+
+    def start(self) -> "Heartbeat":
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def _run(self) -> None:
+        writer = None
+        while not self.stop_event.is_set():
+            try:
+                if writer is None:
+                    writer = StatusWriter(self.factory(), self.service, self.host,
+                                          self.version, log=self.log, every_s=0)
+                st = self.snapshot()
+                writer.maybe_write(st["role"], st["posted"], st["ok"], st["error"])
+            except Exception as exc:        # noqa: BLE001
+                if self.log:
+                    self.log("status heartbeat: %s" % exc)
+                writer = None
+            self.stop_event.wait(self.every_s)
 
 
 STATUS_QUERY = (

@@ -630,7 +630,8 @@ port 9000, which answered all night.
   can read `wsprdaemon.*` but not `psk.*`, which is why the forwarder
   reports the newest source row itself): row ≤ 10 min old, newest
   forwardable row ≤ 15 min behind the freshest candidate, and a leader not
-  stalled (> 30 min behind AND no good post for 15 min).  Hysteresis: 5 bad
+  stalled (> 30 min behind AND no clean pass for 1 h — a catch-up pass alone
+  runs ~18 min).  Hysteresis: 5 bad
   probes demote, 30 good restore, kept across restarts in
   `/var/lib/wsprdaemon/forward_elector/health.json`.  Serves
   `http://<wg-mesh addr>:8098/{wsprnet,pskreporter}.json` with every
@@ -641,7 +642,8 @@ port 9000, which answered all night.
   stations); failing that, the first any elector calls healthy.  No
   document, or nobody healthy: **keep the last decision**.  Cold start with
   no document: idle.  A pin in any document wins; conflicting pins cancel.
-- Every forwarder writes its status row once a minute (`StatusWriter`, a
+- Every forwarder writes its status row once a minute from its own thread
+  and connection (`Heartbeat`: a busy loop must still look alive; a
   passenger: failures warn once and never touch forwarding): role,
   `posted_through` (leader only), `last_ok_at`, `newest_source`.
 - **⛔ A promoted forwarder starts from its PREDECESSOR'S POSTED POINT**, not
@@ -661,7 +663,7 @@ install both forwarders there in dry-run with the wd30 pin kept; start
 `forward-elector` on both gateways and watch the documents; failover drills;
 then remove the pins.
 
-Tests: `tests/test_forward_election.py` (49, incl. drills: Dec-17 disk
+Tests: `tests/test_forward_election.py` (51, incl. drills: Dec-17 disk
 full, wd30 unreachable, one gateway cut off, recovery, never-installed
 forwarder, restart) — no ClickHouse or network.  Mutation-checked.
 

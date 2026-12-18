@@ -508,7 +508,8 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         logger.info("cold start: watermark seeded to %s", watermark.isoformat())
 
     leader = LeaderState()
-    status = fe.StatusWriter(ch, SERVICE, cfg.this_host, VERSION, log=logger.warning)
+    status = fe.Heartbeat(ch_client_factory, SERVICE, cfg.this_host, VERSION,
+                          log=logger.warning).start()
     role_path = cfg.watermark_path.with_name("role")
     last_role = fe.read_role(role_path)
     last_ok: Optional[datetime] = None
@@ -558,9 +559,9 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                 fe.write_role(role_path, role, log=logger.warning)
                 last_role = role
             was_leader = is_leader
-        status.maybe_write(last_role or "idle",
-                           watermark if last_role == "leader" else None,
-                           last_ok, leader.last_error or "")
+        status.update(role=last_role or "idle",
+                      posted=watermark if last_role == "leader" else None,
+                      ok=last_ok, error=leader.last_error or "")
 
         if not is_leader:
             # Idle.  Keep watermark fresh-ish so failover finds a small
@@ -606,6 +607,7 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         if len(rows) >= cfg.batch_size:
             continue
         _interruptible_sleep(cfg.poll_sec)
+    status.stop()
     logger.info("stop requested; exiting")
     return 0
 

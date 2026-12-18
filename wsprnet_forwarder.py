@@ -1028,8 +1028,8 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
 
     client = ch_client_factory()
     state = LeaderState()
-    status = fe.StatusWriter(client, SERVICE, cfg.this_host, VERSION,
-                             log=logger.warning)
+    status = fe.Heartbeat(ch_client_factory, SERVICE, cfg.this_host, VERSION,
+                          log=logger.warning).start()
     role_path = cfg.watermark_path.with_name("role")
     last_role = fe.read_role(role_path)
     last_ok: Optional[datetime] = None
@@ -1098,9 +1098,9 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                 fe.write_role(role_path, role, log=logger.warning)
                 last_role = role
             was_leader = leader
-        status.maybe_write(last_role or "idle",
-                           since if last_role == "leader" else None,
-                           last_ok, last_error)
+        status.update(role=last_role or "idle",
+                      posted=since if last_role == "leader" else None,
+                      ok=last_ok, error=last_error)
 
         # ⚡ THE BATCHING WINDOW.  We keep POLLING at poll_sec — that is
         # how the role stays current and how a shutdown stays responsive —
@@ -1229,6 +1229,7 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
             # later — never an error.  Go straight back for the rest.
             last_post = time.monotonic() - cfg.post_interval_sec
         _interruptible_sleep(cfg.poll_sec)
+    status.stop()
     return 0
 
 
