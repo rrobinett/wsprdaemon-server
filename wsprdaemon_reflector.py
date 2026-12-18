@@ -31,12 +31,16 @@ import os
 import subprocess
 import threading
 import shutil
+import hashlib
+import datetime
 import signal
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Set, Iterator
+from typing import Callable, Dict, List, Optional, Tuple, Set, Iterator
 import logging
 
 DEFAULT_CONFIG = {
+    'receipts_enabled': True,
+    'receipt_retain_days': 14,
     'incoming_pattern': '/home/*/uploads/*.tbz',
     'queue_base_dir': '/var/spool/wsprdaemon/reflector',
     'destinations': [],
@@ -473,14 +477,94 @@ def validate_tbz_file(filepath: str, timeout: int = 30) -> Tuple[Optional[bool],
                 pass
 
 
-def scan_upload_dirs(stop_event: threading.Event) -> Iterator[str]:
+# Resolved uploads dir -> login name, filled by scan_upload_dirs so a
+# symlinked `uploads` still maps back to its login.
+UPLOAD_DIR_LOGIN: Dict[str, str] = {}
+
+
+def receipt_login(filepath: str, home_dir: Path = Path('/home')) -> Optional[str]:
+    """Login that owns an uploaded file, or None."""
+    login = UPLOAD_DIR_LOGIN.get(os.path.dirname(filepath))
+    if login:
+        return login
+    try:
+        rel = Path(filepath).relative_to(home_dir)
+    except ValueError:
+        return None
+    if len(rel.parts) == 3 and rel.parts[1] == 'uploads':
+        return rel.parts[0]
+    return None
+
+
+class ReceiptLog:
+    """Appends one receipt line per tarball to <home>/<login>/receipts/YYYY-MM-DD.tsv."""
+
+    def __init__(self, home_dir: Path = Path('/home'), retain_days: int = 14,
+                 clock: Callable[[], float] = time.time):
+        self.home_dir = Path(home_dir)
+        self.retain_days = retain_days
+        self.clock = clock
+        self.failures = 0
+        self._last_prune: Optional[float] = None
+
+    def record(self, filepath: str, verdict: str) -> None:
+        name = os.path.basename(filepath)
+        try:
+            login = receipt_login(filepath, self.home_dir)
+            if not login:
+                return
+            h = hashlib.sha256()
+            with open(filepath, 'rb') as f:
+                for chunk in iter(lambda: f.read(1 << 20), b''):
+                    h.update(chunk)
+            size = os.stat(filepath).st_size
+            now = datetime.datetime.fromtimestamp(self.clock(), datetime.timezone.utc)
+            line = (f"{now.strftime('%Y-%m-%dT%H:%M:%SZ')}\t{login}\t{name}\t{size}\t"
+                    f"{h.hexdigest()}\t{verdict}\n")
+            rdir = self.home_dir / login / 'receipts'
+            rdir.mkdir(exist_ok=True)
+            os.chmod(rdir, 0o755)
+            path = rdir / f"{now.strftime('%Y-%m-%d')}.tsv"
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.fchmod(fd, 0o644)
+                os.write(fd, line.encode())
+            finally:
+                os.close(fd)
+            self.failures = 0
+        except Exception as exc:
+            self.failures += 1
+            if self.failures == 1:
+                try:
+                    log(f"receipt write failed for {name}: {exc} (further failures silent until one succeeds)", "WARNING")
+                except Exception:
+                    pass
+
+    def prune(self) -> None:
+        try:
+            now = self.clock()
+            if self._last_prune is not None and now - self._last_prune < 3600:
+                return
+            self._last_prune = now
+            cutoff = (datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+                      - datetime.timedelta(days=self.retain_days))
+            for f in self.home_dir.glob('*/receipts/*.tsv'):
+                try:
+                    d = datetime.date.fromisoformat(f.stem)
+                    if d < cutoff:
+                        f.unlink()
+                except (ValueError, OSError):
+                    continue
+        except Exception:
+            pass
+
+
+def scan_upload_dirs(stop_event: threading.Event, home_dir: Path = Path('/home')) -> Iterator[str]:
     """Scan /home/*/uploads/ directories for files. Yields filepaths.
     
     Uses os.scandir() for fast, interruptible scanning.
     Checks stop_event between directories to allow quick shutdown.
     """
-    home_dir = Path('/home')
-    
     try:
         for user_entry in os.scandir(home_dir):
             if stop_event.is_set():
@@ -500,6 +584,8 @@ def scan_upload_dirs(stop_event: threading.Event) -> Iterator[str]:
             
             if not uploads_path.is_dir():
                 continue
+
+            UPLOAD_DIR_LOGIN[str(uploads_path)] = user_entry.name
             
             try:
                 for file_entry in os.scandir(uploads_path):
