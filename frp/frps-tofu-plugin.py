@@ -13,10 +13,17 @@ frpc carries its identity in login metadata:
 
 and sets  user = "<its stable identity>"  (for DASI boxes, "DASI-NNN").
 
+No-user DASI logins (v1.2.0, AI6VN 2026-12-19): frps puts "<user>." in front
+of every proxy name, so a DASI box that logs in as DASI-014 shows on the RAC
+dashboard as DASI-014.KE9AEY.  A DASI box may instead leave user out; it is
+then filed under its metadatas.dasi (which must read DASI-NNN), and its proxy
+names carry no prefix.  The registry key is the same DASI-NNN either way, so a
+box switching over keeps its filed key and needs no re-pairing.
+
 frps v0.64 forwards these as content.user / content.metas to this Login
 plugin.  Admission rule (TOFU):
 
-  * a login MUST carry a user and metas.pubkey;
+  * a login MUST carry metas.pubkey, and a user or a DASI-NNN metas.dasi;
   * the user MUST match sha256(pubkey)[:16] OR be a DASI-NNN id — either
     way the client proves it holds the private key by presenting the pubkey
     whose fingerprint is recorded;
@@ -45,13 +52,14 @@ Usage:  python3 frps-tofu-plugin.py [--port 9001] [--registry PATH]
                                    [--rekey-allow PATH] [--debug]
 """
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 import argparse
 import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -62,6 +70,7 @@ log = logging.getLogger("frps-tofu")
 _LOCK = threading.Lock()
 REGISTRY = "/home/frp/rac-tofu-registry.json"
 REKEY_ALLOW = "/home/frp/rac-tofu-rekey-allow.txt"
+DASI_ID = re.compile(r"DASI-[0-9]{3}")
 
 
 def _now():
@@ -153,6 +162,10 @@ class AuthHandler(BaseHTTPRequestHandler):
         user = (content.get("user") or "").strip()
         metas = content.get("metas") or {}
         pubkey = (metas.get("pubkey") or "").strip()
+        dasi = (metas.get("dasi") or "").strip()
+        if not user and DASI_ID.fullmatch(dasi):
+            # A no-user DASI login: filed under its DASI number (v1.2.0).
+            user = dasi
 
         if not user or not pubkey:
             log.warning("DENY %s -- missing user/pubkey (user=%r pubkey=%s)",
