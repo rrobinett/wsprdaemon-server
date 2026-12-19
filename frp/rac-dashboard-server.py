@@ -531,17 +531,6 @@ def fetch_proxies():
     return out
 
 
-_DASI_PREFIX = re.compile(r"^DASI-[0-9]+\.")
-
-
-def display_name(name):
-    """What the page shows: a HamSCI station without its frpc user prefix
-    (DASI-014.KE9AEY -> KE9AEY); the RAC column already says which unit it
-    is (AI6VN 2026-12-19).  The API and the session history keep the full
-    name, which the DASI registry reads."""
-    return _DASI_PREFIX.sub("", name)
-
-
 def strip_hash(name):
     if '.' in name:
         head, rest = name.split('.', 1)
@@ -798,7 +787,7 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
         if _h:
             vms_of.setdefault(_h, []).append((n, row_facts(n)[0]))
     def row_link(n, label=None):
-        return '<a href="#row-%s">%s</a>' % (html.escape(n, quote=True), html.escape(label or display_name(n)))
+        return '<a href="#row-%s">%s</a>' % (html.escape(n, quote=True), html.escape(label or n))
     if show_host:
         b.append('<th>PM host</th>')
     for h, _ls, _k in present:
@@ -820,7 +809,7 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
             st += (f'<button class="forget" data-n="{html.escape(name)}" '
                    'onclick="fg(this)" title="remove this offline entry">&times;</button>')
         b.append(f'<tr{rowcls} id="row-{html.escape(name, quote=True)}"><td class="name">'
-                 f'<a href="?h={html.escape(name)}">{html.escape(display_name(name))}</a></td>'
+                 f'<a href="?h={html.escape(name)}">{html.escape(name)}</a></td>'
                  f'<td class="name">{rac if rac is not None else "&mdash;"}</td>'
                  f'<td>{st}</td>')
         if show_host:
