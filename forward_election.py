@@ -136,10 +136,18 @@ def queue_state(queue_dir: Path, now: float):
         entries = [e for e in queue_dir.iterdir() if e.name.endswith(".tbz")]
     except FileNotFoundError:
         return None, None
-    if not entries:
+    # ⛔ The reflector ships and removes files while we look: one that is
+    # gone by the stat() was not stuck.  Letting FileNotFoundError out
+    # failed the whole probe (gw2, 2026-12-20 22:59Z).
+    mtimes = []
+    for e in entries:
+        try:
+            mtimes.append(e.stat().st_mtime)
+        except FileNotFoundError:
+            pass
+    if not mtimes:
         return 0, 0.0
-    oldest = min(e.stat().st_mtime for e in entries)
-    return len(entries), max(0.0, now - oldest)
+    return len(mtimes), max(0.0, now - min(mtimes))
 
 
 def problems(obs: Observation, freshest_ingest: Optional[float], now: float) -> List[str]:

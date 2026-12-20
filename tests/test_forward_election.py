@@ -612,3 +612,24 @@ def test_forwarder_with_no_elector_never_becomes_leader():
     """⛔ Cold start with both gateways unreachable: not leader."""
     own, since, role = _forwarder_run([], "wd30")
     assert role == "idle"
+
+
+def test_a_queue_file_shipped_mid_scan_does_not_fail_the_probe():
+    """⛔ gw2 2026-12-20 22:59Z: the reflector removed a .tbz between the
+    listing and its stat(), and FileNotFoundError failed the whole probe."""
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as tmp:
+        q = Path(tmp)
+        (q / "a.tbz").write_bytes(b"")
+        (q / "b.tbz").write_bytes(b"")
+        real_stat = Path.stat
+
+        def stat(self, *a, **k):
+            if self.name == "a.tbz":
+                raise FileNotFoundError(str(self))
+            return real_stat(self, *a, **k)
+        with mock.patch.object(Path, "stat", stat):
+            files, age = fe.queue_state(q, now=real_stat(q / "b.tbz").st_mtime + 5)
+        assert files == 1 and 4 <= age <= 6
