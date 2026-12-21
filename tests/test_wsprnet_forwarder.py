@@ -626,7 +626,9 @@ def test_the_version_prefix_matches_what_stations_actually_send():
         import pytest
         pytest.skip("no hs-uploader checkout to compare against")
     text = src.read_text()
-    assert 'version=f"WD_{self.version}"' in text, (
+    # Since hs-uploader ca2da9d the field comes from _wire_version(): a SigMonD
+    # station names itself, any other keeps f"WD_{self.version}".
+    assert 'f"WD_{self.version}"' in text, (
         "hs-uploader changed how it spells the version field; "
         "wsprnet_version() must change with it")
 
