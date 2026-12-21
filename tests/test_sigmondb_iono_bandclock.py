@@ -464,3 +464,11 @@ def test_migrate_adds_the_usual_columns_to_a_live_clock_table():
     publish.replace_days(ch, bc.TABLE, [row], [DAY], now=NOW)
     assert q("SELECT usual_paths, usual_share FROM sigmondb_public.iono_bandclock_hourly "
              "WHERE hour_utc = %d" % (DAY + H)) == "6\t0.5"
+
+
+def test_build_skips_a_source_with_no_band_clock():
+    # The hourly run hands its whole SOURCES (wspr, psk, codar) to build.  CODAR radars
+    # are no spot source; on wd30 2026-12-21 22:0xZ, "KeyError: 'codar'" wrote no clock day.
+    from sigmondb import iono_bandclock as bc
+    h = 1_766_350_800
+    assert bc.build(None, [h], {}, h, sources=("codar",), out=lambda *a: None) == []

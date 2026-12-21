@@ -388,11 +388,12 @@ def chunks(hours, n=CHUNK_H):
     return out
 
 
-def build(src, hours, listen, built_at, sources=ic.SOURCES, out=print, clock=None):
+def build(src, hours, listen, built_at, sources=ic.SPOT_SOURCES, out=print, clock=None):
     """The table rows of the given hours (any days) for each source: per chunk of CHUNK_H
     hours, one clock query per source (and the level query for wspr) over [first hour - 23 h,
     last hour + 1 h).  listen: {hour: listening()} for WSPR; hours it lacks get their pairs
-    read here (iono_cells.read_misses)."""
+    read here (iono_cells.read_misses).  Only spot sources have band clocks: the run passes
+    its whole SOURCES, and codar (CODAR radars, no spots) is skipped here."""
     import time
     clock = clock or time.monotonic
     hours = sorted(set(int(h) for h in hours))
@@ -400,6 +401,8 @@ def build(src, hours, listen, built_at, sources=ic.SOURCES, out=print, clock=Non
         return []
     rows = []
     for source in sources:
+        if source not in ic.SPOT_SOURCES:
+            continue
         t0 = clock()
         c, lv, li, us = {}, {}, {}, {}
         for part in chunks(hours):
