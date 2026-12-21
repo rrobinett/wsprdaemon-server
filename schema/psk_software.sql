@@ -18,6 +18,7 @@
 
 CREATE TABLE IF NOT EXISTS psk.software
 (
+    -- keep: one small row per station per declared release; the forwarder reads the newest
     `key`        String    CODEC(ZSTD(3)),
     `software`   String    CODEC(ZSTD(3)),
     `updated_at` DateTime  CODEC(Delta(4), ZSTD(3))

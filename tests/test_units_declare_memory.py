@@ -25,7 +25,7 @@ BACKLOG = frozenset([
     "frp/frps-secure.service",
     "frp/frps-tofu-plugin.service",
     "frp/rac-registrar.service",
-    "pskreporter-forward-elector.service",
+    "forward-elector.service",  # pskreporter- and wsprnet-forward-elector, merged into one unit
     "pskreporter-forwarder.service",
     "sigmondb-attribute.service",
     "sigmondb-chirp-state.service",
@@ -40,7 +40,6 @@ BACKLOG = frozenset([
     "sigmondb-view-from-here-predict.service",
     "sigmondb-view-from-here.service",
     "wsprdaemon_reflector@.service",
-    "wsprnet-forward-elector.service",
     "wsprnet-forwarder.service",
     "wsprnet-validator.service",
     "wsprnet_scraper@.service",

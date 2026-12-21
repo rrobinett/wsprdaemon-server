@@ -900,6 +900,7 @@ def setup_psk_software_table(admin_client, config: Dict) -> None:
     admin_client.command(f"""
     CREATE TABLE IF NOT EXISTS {db}.{PSK_SOFTWARE_TABLE}
     (
+        -- keep: one small row per station per declared release; the forwarder reads the newest
         `key`        String    CODEC(ZSTD(3)),
         `software`   String    CODEC(ZSTD(3)),
         `updated_at` DateTime  CODEC(Delta(4), ZSTD(3))
