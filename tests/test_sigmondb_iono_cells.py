@@ -609,7 +609,7 @@ def test_codar_unattributed_groups_are_skipped_and_counted():
     assert ic.source_row(h, "codar", summ[h], acc.counts, NOW) == {
         "hour_utc": h, "source": "codar", "spots": 1023, "spots_bad": 1023, "paths": 0,
         "paths_kept": 0, "paths_short": 0, "paths_long": 0, "paths_es": 0,
-        "built_at_utc": NOW}
+        "miss_pairs": 0, "miss_kept": 0, "built_at_utc": NOW}
 
 
 def test_codar_the_station_sits_at_its_grid6_centre_only():
