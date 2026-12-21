@@ -48,6 +48,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -58,7 +59,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger("pskreporter-forwarder")
 
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 # ── Constants / defaults ────────────────────────────────────────────────────
@@ -77,6 +78,9 @@ DEFAULT_DB_NATIVE_PORT = 9000
 # the rest of the group it stopped in: 82 % of spots never left.
 DEFAULT_BATCH = 20000            # rows per fetch
 DEFAULT_CATCHUP_AFTER_SEC = 600  # newest-first catch-up beyond this lag
+# Longest the stop path waits for the final uploads.  Must stay well under
+# the unit's TimeoutStopSec (180 s) or systemd kills us mid-flush.
+FLUSH_ON_STOP_SEC = 120
 DEFAULT_BACKLOG_BATCH = 20000
 DEFAULT_POLL_SEC = 30            # poll cadence when leader
 DEFAULT_LEADER_POLL_SEC = 60     # leader-flag refresh cadence
@@ -472,6 +476,62 @@ def _pskreporter_for_station(
     return inst
 
 
+def flush_on_stop(cache: Dict[Tuple[str, str], object], *,
+                  deadline_sec: float = FLUSH_ON_STOP_SEC) -> Tuple[int, int]:
+    """Send every reporter's queued spots now; return (sent, unsent).
+
+    ⛔ ftlib holds spots IN MEMORY for up to one upload interval (300 s)
+    on non-daemon threading.Timer threads, and the watermark moved when
+    they were ENQUEUED.  So a stop that does not flush loses them for
+    good, and the next leader starts after them.  Worse, those timers kept
+    the interpreter alive after run_loop returned, so systemd SIGKILLed us
+    at its stop timeout: every stop was a kill (wd30, 2026-12-20: 34,339
+    rows enqueued, 0 uploaded).  close() cancels the timer and uploads.
+
+    The instances upload in parallel on daemon threads, bounded by
+    deadline_sec, so one unreachable PSKReporter connection cannot hold
+    the stop past systemd's timeout.
+    """
+    def pending(inst) -> int:
+        return len(getattr(inst, "spots", None) or [])
+
+    insts = list(cache.values())
+    queued = sum(pending(i) for i in insts)
+    if not insts:
+        return 0, 0
+    logger.warning("stop: flushing %d queued spot(s) from %d reporter(s)",
+                   queued, len(insts))
+
+    def close(inst):
+        try:
+            if hasattr(inst, "close"):
+                inst.close()
+            else:   # very old ftlib
+                inst.cancelTimer()
+                inst.upload()
+        except Exception:
+            logger.exception("stop: flush failed for %s",
+                             getattr(inst, "station", inst))
+
+    threads = [threading.Thread(target=close, args=(i,), daemon=True,
+                                name="psk-flush") for i in insts]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + deadline_sec
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    stuck = sum(t.is_alive() for t in threads)
+    unsent = sum(pending(i) for i in insts)
+    if stuck or unsent:
+        logger.error("stop: %d spot(s) NOT sent to PSKReporter%s; they are "
+                     "lost (the watermark is past them)", unsent,
+                     f", {stuck} reporter(s) still uploading after "
+                     f"{deadline_sec:.0f} s" if stuck else "")
+    else:
+        logger.warning("stop: flushed %d spot(s)", queued)
+    return queued - unsent, unsent
+
+
 def forward_rows(
     rows: Sequence[PskRow],
     *,
@@ -685,6 +745,7 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         _interruptible_sleep(cfg.poll_sec)
     status.stop()
     logger.info("stop requested; exiting")
+    flush_on_stop(cfg.psk_cache)
     return 0
 
 
@@ -802,7 +863,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         catchup_after_sec=max(0, args.catchup_after_sec),
         pin_leader=args.pin_leader,
     )
-    return run_loop(cfg)
+    try:
+        return run_loop(cfg)
+    except BaseException:
+        # A crash must not take the queued spots with it either.
+        logger.exception("run_loop failed; flushing before exit")
+        flush_on_stop(cfg.psk_cache)
+        raise
 
 
 if __name__ == "__main__":

@@ -42,6 +42,10 @@ ExecStart=/opt/wsprdaemon-server/venv/bin/python \
     --clickhouse-password ${CLICKHOUSE_PASSWORD}
 Restart=on-failure
 RestartSec=10s
+# On SIGTERM the forwarder uploads ftlib's queued spots (up to 120 s,
+# FLUSH_ON_STOP_SEC) before exiting.  systemd's 90 s default killed it
+# mid-flush and lost them.
+TimeoutStopSec=180
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=pskreporter-forwarder

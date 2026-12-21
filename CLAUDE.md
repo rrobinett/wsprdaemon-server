@@ -647,6 +647,24 @@ Tests: `tests/test_forward_cursor.py` (18): in-memory table with heavy ties,
 both forwarders' real loops, every row exactly once, newest first;
 10 mutations all caught.
 
+## PSK forwarder stop = flush (0.4.0, 2026-12-20)
+
+- **⛔ ftlib holds spots IN MEMORY** for one upload interval (300 s), and the
+  watermark moves when they are ENQUEUED.  Its timers are non-daemon
+  threads, so after `run_loop` returned Python waited on them, systemd
+  SIGKILLed it at its 90 s stop timeout, and the queue was lost: every stop
+  or deploy was a kill.  Found in the Dec 20 failover drill (one wd30
+  process enqueued 34,339 rows and uploaded 0).
+- On stop (and on a crash in `main`) `flush_on_stop` calls each instance's
+  `close()` (cancel timer, upload now) in parallel, bounded by
+  `FLUSH_ON_STOP_SEC` = 120 s; the unit's `TimeoutStopSec` is 180.  Spots
+  still unsent are logged as an ERROR with their count.
+- A hard kill (OOM, power) still loses up to 5 min of queue.
+
+Tests: `tests/test_pskreporter_stop_flush.py` (7), including the real ftlib
+class in a subprocess (`FTLIB_PATH`, or skipped), with a control that shows
+the hang.
+
 ## Forwarder election (`forward_election.py`, `forward_elector.py`, 2026-12-18)
 
 **Why.**  Dec 17-18 2026 wd30's root disk fell under the reflector's
