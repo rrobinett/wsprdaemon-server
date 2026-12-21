@@ -1559,3 +1559,17 @@ def test_one_station_s_misses_cannot_pull_the_lead_ceiling_down():
     c = np.sort(pts["ceiling"])
     assert row["ceiling_p10_mhz"] > float(np.percentile(c, 10)) + 0.5
     assert row["ceiling_p10_mhz"] == row["ceiling_mhz"]
+
+
+def test_build_hours_codar_with_a_listen_dict(monkeypatch):
+    # The hourly run passes listen={} (band clocks) and SOURCES ends with codar, whose
+    # cells come from cells_for_hour, not build_hour.  On wd30, 2026-12-21 21:25Z:
+    # "'HourCells' object has no attribute 'listen'" and the whole day went unwritten.
+    monkeypatch.setattr(ic, "read_codar", lambda src, a, b, now: ({}, {}, {}, None))
+    h = 1_766_350_800  # 2026-12-21T21:00Z, a whole hour
+    listen = {}
+    cells, srows = ic.build_hours(None, [h], {}, built_at=h, sources=("codar",),
+                                  out=lambda *a: None, listen=listen)
+    assert cells == []
+    assert [r["source"] for r in srows] == ["codar"]
+    assert listen == {}

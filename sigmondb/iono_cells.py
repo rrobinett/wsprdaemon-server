@@ -608,6 +608,9 @@ class HourCells:
         self.misses = np.zeros(N_CELLS, dtype=np.int64)
         self.v_miss = np.zeros((3, N_CELLS))  # kept misses' bounces: a ceiling-only cell's
         self.miss_items = []
+        # The band clocks' listening counts; only build_hour sets them (CEIL_SOURCE).  codar's
+        # cells come from cells_for_hour alone, so the default must stand here.
+        self.listen = None
 
     def add(self, pts, counts=None):
         np = _np()
