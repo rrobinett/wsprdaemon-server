@@ -209,17 +209,25 @@ def test_latest_view_ignores_future_time():
 
 def test_status_latest_query_names_only_the_public_columns():
     cols, sql = publish.PAGE_AGG_QUERIES["station_status_latest"]
-    assert not re.search(r"blocks_json|timing_json|uploads_json|sender|host_key", sql)
-    assert {c for c, _t in publish.SCHEMAS["station_status_latest"]} == set(
-        publish.build_station_status_latest({"agg:station_status_latest": [
-            dict(zip(cols, ("A/B", "A/B", datetime(2026, 12, 23, 12), datetime(2026, 12, 23, 12, 1),
-                            300, "OK", "", "{}", "{}", "{}")))]}, BUILT)[0])
+    assert cols == ("reporter_id", "station", "time", "received_at", "verdict", "reason",
+                    "devices_json", "clients_json")
+    assert not re.search(r"services_json|interval_sec|blocks_json|timing_json|uploads_json"
+                         r"|sender|host_key", sql)
+    t = datetime(2026, 12, 23, 12)
+    row = dict(zip(cols, ("A/B", "A/B", t, t, "OK", "see /etc/secret on 10.1.2.3", "[]", "{}")))
+    out = publish.build_station_status_latest({"agg:station_status_latest": [row]}, BUILT)[0]
+    assert set(out) == {c for c, _t in publish.SCHEMAS["station_status_latest"]} == {
+        "reporter_id", "station", "time_utc", "received_at_utc", "verdict", "reason",
+        "devices_json", "clients_json", "built_at_utc"}
+    assert out["reason"] == "" and out["verdict"] == "OK"
+    row["verdict"], row["reason"] = "ok; drop", "doctor: 2 findings"
+    out = publish.build_station_status_latest({"agg:station_status_latest": [row]}, BUILT)[0]
+    assert (out["verdict"], out["reason"]) == ("", "doctor: 2 findings")
 
 
 def test_status_latest_one_row_per_station_newest_received_wins():
     def r(rid, rec, verdict):
-        return dict(reporter_id=rid, station=rid, time=rec, received_at=rec, interval_sec=300,
-                    verdict=verdict, reason="", services_json="{}", devices_json="{}",
+        return dict(reporter_id=rid, station=rid, time=rec, received_at=rec, verdict=verdict, reason="", devices_json="{}",
                     clients_json="{}")
     t = datetime(2026, 12, 23, 12)
     rows = publish.build_station_status_latest({"agg:station_status_latest": [

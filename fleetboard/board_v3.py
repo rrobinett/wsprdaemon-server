@@ -33,6 +33,8 @@ from .alias import alias
 from .board import _public_alarm, _unix
 from .checks import DRIFT_STALE_S, INGEST_STATION
 from .release import version_state
+from sigmondb.status_shape import public_reason, public_verdict
+
 from .sources import StatusRow, status_key
 
 SCHEMAS_V3 = {
@@ -70,19 +72,12 @@ _BASELINES = ("blessed", "candidate", "none")
 _GRID4 = re.compile(r"[A-R]{2}[0-9]{2}")
 
 
-_STATUS_VERDICT = re.compile(r"[A-Z_]{1,16}")
-# Plain words only: a station writes the reason, and the board is public.  A slash,
-# a dotted number or anything long reads as nothing.
-_STATUS_REASON = re.compile(r"[A-Za-z0-9 ,:;()_+-]{0,120}")
-
-
 def _public_status(row: StatusRow | None, now: datetime) -> tuple[str, str, int | None]:
     """(verdict, reason, age in seconds) of a station's newest status row; empty
     strings and no age when it sends none."""
     if row is None:
         return "", "", None
-    verdict = row.verdict if _STATUS_VERDICT.fullmatch(row.verdict) else ""
-    reason = row.reason if _STATUS_REASON.fullmatch(row.reason) else ""
+    verdict, reason = public_verdict(row.verdict), public_reason(row.reason)
     return verdict, reason, max(0, int((now - row.received).total_seconds()))
 
 

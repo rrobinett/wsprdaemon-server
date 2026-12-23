@@ -303,7 +303,9 @@ def test_status_arrival_parses_like_any_source():
 def test_status_newest_keeps_one_row_per_station_keyed_as_the_fleet():
     q = sources.queries(NOW)["status_newest"]
     assert "LIMIT 1 BY reporter_id" in q and "received_at DESC" in q
-    assert "time <= " in q    # a future-stamped row is ignored
+    # a row stamped over 600 s after it arrived is ignored, measured against received_at
+    assert "AND time <= received_at + INTERVAL 600 SECOND " in q
+    assert "time <= toDateTime" not in q
     t = datetime(2026, 11, 16, 11, 58)
     a = sources.parse({"status_newest": [("AC0G/B4", "INVALID", "doctor: 2 findings", t)]})
     assert a.status == {"AC0G-B4": sources.StatusRow("INVALID", "doctor: 2 findings", t)}

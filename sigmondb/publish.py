@@ -73,8 +73,8 @@ station_names: each reporter's station name and grid6 square from fleet.station_
 
 station_status_latest: one row per sigmond station, its newest status row by received_at
   (station_status_latest_sql()), for the RAC dashboard and the fleet board to read in place of
-  probing stations.  Only the verdict, reason, services, devices and clients leave wd30; the
-  blocks, timing and uploads stay.  Rows older than 7 days, and rows stamped over 600 s after
+  probing stations.  Only the verdict, reason (shape-filtered, sigmondb.status_shape), devices and clients
+  leave wd30; services, interval, blocks, timing and uploads stay.  Rows older than 7 days, and rows stamped over 600 s after
   they arrived, stay out.  Not exported (sigmondb.export.NOT_EXPORTED).
 
 chirps: the established and dormant chirps, never HFDL.  A named chirp (tx_id present and not
@@ -205,6 +205,7 @@ from sigmondb.groundwave import _latest, great_circle_m
 from sigmondb.half_sweep import period_and_sweep
 from sigmondb.paths import gc_midpoint, match_group, path_kind
 from sigmondb.receivers import grid_pos_sigma_m, grid_to_latlon
+from sigmondb.status_shape import public_reason, public_verdict
 from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 
 DATABASE = "sigmondb_public"
@@ -296,8 +297,8 @@ SCHEMAS = {
         ("grid6", "String"), ("built_at_utc", "Float64")],
     "station_status_latest": [
         ("reporter_id", "String"), ("station", "String"), ("time_utc", "Float64"),
-        ("received_at_utc", "Float64"), ("interval_sec", "UInt16"), ("verdict", "String"),
-        ("reason", "String"), ("services_json", "String"), ("devices_json", "String"),
+        ("received_at_utc", "Float64"), ("verdict", "String"),
+        ("reason", "String"), ("devices_json", "String"),
         ("clients_json", "String"), ("built_at_utc", "Float64")],
     "hfdl_aircraft": [
         ("reporter_id", "String"), ("aircraft", "String"), ("n", "UInt32"),
@@ -544,7 +545,7 @@ def station_status_latest_sql() -> str:
     "newest").  A row stamped more than 600 s after it arrived carries a wrong station
     clock and stays out.  The last 7 days only: a longer silence is no status."""
     return ("/* agg:station_status_latest */ SELECT reporter_id, station, time, received_at, "
-            "interval_sec, verdict, reason, services_json, devices_json, clients_json "
+            "verdict, reason, devices_json, clients_json "
             "FROM sigmondb.station_status "
             "WHERE received_at >= now() - INTERVAL 7 DAY AND time <= received_at + 600 "
             "ORDER BY reporter_id, received_at DESC LIMIT 1 BY reporter_id")
@@ -560,8 +561,8 @@ PAGE_AGG_QUERIES = {
         "time >= now() - INTERVAL 24 HOUR AND " + not_set_aside("hfdl") +
         " GROUP BY reporter_id, tx_id"),
     "station_status_latest": (
-        ("reporter_id", "station", "time", "received_at", "interval_sec", "verdict", "reason",
-         "services_json", "devices_json", "clients_json"),
+        ("reporter_id", "station", "time", "received_at", "verdict", "reason",
+         "devices_json", "clients_json"),
         station_status_latest_sql()),
     "station_names": (
         ("source", "reporter", "name", "grid6"),
@@ -1279,9 +1280,7 @@ def build_station_status_latest(source, built_at):
             best[rid] = r
     return [{"reporter_id": rid, "station": str(r.get("station") or ""),
              "time_utc": _unix(r["time"]), "received_at_utc": _unix(r["received_at"]),
-             "interval_sec": int(r.get("interval_sec") or 0), "verdict": str(r.get("verdict") or ""),
-             "reason": str(r.get("reason") or ""),
-             "services_json": str(r.get("services_json") or ""),
+             "verdict": public_verdict(r.get("verdict")), "reason": public_reason(r.get("reason")),
              "devices_json": str(r.get("devices_json") or ""),
              "clients_json": str(r.get("clients_json") or ""), "built_at_utc": built_at}
             for rid, r in sorted(best.items())]
