@@ -8,6 +8,8 @@ import types as _types
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 for _mod in ('clickhouse_connect', 'clickhouse_driver'):
     if _mod not in sys.modules:
@@ -18,7 +20,7 @@ for _mod in ('clickhouse_connect', 'clickhouse_driver'):
 
 import wsprdaemon_server as ws  # noqa: E402
 from sigmondb import ddl  # noqa: E402
-from sigmondb.ingest import insert_sql  # noqa: E402
+from sigmondb.ingest import chirp_row, insert_sql  # noqa: E402
 
 MTIME = 1794340800
 A = "chirp/AC0G=B4_EM38ww/AC0G_B4/arrival.jsonl"
@@ -171,3 +173,65 @@ def test_bad_sweep_never_costs_spots(tmp_path):
         _tar(tmp_path, {SPOT_PATH: SPOT_LINE, A: _jsonl([ARR]), SW: b"\x00garbage\n"}),
         tmp_path / "x", None, None, "chirp")
     assert len(r[1]) == 1 and len(r[5]["arrival"]) == 1 and r[5].get("sweep", []) == []
+
+
+# station_status (design 2026-12-23): one row per station per tick, sender rules as station_drift 2.
+T0 = datetime(2026, 12, 23, 12, 0, 0)
+
+
+def _status_row(**kw):
+    row = dict(
+        time="2026-12-23T11:59:30Z", reporter_id="AC0G/B4", station="AC0G/B4",
+        host_key="0123456789ab", role="full", rx_call="AC0G/B4", rx_grid="EM38ww",
+        uptime_s=86400, interval_sec=300, verdict="VALID", reason="all blocks valid",
+        blocks_json="{}", services_json="{}", devices_json="{}", clients_json="{}",
+        timing_json="{}", uploads_json="{}", schema_version=1)
+    row.update(kw)
+    return row
+
+
+def _col(out, c):
+    return out[ddl.COLUMNS["station_status"].index(c)]
+
+
+def test_station_status_row_accepted():
+    row = _status_row(reporter_id="AC0G/B4", station="AC0G/B4", rx_call="AC0G/B4")
+    out = chirp_row("station_status", row, fallback_reporter="AC0G=B4", received_at=T0)
+    assert out is not None and _col(out, "sender") == "AC0G=B4"
+    assert _col(out, "received_at") == T0
+
+
+def test_station_status_rejects_other_station():
+    row = _status_row(reporter_id="AC0G/B4", station="AC0G/ND")
+    with pytest.raises(ValueError, match="is not the reporter_id"):
+        chirp_row("station_status", row, fallback_reporter="AC0G=B4", received_at=T0)
+
+
+def test_station_status_rejects_other_rx_call():
+    row = _status_row(rx_call="W2NAF")
+    with pytest.raises(ValueError, match="is not the reporter_id"):
+        chirp_row("station_status", row, fallback_reporter="AC0G=B4", received_at=T0)
+
+
+def test_station_status_rejects_foreign_site():
+    row = _status_row(reporter_id="W2NAF", station="W2NAF")
+    with pytest.raises(ValueError, match="does not match the upload site"):
+        chirp_row("station_status", row, fallback_reporter="AC0G=B4", received_at=T0)
+
+
+def test_station_status_sender_ignores_the_rows_claim():
+    row = _status_row(sender="W2NAF")
+    out = chirp_row("station_status", row, fallback_reporter="AC0G=B4", received_at=T0)
+    assert _col(out, "sender") == "AC0G=B4"
+
+
+def test_station_status_ddl():
+    spec = ddl._SPEC["station_status"]
+    assert spec["order"] == "reporter_id, time"
+    assert spec["ttl"] == "time + INTERVAL 90 DAY"
+    assert spec["part"] == "toYYYYMM(time)"
+    types = dict(spec["cols"])
+    assert {"verdict", "blocks_json", "services_json", "uploads_json", "sender"} <= set(types)
+    assert types["uptime_s"] == "UInt32" and types["interval_sec"] == "UInt16"
+    assert types["role"] == types["verdict"] == ddl.LC
+    assert "sigmondb.station_status" in ddl.TABLES["station_status"]

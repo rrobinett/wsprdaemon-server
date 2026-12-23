@@ -291,6 +291,35 @@ PARTITION BY toYYYYMM(time)
 ORDER BY (reporter_id, time)
 TTL time + INTERVAL 400 DAY;
 
+CREATE TABLE IF NOT EXISTS sigmondb.station_status
+(
+    `time` DateTime CODEC(Delta(4), ZSTD(3)),
+    `reporter_id` String CODEC(ZSTD(3)),
+    `station` String CODEC(ZSTD(3)),
+    `host_key` String CODEC(ZSTD(3)),
+    `role` LowCardinality(String) CODEC(ZSTD(3)),
+    `rx_call` String CODEC(ZSTD(3)),
+    `rx_grid` String CODEC(ZSTD(3)),
+    `uptime_s` UInt32 CODEC(ZSTD(3)),
+    `interval_sec` UInt16 CODEC(ZSTD(3)),
+    `verdict` LowCardinality(String) CODEC(ZSTD(3)),
+    `reason` String CODEC(ZSTD(3)),
+    `blocks_json` String CODEC(ZSTD(3)),
+    `services_json` String CODEC(ZSTD(3)),
+    `devices_json` String CODEC(ZSTD(3)),
+    `clients_json` String CODEC(ZSTD(3)),
+    `timing_json` String CODEC(ZSTD(3)),
+    `uploads_json` String CODEC(ZSTD(3)),
+    `schema_version` UInt16 CODEC(ZSTD(3)),
+    `sender` String CODEC(ZSTD(3)),
+    `received_at` Nullable(DateTime) CODEC(ZSTD(3)),
+    `ingested_at` DateTime DEFAULT now() CODEC(Delta(4), ZSTD(3))
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(time)
+ORDER BY (reporter_id, time)
+TTL time + INTERVAL 90 DAY;
+
 CREATE TABLE IF NOT EXISTS sigmondb.sweep
 (
     `time` DateTime64(3) CODEC(Delta(8), ZSTD(3)),

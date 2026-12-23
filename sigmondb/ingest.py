@@ -17,7 +17,7 @@ from sigmondb.rows import DATETIME_KEYS
 
 log = logging.getLogger(__name__)
 
-CHIRP_TABLES = ("arrival", "capture", "station_drift", "sweep", "scout_dwell",
+CHIRP_TABLES = ("arrival", "capture", "station_drift", "station_status", "sweep", "scout_dwell",
                 "hfdl_frame", "hfdl_heard", "hfdl_listen", "hfdl_squitter")
 
 
@@ -96,7 +96,7 @@ def chirp_row(table, row, *, received_at, fallback_reporter, warned=None):
         raise ValueError("schema_version %r, want one of %s" % (sv, accepted))
     row = whitelist(table, row, warned)
     row["received_at"] = received_at
-    if table == "station_drift":
+    if table in ("station_drift", "station_status"):
         # The tar's path-derived RX_SITE.  Never read from the row: the row's own
         # claim is what the board checks the sender against.
         row["sender"] = fallback_reporter
@@ -106,7 +106,8 @@ def chirp_row(table, row, *, received_at, fallback_reporter, warned=None):
             _callsign(row["reporter_id"]) != _callsign(fallback_reporter)):
         raise ValueError("reporter_id %s does not match the upload site %s"
                          % (row["reporter_id"], fallback_reporter))
-    if table == "station_drift" and row.get("schema_version") == 2:
+    if ((table == "station_drift" and row.get("schema_version") == 2)
+            or table == "station_status"):
         # reporter_id is verified against the upload site above; station must equal
         # it (ignoring case), so the board can trust station as server-verified.
         rid, station, rx_call = row["reporter_id"], row.get("station"), row.get("rx_call")

@@ -203,6 +203,25 @@ _SPEC = {
         order="reporter_id, time",
         ttl="time + INTERVAL 400 DAY",
     ),
+    # One row per station per tick (design 2026-12-23), from sigmond's station heartbeat,
+    # carried in the station's own upload tar.  Liveness reads received_at, never time.
+    "station_status": dict(
+        cols=[
+            ("time", "DateTime"), ("reporter_id", "String"), ("station", "String"),
+            ("host_key", "String"), ("role", LC),
+            ("rx_call", "String"), ("rx_grid", "String"),
+            ("uptime_s", "UInt32"), ("interval_sec", "UInt16"),
+            ("verdict", LC), ("reason", "String"),
+            ("blocks_json", "String"), ("services_json", "String"),
+            ("devices_json", "String"), ("clients_json", "String"),
+            ("timing_json", "String"), ("uploads_json", "String"),
+            ("schema_version", "UInt16"),
+            ("sender", "String"),
+        ] + RECEIVED,
+        part="toYYYYMM(time)",
+        order="reporter_id, time",
+        ttl="time + INTERVAL 90 DAY",
+    ),
     # The scout's rows (a station's own spectrum view): one row per streak, one per dwell.
     "sweep": dict(
         cols=[
