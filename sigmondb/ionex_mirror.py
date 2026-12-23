@@ -1,5 +1,6 @@
-"""ionex-fetch: one copy of the IGS global ionosphere maps (GIM, IONEX) and the CAS satellite
-code biases (DCB) for the whole fleet.
+"""ionex-fetch: one copy of the global ionosphere maps (GIM, IONEX) -- IGS Final and Rapid, CODE
+Rapid, and CODE's one- and two-day forecasts (P0D, P1D) -- and the CAS satellite code biases
+(DCB) for the whole fleet.
 
 Each file covers the globe, or the constellation, for one UTC day, so wd30 fetches them once
 from NASA CDDIS with a single Earthdata login and nginx serves the directory flat at
@@ -12,14 +13,15 @@ cross-host redirect, so the session here keeps it when either end of a hop is th
 HTTP 200 -- is never kept, and stops the run: every later file would fail the same way.
 
 Final maps appear ~2 weeks after the day, Rapid ones ~1 day after, CAS rapid biases ~2 days
-after; all are kept.  Files older
+after; all are kept.  CODE re-issues the forecasts each morning (today's P0D at ~07:23 UTC), so
+they are refetched on every run; a P0D still missing after 10:00 UTC logs a warning.  Files older
 than keep_days are pruned.  Exit codes: 0 ok, 1 a network error (kept copies stay), 2 refused
 login or no credentials."""
 import netrc
 import os
 import re
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 OUT_DIR = "/srv/wd_data/gnss-products"
@@ -27,6 +29,7 @@ CDDIS = "https://cddis.nasa.gov/archive/gnss/products/ionex/"
 CDDIS_BIAS = "https://cddis.nasa.gov/archive/gnss/products/bias/"
 EARTHDATA_HOST = "urs.earthdata.nasa.gov"
 DEFAULT_NETRC = "/etc/wsprdaemon/earthdata-netrc"
+FORECAST_LATE_UTC_HOUR = 10    # today's P0D is normally issued ~07:23 UTC
 PRODUCTS = ("FIN", "RAP", "CODRAP")
 GZIP_MAGIC = b"\x1f\x8b"
 _NAME = re.compile(r"^(?:IGS0OPS(?:FIN|RAP)_(\d{4})(\d{3})0000_01D_02H_GIM\.INX"
@@ -128,10 +131,12 @@ def _prune(out_dir, today, keep_days, out):
             out(f"ionex: pruned {n}")
 
 
-def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=print):
+def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=print, now=None):
     """Fetch every Final and Rapid map and bias file of the last `days` days not here yet, and
-    refresh today's and tomorrow's CODE forecasts."""
-    today = today or date.today()
+    refresh today's and tomorrow's CODE forecasts.  `today` is the UTC date; `now` the UTC
+    time (for the late-forecast warning)."""
+    now = now or datetime.now(timezone.utc)
+    today = today or now.date()
     if get is None:
         try:
             get = earthdata_get()
@@ -143,6 +148,7 @@ def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=pri
     for back in range(1, days + 1):
         jobs += [(n, u, False) for n, u in _targets(today - timedelta(days=back))]
     jobs += [(n, u, True) for n, u in _forecast_targets(today)]
+    p0d_today = gim_filename(today, "P0D")
     for name, url, refresh in jobs:
         path = os.path.join(out_dir, name)
         if not refresh and os.path.exists(path):
@@ -157,6 +163,10 @@ def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=pri
             failed += 1
             continue
         if status == 404:
+            if (name == p0d_today and now.date() == today
+                    and now.hour >= FORECAST_LATE_UTC_HOUR):
+                out(f"ionex: warning: {name} still 404 at {now:%H:%M} UTC "
+                    f"(normally issued ~07:23 UTC)")
             continue    # not issued yet (forecasts) or not published yet
         if status == 401 or (status == 200 and body[:2] != GZIP_MAGIC):
             out(f"ionex: CDDIS refused the Earthdata login (HTTP {status}, "

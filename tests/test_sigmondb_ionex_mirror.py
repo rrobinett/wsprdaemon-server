@@ -1,5 +1,5 @@
-"""sigmondb ionex-fetch: wd30 keeps one copy of the IGS global ionosphere maps and the CAS
-satellite code biases for the fleet.
+"""sigmondb ionex-fetch: wd30 keeps one copy of the global ionosphere maps (IGS, CODE and CODE
+forecasts) and the CAS satellite code biases for the fleet.
 
 Each file covers the globe (or the constellation) for one day, so one Earthdata login on wd30
 serves every station; nginx serves the directory flat at /gnss-products/.  hf-timestd stations
@@ -8,7 +8,7 @@ No network here: a fake `get` stands for CDDIS."""
 import gzip
 import os
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -213,3 +213,34 @@ def test_refreshed_forecast_replaced_atomically(tmp_path):
                         out=lambda s: None)
     assert p.read_bytes() == GZ_NEW
     assert not [n for n in os.listdir(tmp_path) if n.startswith(".incoming-")]
+
+
+def _p0d_late(tmp_path, hour, today=TODAY):
+    lines = []
+    ionex_mirror.update(str(tmp_path), get=FakeCDDIS({}), today=today, days=1,
+                        out=lines.append,
+                        now=datetime(2026, 12, 23, hour, 30, tzinfo=timezone.utc))
+    return [l for l in lines if "COD0OPSP0D" in l and "404" in l]
+
+
+def test_late_p0d_warns_after_ten_utc(tmp_path):
+    assert len(_p0d_late(tmp_path, 10)) == 1
+
+
+def test_missing_p0d_before_ten_utc_is_quiet(tmp_path):
+    assert _p0d_late(tmp_path, 9) == []
+
+
+def test_present_p0d_does_not_warn(tmp_path):
+    fake = AnswerAll()
+    lines = []
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=1, out=lines.append,
+                        now=datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc))
+    assert not [l for l in lines if "404" in l]
+
+
+def test_today_defaults_to_the_utc_date(tmp_path):
+    fake = FakeCDDIS({})
+    ionex_mirror.update(str(tmp_path), get=fake, days=1, out=lambda s: None,
+                        now=datetime(2026, 12, 23, 23, 30, tzinfo=timezone.utc))
+    assert any("/2026/357/COD0OPSP0D" in u for u in fake.asked)
