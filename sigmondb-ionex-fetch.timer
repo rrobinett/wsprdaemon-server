@@ -1,9 +1,9 @@
 [Unit]
-Description=Fetch the IGS global ionosphere maps for the fleet mirror, every 6 hours
+Description=Fetch the IGS ionosphere maps and CAS satellite biases for the fleet mirror, every 6 hours
 
 [Timer]
-# Rapid maps for a day appear about a day later, Final ones about two weeks later;
-# a map already here is not fetched again, so a run with nothing new costs ~28 HEAD-sized 404s.
+# Rapid maps appear about a day after their day, biases about two days, Final maps about two
+# weeks; a file already here is not fetched again, so a quiet run costs ~40 small 404s.
 OnCalendar=*-*-* 00/6:20:00 UTC
 RandomizedDelaySec=600
 Persistent=true

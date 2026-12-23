@@ -1,16 +1,18 @@
-"""ionex-fetch: one copy of the IGS global ionosphere maps (GIM, IONEX) for the whole fleet.
+"""ionex-fetch: one copy of the IGS global ionosphere maps (GIM, IONEX) and the CAS satellite
+code biases (DCB) for the whole fleet.
 
-Each map covers the globe for one UTC day, so wd30 fetches them once from NASA CDDIS with a
-single Earthdata login and nginx serves the directory flat at /ionex/.  hf-timestd stations set
-IONEX_MIRROR_URL to that URL and need no Earthdata account of their own; they fall back to CDDIS
-only when they have one.
+Each file covers the globe, or the constellation, for one UTC day, so wd30 fetches them once
+from NASA CDDIS with a single Earthdata login and nginx serves the directory flat at
+/gnss-products/.  hf-timestd stations set IONEX_MIRROR_URL, and hamsci-physics stations
+GNSS_BIAS_MIRROR_URL, to that URL and need no Earthdata account of their own.
 
 CDDIS sends every download through urs.earthdata.nasa.gov.  requests drops Authorization on that
 cross-host redirect, so the session here keeps it when either end of a hop is the Earthdata host
 (NASA's recommended pattern).  A reply that is not gzip -- the Earthdata login page comes back as
 HTTP 200 -- is never kept, and stops the run: every later file would fail the same way.
 
-Final maps appear ~2 weeks after the day, Rapid ones ~1 day after; both are kept.  Files older
+Final maps appear ~2 weeks after the day, Rapid ones ~1 day after, CAS rapid biases ~2 days
+after; all are kept.  Files older
 than keep_days are pruned.  Exit codes: 0 ok, 1 a network error (kept copies stay), 2 refused
 login or no credentials."""
 import netrc
@@ -20,13 +22,15 @@ import tempfile
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
-OUT_DIR = "/srv/wd_data/ionex"
+OUT_DIR = "/srv/wd_data/gnss-products"
 CDDIS = "https://cddis.nasa.gov/archive/gnss/products/ionex/"
+CDDIS_BIAS = "https://cddis.nasa.gov/archive/gnss/products/bias/"
 EARTHDATA_HOST = "urs.earthdata.nasa.gov"
 DEFAULT_NETRC = "/etc/wsprdaemon/earthdata-netrc"
 PRODUCTS = ("FIN", "RAP")
 GZIP_MAGIC = b"\x1f\x8b"
-_NAME = re.compile(r"^IGS0OPS(FIN|RAP)_(\d{4})(\d{3})0000_01D_02H_GIM\.INX\.gz$")
+_NAME = re.compile(r"^(?:IGS0OPS(?:FIN|RAP)_(\d{4})(\d{3})0000_01D_02H_GIM\.INX"
+                   r"|CAS0OPSRAP_(\d{4})(\d{3})0000_01D_01D_DCB\.BIA)\.gz$")
 
 
 def filename(d, product):
@@ -36,6 +40,19 @@ def filename(d, product):
 
 def cddis_url(d, product):
     return f"{CDDIS}{d.year}/{d.strftime('%j')}/{filename(d, product)}"
+
+
+def bias_filename(d):
+    """CAS multi-GNSS rapid bias file, as hamsci-physics' CDDISDownloader names it."""
+    return f"CAS0OPSRAP_{d.year}{d.strftime('%j')}0000_01D_01D_DCB.BIA.gz"
+
+
+def bias_url(d):
+    return f"{CDDIS_BIAS}{d.year}/{bias_filename(d)}"
+
+
+def _targets(d):
+    return [(filename(d, p), cddis_url(d, p)) for p in PRODUCTS] + [(bias_filename(d), bias_url(d))]
 
 
 def _is_gzip(path):
@@ -86,14 +103,15 @@ def _prune(out_dir, today, keep_days, out):
         m = _NAME.match(n)
         if not m:
             continue
-        d = date(int(m.group(2)), 1, 1) + timedelta(days=int(m.group(3)) - 1)
+        year, doy = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        d = date(int(year), 1, 1) + timedelta(days=int(doy) - 1)
         if d < cutoff:
             os.unlink(os.path.join(out_dir, n))
             out(f"ionex: pruned {n}")
 
 
 def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=print):
-    """Fetch every Final and Rapid map for the last `days` days that is not here yet."""
+    """Fetch every Final and Rapid map and bias file of the last `days` days not here yet."""
     today = today or date.today()
     if get is None:
         try:
@@ -104,8 +122,7 @@ def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=pri
     failed = 0
     for back in range(1, days + 1):
         d = today - timedelta(days=back)
-        for product in PRODUCTS:
-            name = filename(d, product)
+        for name, url in _targets(d):
             path = os.path.join(out_dir, name)
             if os.path.exists(path):
                 if _is_gzip(path):
@@ -113,7 +130,7 @@ def update(out_dir=OUT_DIR, get=None, today=None, days=14, keep_days=60, out=pri
                 os.unlink(path)
                 out(f"ionex: removed {name}: not gzip")
             try:
-                status, body = get(cddis_url(d, product))
+                status, body = get(url)
             except OSError as e:
                 out(f"ionex: {name}: {e}")
                 failed += 1

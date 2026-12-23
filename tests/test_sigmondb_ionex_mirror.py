@@ -1,7 +1,9 @@
-"""sigmondb ionex-fetch: wd30 keeps one copy of the IGS global ionosphere maps for the fleet.
+"""sigmondb ionex-fetch: wd30 keeps one copy of the IGS global ionosphere maps and the CAS
+satellite code biases for the fleet.
 
-Each map covers the globe for one day, so one Earthdata login on wd30 serves every station;
-nginx serves the directory flat at /ionex/ and hf-timestd stations set IONEX_MIRROR_URL to it.
+Each file covers the globe (or the constellation) for one day, so one Earthdata login on wd30
+serves every station; nginx serves the directory flat at /gnss-products/.  hf-timestd stations
+set IONEX_MIRROR_URL and hamsci-physics stations GNSS_BIAS_MIRROR_URL to it.
 No network here: a fake `get` stands for CDDIS."""
 import gzip
 import os
@@ -104,4 +106,32 @@ def test_cli_has_ionex_fetch():
     if p is None:
         pytest.skip("cli exposes no parser builder")
     a = p.parse_args(["ionex-fetch"])
-    assert a.fn is cli.cmd_ionex_fetch and a.out_dir == "/srv/wd_data/ionex"
+    assert a.fn is cli.cmd_ionex_fetch and a.out_dir == "/srv/wd_data/gnss-products"
+
+
+def bias(d):
+    return ionex_mirror.bias_filename(d)
+
+
+def test_bias_name_and_url_match_hamsci_physics():
+    d = date(2026, 12, 20)
+    assert bias(d) == "CAS0OPSRAP_20263540000_01D_01D_DCB.BIA.gz"
+    assert ionex_mirror.bias_url(d) == (
+        "https://cddis.nasa.gov/archive/gnss/products/bias/2026/"
+        "CAS0OPSRAP_20263540000_01D_01D_DCB.BIA.gz")
+
+
+def test_bias_files_are_fetched_beside_the_maps(tmp_path):
+    d = date(2026, 12, 20)
+    cddis = FakeCDDIS({bias(d): (200, GZ)})
+    ionex_mirror.update(str(tmp_path), get=cddis, today=TODAY, days=3, out=lambda s: None)
+    assert (tmp_path / bias(d)).read_bytes() == GZ
+
+
+def test_old_bias_files_are_pruned(tmp_path):
+    old, new = date(2026, 10, 1), date(2026, 12, 20)
+    for d in (old, new):
+        (tmp_path / bias(d)).write_bytes(GZ)
+    ionex_mirror.update(str(tmp_path), get=FakeCDDIS({}), today=TODAY, days=1, keep_days=60,
+                        out=lambda s: None)
+    assert os.listdir(tmp_path) == [bias(new)]

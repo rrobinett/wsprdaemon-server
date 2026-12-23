@@ -713,8 +713,8 @@ def cmd_iri_fetch(a):
 
 
 def cmd_ionex_fetch(a):
-    """Fetch the IGS global ionosphere maps (Final and Rapid) of the last --days days from
-    CDDIS into --out-dir, which nginx serves to the fleet at /ionex/.  Exit 1 on a network
+    """Fetch the IGS global ionosphere maps (Final and Rapid) and CAS satellite biases of the
+    last --days days from CDDIS into --out-dir, which nginx serves at /gnss-products/.  Exit 1 on a network
     error, 2 when Earthdata refused the login or none is installed."""
     from sigmondb import ionex_mirror
     return ionex_mirror.update(a.out_dir, days=a.days, keep_days=a.keep_days,
@@ -1464,9 +1464,9 @@ def build_parser():
                    help="base URL holding both files (default: CHAIN)")
     s.set_defaults(fn=cmd_iri_fetch)
     s = sub.add_parser("ionex-fetch",
-                       help="fetch the IGS global ionosphere maps from CDDIS for the fleet "
-                            "mirror (Earthdata login from $NETRC)")
-    s.add_argument("--out-dir", default="/srv/wd_data/ionex")
+                       help="fetch the IGS global ionosphere maps and CAS satellite biases from "
+                            "CDDIS for the fleet mirror (Earthdata login from $NETRC)")
+    s.add_argument("--out-dir", default="/srv/wd_data/gnss-products")
     s.add_argument("--days", type=int, default=14, help="days back to fill (default 14)")
     s.add_argument("--keep-days", type=int, default=60, help="prune maps older than this")
     s.set_defaults(fn=cmd_ionex_fetch)
