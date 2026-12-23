@@ -1,0 +1,13 @@
+[Unit]
+Description=Fetch the IGS ionosphere maps and CAS satellite biases for the fleet mirror, every 6 hours
+
+[Timer]
+# Rapid maps appear about a day after their day, biases about two days, Final maps about two
+# weeks; a file already here is not fetched again, so a quiet run costs ~40 small 404s.
+OnCalendar=*-*-* 00/6:20:00 UTC
+RandomizedDelaySec=600
+Persistent=true
+Unit=sigmondb-ionex-fetch.service
+
+[Install]
+WantedBy=timers.target

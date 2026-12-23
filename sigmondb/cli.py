@@ -1,6 +1,6 @@
 """python -m sigmondb: ddl, seed, backfill-codar, backfill-hfdl, load, attribute, receiver-positions, solve,
 chirp-seed, chirp-state, chirp, menu, publish, iono-model, iono-driver, iono-cells, export,
-set-aside, iri-fetch.
+set-aside, iri-fetch, ionex-fetch.
 
 Credentials come from /etc/wsprdaemon/clickhouse.conf (--conf overrides the path in tests).
 No verb takes a password.  publish reads the public servers' credentials from the
@@ -710,6 +710,15 @@ def cmd_iri_fetch(a):
     failed = iri_indices.update(a.state_dir, base=a.source, now=iri_indices._now,
                                 out=lambda s: print(s, flush=True))
     return 1 if failed else 0
+
+
+def cmd_ionex_fetch(a):
+    """Fetch the IGS global ionosphere maps (Final and Rapid) and CAS satellite biases of the
+    last --days days from CDDIS into --out-dir, which nginx serves at /gnss-products/.  Exit 1 on a network
+    error, 2 when Earthdata refused the login or none is installed."""
+    from sigmondb import ionex_mirror
+    return ionex_mirror.update(a.out_dir, days=a.days, keep_days=a.keep_days,
+                               out=lambda s: print(s, flush=True))
 
 
 def cmd_publish(a):
@@ -1454,6 +1463,13 @@ def build_parser():
     s.add_argument("--source", default="https://chain-new.chain-project.net/echaim_downloads",
                    help="base URL holding both files (default: CHAIN)")
     s.set_defaults(fn=cmd_iri_fetch)
+    s = sub.add_parser("ionex-fetch",
+                       help="fetch the IGS global ionosphere maps and CAS satellite biases from "
+                            "CDDIS for the fleet mirror (Earthdata login from $NETRC)")
+    s.add_argument("--out-dir", default="/srv/wd_data/gnss-products")
+    s.add_argument("--days", type=int, default=14, help="days back to fill (default 14)")
+    s.add_argument("--keep-days", type=int, default=60, help="prune maps older than this")
+    s.set_defaults(fn=cmd_ionex_fetch)
     s = sub.add_parser("iono-model",
                        help="IRI (PyIRI via hamsci-dsp[iri]) foF2/hmF2 on a 5-degree grid, "
                             "hourly, into sigmondb_public.iono_model_hourly on every host in "
