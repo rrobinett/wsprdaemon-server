@@ -537,20 +537,22 @@ IONO_AGG_QUERIES = {
         " GROUP BY reporter_id, tx_id, group_key, hour"),
 }
 
-# What the public pages read that no other table carries (hfdl_heard, station_names); read
-# with the core aggregates, a failure leaving only its table out.
 def station_status_latest_sql() -> str:
     """The newest sigmond status row of each station: one per reporter_id, newest by
     received_at (the server's clock; a station's own `time` is never trusted for
     "newest").  A row stamped more than 600 s after it arrived carries a wrong station
-    clock and stays out.  The last 7 days only: a longer silence is no status."""
+    clock and stays out.  Rows of one tar share received_at (the tar's mtime), so `time DESC`
+    breaks the tie: the newest status wins.  The last 7 days only: a longer silence is no
+    status."""
     return ("/* agg:station_status_latest */ SELECT reporter_id, station, time, received_at, "
             "verdict, reason, devices_json, clients_json "
             "FROM sigmondb.station_status "
             "WHERE received_at >= now() - INTERVAL 7 DAY AND time <= received_at + 600 "
-            "ORDER BY reporter_id, received_at DESC LIMIT 1 BY reporter_id")
+            "ORDER BY reporter_id, received_at DESC, time DESC LIMIT 1 BY reporter_id")
 
 
+# What the public pages read that no other table carries (hfdl_heard, station_names); read
+# with the core aggregates, a failure leaving only its table out.
 PAGE_AGG_QUERIES = {
     "hfdl_heard": (
         ("reporter_id", "tx_id", "n", "hours", "first_t", "last_t", "level_db"),
@@ -1270,20 +1272,54 @@ def build_station_names(source, built_at, out=print):
     return [best[k] for k in sorted(best)]
 
 
+def _public_status_devices(raw):
+    """devices_json as published: the fleet board's shape rules (type set, model pattern,
+    state set; serial and detail dropped).  Unparseable or empty text publishes ""."""
+    from types import SimpleNamespace
+    from fleetboard.board_v3 import _public_devices
+    try:
+        v = json.loads(raw) if raw else None
+    except ValueError:
+        return ""
+    if not isinstance(v, list):
+        return ""
+    return _public_devices(SimpleNamespace(
+        own_report=True, instruments=[d for d in v if isinstance(d, dict)])) or ""
+
+
+def _public_status_clients(raw):
+    """clients_json as published: the board's client-name and state rules."""
+    from types import SimpleNamespace
+    from fleetboard.board_v3 import _public_clients
+    try:
+        v = json.loads(raw) if raw else None
+    except ValueError:
+        return ""
+    if not isinstance(v, dict):
+        return ""
+    return _public_clients(SimpleNamespace(own_report=True, clients=v)) or ""
+
+
 def build_station_status_latest(source, built_at):
     """station_status_latest rows from agg:station_status_latest: one per reporter_id, the
-    newest by received_at, whatever the aggregate returned."""
+    newest by received_at, then by time, whatever the aggregate returned.  devices_json and
+    clients_json pass through the fleet board's public shape rules: no serial, detail or
+    free-form name leaves wd30."""
     best = {}
     for r in source.get("agg:station_status_latest") or ():
         rid = str(r.get("reporter_id") or "")
-        if rid and (rid not in best or _unix(r["received_at"]) > _unix(best[rid]["received_at"])):
-            best[rid] = r
+        if not rid:
+            continue
+        key = (_unix(r["received_at"]), _unix(r["time"]))
+        if rid not in best or key > best[rid][0]:
+            best[rid] = (key, r)
     return [{"reporter_id": rid, "station": str(r.get("station") or ""),
              "time_utc": _unix(r["time"]), "received_at_utc": _unix(r["received_at"]),
              "verdict": public_verdict(r.get("verdict")), "reason": public_reason(r.get("reason")),
-             "devices_json": str(r.get("devices_json") or ""),
-             "clients_json": str(r.get("clients_json") or ""), "built_at_utc": built_at}
-            for rid, r in sorted(best.items())]
+             "devices_json": _public_status_devices(r.get("devices_json")),
+             "clients_json": _public_status_clients(r.get("clients_json")),
+             "built_at_utc": built_at}
+            for rid, (_k, r) in sorted(best.items())]
 
 
 def build_iri_indices(records, built_at, out=print):

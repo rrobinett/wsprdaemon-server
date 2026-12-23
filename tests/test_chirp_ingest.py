@@ -201,6 +201,18 @@ def test_station_status_row_accepted():
     assert _col(out, "received_at") == T0
 
 
+def test_station_status_hyphen_designator_end_to_end():
+    # The form stations send: the tar's RX_SITE and the row's own claims all AC0G-B4.
+    row = _status_row(reporter_id="AC0G-B4", station="AC0G-B4", rx_call="AC0G-B4")
+    out = chirp_row("station_status", row, fallback_reporter="AC0G-B4", received_at=T0)
+    assert out is not None
+    assert _col(out, "sender") == _col(out, "reporter_id") == _col(out, "station") == "AC0G-B4"
+    with pytest.raises(ValueError):
+        chirp_row("station_status", _status_row(reporter_id="AC0G-B4", station="AC0G-B5",
+                                                rx_call="AC0G-B4"),
+                  fallback_reporter="AC0G-B4", received_at=T0)
+
+
 def test_station_status_rejects_other_station():
     row = _status_row(reporter_id="AC0G/B4", station="AC0G/ND")
     with pytest.raises(ValueError, match="is not the reporter_id"):

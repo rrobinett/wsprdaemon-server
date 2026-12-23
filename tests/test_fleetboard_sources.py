@@ -294,6 +294,12 @@ def test_status_arrival_reads_received_at_not_ingested_at():
     assert "FROM sigmondb.station_status" in s and s.startswith("SELECT reporter_id AS reporter")
 
 
+def test_status_newest_breaks_received_at_ties_on_time():
+    s = sources.queries(NOW)["status_newest"]
+    assert "ORDER BY reporter_id, received_at DESC, time DESC LIMIT 1 BY reporter_id" in s
+    assert "time <= received_at + INTERVAL" in s
+
+
 def test_status_arrival_parses_like_any_source():
     t = datetime(2026, 11, 16, 11, 55)
     a = sources.parse({"status_last": [("AC0G/B4", t)]})

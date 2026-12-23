@@ -266,12 +266,13 @@ def queries(now: datetime) -> dict[str, str]:
     )
     # The newest status row per station, by the server's received_at; a row stamped
     # more than DRIFT_FUTURE_S after it arrived carries a wrong station clock and is ignored.
+    # Rows of one tar share received_at, so `time DESC` breaks the tie.
     out["status_newest"] = (
         f"SELECT reporter_id AS reporter, verdict, reason, received_at "
         f"FROM {STATUS_TABLE} "
         f"WHERE received_at > {_lit(now)} - INTERVAL {LAST_WINDOW_DAYS} DAY "
         f"AND time <= received_at + INTERVAL {DRIFT_FUTURE_S} SECOND "
-        f"ORDER BY reporter_id, received_at DESC LIMIT 1 BY reporter_id"
+        f"ORDER BY reporter_id, received_at DESC, time DESC LIMIT 1 BY reporter_id"
     )
     settled = f"{_lit(now)} - INTERVAL {WSPRNET_SETTLE_S} SECOND"
     recent = f"{_lit(now)} - INTERVAL {WSPRNET_WINDOW_HOURS} HOUR"

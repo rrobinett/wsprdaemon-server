@@ -1,5 +1,6 @@
 """sigmondb publish: hfdl_heard and station_names, the tables the live HFDL map reads in place
 of sigmondb.arrival and fleet.station_map, so the anonymous user can lose its raw grants."""
+import json
 import os
 import re
 import sys
@@ -227,8 +228,8 @@ def test_status_latest_query_names_only_the_public_columns():
 
 def test_status_latest_one_row_per_station_newest_received_wins():
     def r(rid, rec, verdict):
-        return dict(reporter_id=rid, station=rid, time=rec, received_at=rec, verdict=verdict, reason="", devices_json="{}",
-                    clients_json="{}")
+        return dict(reporter_id=rid, station=rid, time=rec, received_at=rec, verdict=verdict,
+                    reason="", devices_json="{}", clients_json="{}")
     t = datetime(2026, 12, 23, 12)
     rows = publish.build_station_status_latest({"agg:station_status_latest": [
         r("AC0G/B4", t, "OK"), r("AC0G/B4", t.replace(minute=5), "INVALID"), r("", t, "OK")]}, BUILT)
@@ -243,3 +244,40 @@ def test_status_latest_is_built_only_when_its_aggregate_was_read():
     t = publish.build_all(dict(base, **{"agg:station_status_latest": []}), BUILT,
                           out=lambda s: None)
     assert t["station_status_latest"] == []
+
+
+def test_status_latest_query_breaks_received_at_ties_on_time():
+    assert "received_at DESC, time DESC LIMIT 1 BY reporter_id" in publish.station_status_latest_sql()
+
+
+def test_status_latest_tie_on_received_at_newest_time_wins():
+    rec = datetime(2026, 12, 23, 12)
+
+    def r(minute, verdict):
+        return dict(reporter_id="AC0G-B4", station="AC0G-B4", time=rec.replace(minute=minute - 10),
+                    received_at=rec, verdict=verdict, reason="", devices_json="[]", clients_json="{}")
+    for order in ((r(20, "OK"), r(30, "INVALID")), (r(30, "INVALID"), r(20, "OK"))):
+        rows = publish.build_station_status_latest({"agg:station_status_latest": list(order)}, BUILT)
+        assert [x["verdict"] for x in rows] == ["INVALID"]
+
+
+def test_status_latest_devices_and_clients_use_the_public_shape():
+    t = datetime(2026, 12, 23, 12)
+    dev = json.dumps([
+        {"type": "rx888", "model": "RX-888 mk2", "state": "ok", "serial": "ABC123",
+         "detail": {"firmware": "1.2"}},
+        {"type": "gpsdo", "model": "host.example.org:22", "state": "weird"},
+        {"type": "secretbox", "model": "X", "state": "ok"}])
+    cli = json.dumps({"radiod-main": "active", "10.1.2.3": "active", "ka9q-web": "exploded"})
+    row = dict(reporter_id="AC0G-B4", station="AC0G-B4", time=t, received_at=t, verdict="OK",
+               reason="", devices_json=dev, clients_json=cli)
+    out = publish.build_station_status_latest({"agg:station_status_latest": [row]}, BUILT)[0]
+    assert json.loads(out["devices_json"]) == [
+        {"type": "rx888", "model": "RX-888 mk2", "state": "ok"},
+        {"type": "gpsdo", "model": "", "state": "unknown"}]
+    assert json.loads(out["clients_json"]) == {"radiod-main": "active"}
+    for leak in ("ABC123", "firmware", "serial", "detail", "host.example", "10.1.2.3", "secretbox"):
+        assert leak not in out["devices_json"] + out["clients_json"]
+    row["devices_json"] = row["clients_json"] = "not json"
+    out = publish.build_station_status_latest({"agg:station_status_latest": [row]}, BUILT)[0]
+    assert out["devices_json"] == out["clients_json"] == ""
