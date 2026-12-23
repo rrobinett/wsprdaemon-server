@@ -1,0 +1,13 @@
+[Unit]
+Description=Fetch the IGS global ionosphere maps for the fleet mirror, every 6 hours
+
+[Timer]
+# Rapid maps for a day appear about a day later, Final ones about two weeks later;
+# a map already here is not fetched again, so a run with nothing new costs ~28 HEAD-sized 404s.
+OnCalendar=*-*-* 00/6:20:00 UTC
+RandomizedDelaySec=600
+Persistent=true
+Unit=sigmondb-ionex-fetch.service
+
+[Install]
+WantedBy=timers.target

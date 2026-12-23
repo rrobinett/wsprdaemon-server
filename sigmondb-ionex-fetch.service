@@ -1,0 +1,29 @@
+[Unit]
+Description=Fetch the IGS global ionosphere maps from CDDIS for the fleet mirror (sigmondb ionex-fetch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+WorkingDirectory=/home/wsprdaemon/wsprdaemon-server
+# The Earthdata login (machine urs.earthdata.nasa.gov / login / password), mode 0600,
+# owner wsprdaemon.  Installed by hand, never from this repo.
+Environment=NETRC=/etc/wsprdaemon/earthdata-netrc
+# Writes /srv/wd_data/ionex, which nginx serves at https://wd30.wsprdaemon.org/ionex/
+# (config-examples/nginx-ionex.conf.example).  The directory must exist before the
+# first start: mkdir -m 755 /srv/wd_data/ionex, as wsprdaemon.
+ExecStart=/opt/wsprdaemon-server/venv/bin/python -m sigmondb ionex-fetch
+TimeoutStartSec=15min
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/srv/wd_data/ionex
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sigmondb-ionex-fetch

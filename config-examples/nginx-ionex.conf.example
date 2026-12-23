@@ -1,0 +1,22 @@
+# The fleet mirror of the IGS global ionosphere maps (sigmondb ionex-fetch, sigmondb-ionex-fetch.timer).
+# Paste inside the wd30.wsprdaemon.org server {} block of /etc/nginx/sites-enabled/wsprdaemon.conf,
+# beside `location /sigmondb/daily/`.  Then: sudo nginx -t && sudo systemctl reload nginx.
+# hf-timestd stations read it with IONEX_MIRROR_URL=https://wd30.wsprdaemon.org/ionex/ in
+# /etc/hf-timestd/environment.  The maps are IGS products, free to redistribute.
+location /ionex/ {
+    alias /srv/wd_data/ionex/;
+    autoindex on;
+    autoindex_format html;
+    limit_except GET HEAD {
+        deny all;
+    }
+    limit_req zone=queryratelimit burst=3000 delay=1000;
+    # .incoming-* (unfinished files) stay private
+    location ~ /\. {
+        deny all;
+    }
+    types {
+        application/gzip gz;
+    }
+    add_header Cache-Control "public, max-age=3600";
+}
