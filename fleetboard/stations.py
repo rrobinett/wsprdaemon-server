@@ -14,7 +14,8 @@ from datetime import date, datetime
 
 from sigmondb.ingest import _callsign
 
-from .sources import MODE_MIN_PARENT, MODES, SOURCES, Activity, DriftRow, WsprnetLag, usual_share
+from .sources import (MODE_MIN_PARENT, MODES, SOURCES, Activity, DriftRow, WsprnetLag,
+                      status_key, usual_share)
 
 MAP_KEYS = ("name", "grid6", "source", "reporter", "is_alias", "expect_add", "expect_drop")
 _REQUIRED = ("name", "source", "reporter")
@@ -126,6 +127,11 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
     designated = [r for r in activity.drift.values()
                   if r.station and r.sender and _callsign(r.station) == _callsign(r.sender)]
     shares = {mode: usual_share(activity, mode) for mode in MODES}
+    status_keys: dict[str, list[tuple[str, str]]] = {}
+    for table in (activity.last_arrival, activity.days_active, activity.usual_gap_s):
+        for k in table:
+            if k[0] == "status" and k not in status_keys.get(status_key(k[1]), ()):
+                status_keys.setdefault(status_key(k[1]), []).append(k)
     for st in stations:
         sa = StationActivity()
         for mode, (parent, *_) in MODES.items():
@@ -136,6 +142,10 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
                 sa.modes[mode] = (sum(n for n, _ in rows), shares[mode] * whole)
         for source in SOURCES:
             keys = [(source, n) for n in st.reporters.get(source, ())]
+            if source == "status":
+                # A status row names its station (AC0G/B4), which the map names
+                # AC0G-B4 as well: the station's own name finds it, no map row needed.
+                keys += [k for k in status_keys.get(status_key(st.name), ()) if k not in keys]
             arrivals = [activity.last_arrival[k] for k in keys if k in activity.last_arrival]
             if arrivals:
                 sa.last_arrival[source] = max(arrivals)

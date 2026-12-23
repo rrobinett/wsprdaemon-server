@@ -454,7 +454,7 @@ def test_build_all_reads_final_and_t3_calibration_is_empty():
     built = [t for t in publish.TABLES if t != "iri_indices"]   # no IRI copy in this source
     assert list(tables) == built
     assert tables["t3_calibration"] == []
-    assert [len(tables[t]) for t in built] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert [len(tables[t]) for t in built] == [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     assert all(" FINAL" in s for s in src.sql if not s.startswith("/* agg:"))
     for t in built:
         for r in tables[t]:
@@ -482,7 +482,7 @@ def _core_tables():
 
 def _tables():
     return dict(_core_tables(), groups=[], heard=[], chirps=[], chirp_reject_local=[],
-                chirp_menu=[], hfdl_heard=[], station_names=[], hfdl_aircraft=[],
+                chirp_menu=[], hfdl_heard=[], station_names=[], hfdl_aircraft=[], station_status_latest=[],
                 iri_indices=[])
 
 
@@ -752,7 +752,7 @@ def test_publish_creates_new_tables():
 
 CORE = ("transmitter_offsets", "trust", "receivers", "transmitters", "t3_calibration")
 CHIRP = {"chirps", "chirp_reject_local", "chirp_menu"}
-PAGE = {"hfdl_heard", "station_names", "hfdl_aircraft"}
+PAGE = {"hfdl_heard", "station_names", "hfdl_aircraft", "station_status_latest"}
 
 
 class _AggFails(FakeSource):

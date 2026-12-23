@@ -62,3 +62,15 @@ def test_reporter_in_no_station_is_ignored():
     out = fold(act, stn)
     assert set(out) == {"A", "Empty"}
     assert out["A"].last_arrival == {} and out["Empty"].days_active == {}
+
+
+def test_fold_attaches_status_by_the_stations_own_name_without_a_map_row():
+    # the map names the station AC0G-B4; its status rows name it AC0G/B4
+    stn = load_map([_row("AC0G-B4", "wspr_spots", "AC0G/B4"), _row("AC0G-B1", "ft8", "AC0G/B1")])
+    act = Activity(last_arrival={("status", "AC0G/B4"): NOW, ("status", "ac0g/b9"): NOW},
+                   days_active={("status", "AC0G/B4"): frozenset({NOW.date()})},
+                   usual_gap_s={("status", "AC0G/B4"): 300.0})
+    out = fold(act, stn)
+    assert out["AC0G-B4"].last_arrival == {"status": NOW}
+    assert out["AC0G-B4"].usual_gap_s == {"status": 300.0}
+    assert out["AC0G-B1"].last_arrival == {}

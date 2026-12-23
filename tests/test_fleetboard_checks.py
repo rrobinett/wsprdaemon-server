@@ -77,6 +77,33 @@ def _checks(findings):
 
 # --- off the air ---------------------------------------------------------
 
+def _status_only(ago):
+    """A station whose only source is its 5-minute sigmond status."""
+    return _st("AC0G-B1"), _add(StationActivity(), "status", ago=ago, gap=300.0)
+
+
+def test_status_only_station_is_on_air():
+    st, sa = _status_only(timedelta(seconds=120))
+    assert _run([(st, sa)]) == []
+
+
+def test_status_silence_raises_off_air():
+    st, sa = _status_only(timedelta(hours=1))
+    fs = _run([(st, sa)])
+    assert _checks(fs) == [("AC0G-B1", "off_air", "")]
+    assert fs[0].numbers["latest_utc"] == (NOW - timedelta(hours=1) - datetime(1970, 1, 1)).total_seconds()
+    assert fs[0].numbers["threshold_s"] == 1800
+
+
+def test_status_alone_keeps_a_data_less_station_on_air_and_quiet_clients_unjudged():
+    # up, but its clients send nothing: status keeps it off the off_air list, and
+    # no client_quiet rule reads the status source itself.
+    st, sa = _status_only(timedelta(minutes=2))
+    _add(sa, "ft8", ago=timedelta(hours=3), gap=60.0)
+    assert ("AC0G-B1", "off_air", "") not in _checks(_run([(st, sa)]))
+    assert not [f for f in _run([(st, sa)]) if f.subject == "status"]
+
+
 def test_off_air_after_30_min_of_silence_from_fast_sources():
     st, sa = _live()
     sa.last_arrival["wspr_noise"] = NOW - timedelta(minutes=29)

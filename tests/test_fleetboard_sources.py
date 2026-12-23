@@ -57,9 +57,9 @@ def test_days_and_gap_parse():
 
 def test_queries_use_ingested_at_for_last_and_time_for_statistics():
     q = sources.queries(NOW)
-    lasts = [s for n, s in q.items() if n.endswith("_last")]
+    lasts = {n: s for n, s in q.items() if n.endswith("_last")}
     assert len(lasts) == len(sources.SOURCES)
-    assert all("ingested_at" in s for s in lasts)
+    assert all("ingested_at" in s for n, s in lasts.items() if n != "status_last")
     for n, s in q.items():
         if n.endswith(("_gap", "_days")):
             assert "ingested_at" not in s
@@ -103,7 +103,8 @@ def test_window_lengths_pinned():
         if n.endswith("_last"):
             # 30 days, so a long silence still reads as silence; the time
             # clause, one day wider, lets ClickHouse prune partitions.
-            assert "ingested_at > toDateTime('2026-11-16 12:00:00', 'UTC') - INTERVAL 30 DAY" in s, n
+            col = "received_at" if n == "status_last" else "ingested_at"
+            assert "%s > toDateTime('2026-11-16 12:00:00', 'UTC') - INTERVAL 30 DAY" % col in s, n
             assert "AND time > toDateTime('2026-11-16 12:00:00', 'UTC') - INTERVAL 31 DAY" in s, n
         elif n.endswith("_days"):
             assert "time > toDateTime('2026-11-16 12:00:00', 'UTC') - INTERVAL 14 DAY" in s, n
@@ -285,3 +286,24 @@ def test_v1_to_v2_collapse_is_logged(capsys):
     assert set(act.hosts) == {"AC0G-B1"}
     err = capsys.readouterr().err
     assert "b1-host" in err and "AC0G-B1" in err
+
+
+def test_status_arrival_reads_received_at_not_ingested_at():
+    s = sources.queries(NOW)["status_last"]
+    assert "max(received_at)" in s and "ingested_at" not in s
+    assert "FROM sigmondb.station_status" in s and s.startswith("SELECT reporter_id AS reporter")
+
+
+def test_status_arrival_parses_like_any_source():
+    t = datetime(2026, 11, 16, 11, 55)
+    a = sources.parse({"status_last": [("AC0G/B4", t)]})
+    assert a.last_arrival == {("status", "AC0G/B4"): t}
+
+
+def test_status_newest_keeps_one_row_per_station_keyed_as_the_fleet():
+    q = sources.queries(NOW)["status_newest"]
+    assert "LIMIT 1 BY reporter_id" in q and "received_at DESC" in q
+    assert "time <= " in q    # a future-stamped row is ignored
+    t = datetime(2026, 11, 16, 11, 58)
+    a = sources.parse({"status_newest": [("AC0G/B4", "INVALID", "doctor: 2 findings", t)]})
+    assert a.status == {"AC0G-B4": sources.StatusRow("INVALID", "doctor: 2 findings", t)}

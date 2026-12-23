@@ -71,6 +71,12 @@ station_names: each reporter's station name and grid6 square from fleet.station_
   row whose name does not is dropped and logged, so free text never reaches the page.  The
   map's alias and expectation columns stay on wd30.
 
+station_status_latest: one row per sigmond station, its newest status row by received_at
+  (station_status_latest_sql()), for the RAC dashboard and the fleet board to read in place of
+  probing stations.  Only the verdict, reason, services, devices and clients leave wd30; the
+  blocks, timing and uploads stay.  Rows older than 7 days, and rows stamped over 600 s after
+  they arrived, stay out.  Not exported (sigmondb.export.NOT_EXPORTED).
+
 chirps: the established and dormant chirps, never HFDL.  A named chirp (tx_id present and not
   starting "cand:") publishes its position at full precision, pos_precision "full".  An
   unnamed one publishes the centre of its 4-character grid square, pos_precision "grid4", and
@@ -204,7 +210,7 @@ from sigmondb.set_aside import not_set_aside, solution_not_set_aside
 DATABASE = "sigmondb_public"
 TABLES = ("transmitter_offsets", "trust", "receivers", "transmitters", "groups", "heard",
           "t3_calibration", "chirps", "chirp_reject_local", "chirp_menu", "hfdl_heard",
-          "station_names", "hfdl_aircraft", "iri_indices")
+          "station_names", "hfdl_aircraft", "iri_indices", "station_status_latest")
 # Kept by UTC day, never swapped whole: replace_days(), and the module docstring.
 HFDL_HISTORY_TABLES = ("heard_path_hourly", "heard_listen_hourly")
 HISTORY_TABLES = HFDL_HISTORY_TABLES + ("ionosphere_hourly",)
@@ -288,6 +294,11 @@ SCHEMAS = {
     "station_names": [
         ("source", "String"), ("reporter_id", "String"), ("name", "String"),
         ("grid6", "String"), ("built_at_utc", "Float64")],
+    "station_status_latest": [
+        ("reporter_id", "String"), ("station", "String"), ("time_utc", "Float64"),
+        ("received_at_utc", "Float64"), ("interval_sec", "UInt16"), ("verdict", "String"),
+        ("reason", "String"), ("services_json", "String"), ("devices_json", "String"),
+        ("clients_json", "String"), ("built_at_utc", "Float64")],
     "hfdl_aircraft": [
         ("reporter_id", "String"), ("aircraft", "String"), ("n", "UInt32"),
         ("first_utc", "Float64"), ("last_utc", "Float64"), ("lat", NF64), ("lon", NF64),
@@ -527,6 +538,18 @@ IONO_AGG_QUERIES = {
 
 # What the public pages read that no other table carries (hfdl_heard, station_names); read
 # with the core aggregates, a failure leaving only its table out.
+def station_status_latest_sql() -> str:
+    """The newest sigmond status row of each station: one per reporter_id, newest by
+    received_at (the server's clock; a station's own `time` is never trusted for
+    "newest").  A row stamped more than 600 s after it arrived carries a wrong station
+    clock and stays out.  The last 7 days only: a longer silence is no status."""
+    return ("/* agg:station_status_latest */ SELECT reporter_id, station, time, received_at, "
+            "interval_sec, verdict, reason, services_json, devices_json, clients_json "
+            "FROM sigmondb.station_status "
+            "WHERE received_at >= now() - INTERVAL 7 DAY AND time <= received_at + 600 "
+            "ORDER BY reporter_id, received_at DESC LIMIT 1 BY reporter_id")
+
+
 PAGE_AGG_QUERIES = {
     "hfdl_heard": (
         ("reporter_id", "tx_id", "n", "hours", "first_t", "last_t", "level_db"),
@@ -536,6 +559,10 @@ PAGE_AGG_QUERIES = {
         "FROM sigmondb.arrival FINAL WHERE tx_id LIKE 'hfdl:%' AND "
         "time >= now() - INTERVAL 24 HOUR AND " + not_set_aside("hfdl") +
         " GROUP BY reporter_id, tx_id"),
+    "station_status_latest": (
+        ("reporter_id", "station", "time", "received_at", "interval_sec", "verdict", "reason",
+         "services_json", "devices_json", "clients_json"),
+        station_status_latest_sql()),
     "station_names": (
         ("source", "reporter", "name", "grid6"),
         "/* agg:station_names */ SELECT source, reporter, name, grid6 FROM fleet.station_map "
@@ -1242,6 +1269,24 @@ def build_station_names(source, built_at, out=print):
     return [best[k] for k in sorted(best)]
 
 
+def build_station_status_latest(source, built_at):
+    """station_status_latest rows from agg:station_status_latest: one per reporter_id, the
+    newest by received_at, whatever the aggregate returned."""
+    best = {}
+    for r in source.get("agg:station_status_latest") or ():
+        rid = str(r.get("reporter_id") or "")
+        if rid and (rid not in best or _unix(r["received_at"]) > _unix(best[rid]["received_at"])):
+            best[rid] = r
+    return [{"reporter_id": rid, "station": str(r.get("station") or ""),
+             "time_utc": _unix(r["time"]), "received_at_utc": _unix(r["received_at"]),
+             "interval_sec": int(r.get("interval_sec") or 0), "verdict": str(r.get("verdict") or ""),
+             "reason": str(r.get("reason") or ""),
+             "services_json": str(r.get("services_json") or ""),
+             "devices_json": str(r.get("devices_json") or ""),
+             "clients_json": str(r.get("clients_json") or ""), "built_at_utc": built_at}
+            for rid, r in sorted(best.items())]
+
+
 def build_iri_indices(records, built_at, out=print):
     """iri_indices rows from iri_indices.read_state(): each record that still passes
     iri_indices.check() at built_at; a failing one logs a line and stays out."""
@@ -1312,6 +1357,9 @@ def build_all(source, built_at, out=print):
     if "agg:station_names" in source:
         _optional(extra, ("station_names",),
                   lambda: (build_station_names(source, built_at, out),), out)
+    if "agg:station_status_latest" in source:
+        _optional(extra, ("station_status_latest",),
+                  lambda: (build_station_status_latest(source, built_at),), out)
     hfdl = ("agg:hfdl_air", "agg:hfdl_gs_station", "agg:hfdl_gs_air")
     if all(n in source for n in hfdl):
         _optional(extra, ("heard_path_hourly",),

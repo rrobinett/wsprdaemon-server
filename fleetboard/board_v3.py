@@ -33,6 +33,7 @@ from .alias import alias
 from .board import _public_alarm, _unix
 from .checks import DRIFT_STALE_S, INGEST_STATION
 from .release import version_state
+from .sources import StatusRow, status_key
 
 SCHEMAS_V3 = {
     "fleet_site": [("callsign", "String"), ("grid4", "String"),
@@ -46,7 +47,9 @@ SCHEMAS_V3 = {
                       ("last_report_utc", "Nullable(Float64)"), ("stale", "UInt8"),
                       ("capacity", "Nullable(String)"), ("devices", "Nullable(String)"),
                       ("clients", "Nullable(String)"), ("archive", "Nullable(String)"),
-                      ("lagging", "Nullable(String)"), ("n_open", "UInt16"), ("n_acked", "UInt16"), ("worst", "String"),
+                      ("lagging", "Nullable(String)"),
+                      ("status_verdict", "String"), ("status_reason", "String"),
+                      ("status_age_s", "Nullable(UInt32)"), ("n_open", "UInt16"), ("n_acked", "UInt16"), ("worst", "String"),
                       ("rank", "UInt16"), ("built_at_utc", "Float64")],
     "fleet_receiver": [("receiver", "String"), ("station", "String"), ("radio_host", "Nullable(String)"),
                        ("attached", "Nullable(String)"), ("kind", "String"),
@@ -65,6 +68,22 @@ _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_-]*")
 _RELEASE = re.compile(r"v\d+(\.\d+){1,3}")
 _BASELINES = ("blessed", "candidate", "none")
 _GRID4 = re.compile(r"[A-R]{2}[0-9]{2}")
+
+
+_STATUS_VERDICT = re.compile(r"[A-Z_]{1,16}")
+# Plain words only: a station writes the reason, and the board is public.  A slash,
+# a dotted number or anything long reads as nothing.
+_STATUS_REASON = re.compile(r"[A-Za-z0-9 ,:;()_+-]{0,120}")
+
+
+def _public_status(row: StatusRow | None, now: datetime) -> tuple[str, str, int | None]:
+    """(verdict, reason, age in seconds) of a station's newest status row; empty
+    strings and no age when it sends none."""
+    if row is None:
+        return "", "", None
+    verdict = row.verdict if _STATUS_VERDICT.fullmatch(row.verdict) else ""
+    reason = row.reason if _STATUS_REASON.fullmatch(row.reason) else ""
+    return verdict, reason, max(0, int((now - row.received).total_seconds()))
 
 
 def _public_release(v: str | None) -> str | None:
@@ -200,12 +219,16 @@ def _levels(fleet, live):
 
 
 def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
-             latest_release: str | None, *, alias_key: bytes = b"") -> dict[str, list[dict]]:
+             latest_release: str | None, *, alias_key: bytes = b"",
+             status: dict[str, StatusRow] | None = None) -> dict[str, list[dict]]:
     """fleet: hierarchy.assemble's Fleet.  board_rows: board.build's fleet_board
     rows.  live_alarms: the live Alarm objects.  now: the check time (naive UTC).
     latest_release: the newest blessed tag, None when unknown.
     alias_key: the private HMAC key for HOST- aliases (alias.load_key); an alias
-    needed with an empty key raises ValueError."""
+    needed with an empty key raises ValueError.
+    status: sources.Activity.status, the newest status row per station, keyed by
+    status_key; it attaches to the fleet station whose key has the same status_key."""
+    status = {status_key(k): v for k, v in (status or {}).items()}
     def pub(name):
         return _public_name(name, alias_key)
 
@@ -289,6 +312,7 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
         lines, n_local = ([], None) if rep is None else station_actions(
             _public_release(rep.release), vstate, latest_release, rep.faults, rep.counts, rep.n_drift,
             baseline=rep.baseline)
+        st_verdict, st_reason, st_age = _public_status(status.get(status_key(key)), now)
         srows.append({
             "station": key, "display_name": node.display_name,
             "callsign": pub(node.site[0]), "grid4": _public_grid4(node.site[1]),
@@ -305,6 +329,7 @@ def build_v3(fleet, board_rows, live_alarms, now: datetime, built_at: float,
             "stale": int(seen is not None and (now - seen).total_seconds() > DRIFT_STALE_S),
             "capacity": None, "devices": _public_devices(rep), "clients": _public_clients(rep),
             "archive": None, "lagging": _lagging(rep),
+            "status_verdict": st_verdict, "status_reason": st_reason, "status_age_s": st_age,
             "n_open": st_open.get(key, 0), "n_acked": st_acked.get(key, 0),
             "worst": worst, "rank": 0, "built_at_utc": built_at,
         })

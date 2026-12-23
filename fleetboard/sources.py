@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from statistics import median
 
-SOURCES = ("wspr_noise", "wspr_spots", "ft8", "codar", "hfdl")
+SOURCES = ("wspr_noise", "wspr_spots", "ft8", "codar", "hfdl", "status")
 # Hourly counts: activity_low reads USUAL_SOURCES; client_quiet's usual-hours
 # rule reads ft8, codar and hfdl, whose rows follow the band and the day.
 HOURLY_SOURCES = ("wspr_spots", "ft8", "codar", "hfdl")
@@ -38,7 +38,14 @@ _SPEC = {
     "ft8": ("psk.spots", "rx_sign", "mode = 'ft8'"),
     "codar": ("sigmondb.capture", "reporter_id", "rate_hz_per_s != 0"),
     "hfdl": ("sigmondb.capture", "reporter_id", "rate_hz_per_s = 0"),
+    # A sigmond station's own heartbeat: one row per 5 min, a liveness reading for
+    # hosts that run no data client.  Not an HOURLY_SOURCE, and no client_quiet rule.
+    "status": ("sigmondb.station_status", "reporter_id", ""),
 }
+# The column a source's arrivals are read from; ingested_at unless named here.  A
+# status row's ingested_at is the time the server inserted it, but received_at is
+# the tar's arrival, so a backlog drained late does not fake liveness.
+_ARRIVAL_COL = {"status": "received_at"}
 
 # mode -> (its parent source, the mode's test, the rows it is a share of).  A
 # mode is one product of a client that has others: it can die while the
@@ -65,6 +72,13 @@ DRIFT_WINDOW_DAYS = 30
 # A row stamped further ahead than this carries a wrong station clock; it is
 # ignored, so it can neither win "latest" nor keep a station looking fresh.
 DRIFT_FUTURE_S = 600
+STATUS_TABLE = _SPEC["status"][0]
+
+
+def status_key(name: str) -> str:
+    """The key a station's status rows and its fleet key share: a status row names
+    its station as the reporter id (AC0G/B4), the fleet as the designator (AC0G-B4)."""
+    return name.upper().replace("/", "-")
 
 # wsprnet delivery of proxied spots (proxy_upload = 1): wd30's wsprnet-forwarder
 # posts them, the scraper reads them back into wspr.rx.  A proxied spot that
@@ -143,6 +157,14 @@ def station_key(row: dict) -> str:
 
 
 @dataclass(frozen=True)
+class StatusRow:
+    """A station's newest sigmond status row."""
+    verdict: str
+    reason: str
+    received: datetime          # naive UTC, the server's clock
+
+
+@dataclass(frozen=True)
 class Activity:
     last_arrival: dict[Key, datetime] = field(default_factory=dict)
     days_active: dict[Key, frozenset[date]] = field(default_factory=dict)
@@ -153,6 +175,7 @@ class Activity:
     drift: dict[str, DriftRow] = field(default_factory=dict)  # reporter_id -> latest row
     hosts: dict[str, HostReport] = field(default_factory=dict)  # station -> newest report
     wsprnet: dict[str, WsprnetLag] = field(default_factory=dict)  # wspr_spots reporter -> lag
+    status: dict[str, StatusRow] = field(default_factory=dict)  # status_key -> newest row
 
 
 def usual_share(activity: Activity, mode: str) -> float | None:
@@ -184,12 +207,13 @@ def queries(now: datetime) -> dict[str, str]:
     reporter is the first column of each."""
     out: dict[str, str] = {}
     for src, (table, rep, extra) in _SPEC.items():
-        # The time clause, one day wider than the ingested_at window, adds
+        # The time clause, one day wider than the arrival window, adds
         # nothing to the answer; it lets ClickHouse prune the monthly partitions.
         prune = f"time > {_lit(now)} - INTERVAL {LAST_WINDOW_DAYS + 1} DAY"
+        arrived = _ARRIVAL_COL.get(src, "ingested_at")
         out[f"{src}_last"] = (
-            f"SELECT {rep} AS reporter, max(ingested_at) FROM {table} "
-            f"WHERE {_where('ingested_at', now, f'{LAST_WINDOW_DAYS} DAY', extra)} "
+            f"SELECT {rep} AS reporter, max({arrived}) FROM {table} "
+            f"WHERE {_where(arrived, now, f'{LAST_WINDOW_DAYS} DAY', extra)} "
             f"AND {prune} "
             f"GROUP BY reporter"
         )
@@ -239,6 +263,14 @@ def queries(now: datetime) -> dict[str, str]:
         f"WHERE ingested_at > {_lit(now)} - INTERVAL {DRIFT_WINDOW_DAYS} DAY AND {future} "
         f"AND (station != '' OR hostname != '') "
         f"ORDER BY skey, ingested_at DESC LIMIT 1 BY skey"
+    )
+    # The newest status row per station, by the server's received_at; a row stamped
+    # further ahead than DRIFT_FUTURE_S carries a wrong station clock and is ignored.
+    out["status_newest"] = (
+        f"SELECT reporter_id AS reporter, verdict, reason, received_at "
+        f"FROM {STATUS_TABLE} "
+        f"WHERE received_at > {_lit(now)} - INTERVAL {LAST_WINDOW_DAYS} DAY AND {future} "
+        f"ORDER BY reporter_id, received_at DESC LIMIT 1 BY reporter_id"
     )
     settled = f"{_lit(now)} - INTERVAL {WSPRNET_SETTLE_S} SECOND"
     recent = f"{_lit(now)} - INTERVAL {WSPRNET_WINDOW_HOURS} HOUR"
@@ -369,6 +401,12 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         if rx_last is None or wd_last is None:
             continue
         wsprnet[rep] = WsprnetLag(_naive_utc(rx_last), _naive_utc(wd_last), int(pending))
+    status: dict[str, StatusRow] = {}
+    for rep, verdict, reason, received in results.get("status_newest", []):
+        if received is None or not rep:
+            continue
+        status[status_key(rep)] = StatusRow(str(verdict or ""), str(reason or ""),
+                                            _naive_utc(received))
     return Activity(
         drift=drift,
         hosts=hosts,
@@ -378,6 +416,7 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         hourly=hourly,
         wsprnet=wsprnet,
         modes=modes,
+        status=status,
     )
 
 

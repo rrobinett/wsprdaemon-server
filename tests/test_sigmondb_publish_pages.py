@@ -3,7 +3,7 @@ of sigmondb.arrival and fleet.station_map, so the anonymous user can lose its ra
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -195,3 +195,43 @@ def test_hfdl_aircraft_numbers_by_the_earliest_decode_at_any_station_not_the_las
     lab = {(r["reporter_id"], r["first_utc"]): r["aircraft"] for r in rows}
     assert lab[("AC0G/S", _utc(0, 30))] == lab[("W2NAF", _utc(2, 0))] == "a1"
     assert lab[("W2NAF", _utc(1, 0))] == "a2"
+
+
+# station_status_latest: the newest sigmond status row per station, for the dashboards.
+
+def test_latest_view_ignores_future_time():
+    sql = publish.station_status_latest_sql()
+    assert "received_at" in sql and "time <= received_at + 600" in sql
+    assert "LIMIT 1 BY reporter_id" in sql and "received_at DESC" in sql
+    assert "FROM sigmondb.station_status" in sql
+    assert sql.startswith("/* agg:station_status_latest */")
+
+
+def test_status_latest_query_names_only_the_public_columns():
+    cols, sql = publish.PAGE_AGG_QUERIES["station_status_latest"]
+    assert not re.search(r"blocks_json|timing_json|uploads_json|sender|host_key", sql)
+    assert {c for c, _t in publish.SCHEMAS["station_status_latest"]} == set(
+        publish.build_station_status_latest({"agg:station_status_latest": [
+            dict(zip(cols, ("A/B", "A/B", datetime(2026, 12, 23, 12), datetime(2026, 12, 23, 12, 1),
+                            300, "OK", "", "{}", "{}", "{}")))]}, BUILT)[0])
+
+
+def test_status_latest_one_row_per_station_newest_received_wins():
+    def r(rid, rec, verdict):
+        return dict(reporter_id=rid, station=rid, time=rec, received_at=rec, interval_sec=300,
+                    verdict=verdict, reason="", services_json="{}", devices_json="{}",
+                    clients_json="{}")
+    t = datetime(2026, 12, 23, 12)
+    rows = publish.build_station_status_latest({"agg:station_status_latest": [
+        r("AC0G/B4", t, "OK"), r("AC0G/B4", t.replace(minute=5), "INVALID"), r("", t, "OK")]}, BUILT)
+    assert [(x["reporter_id"], x["verdict"]) for x in rows] == [("AC0G/B4", "INVALID")]
+    assert rows[0]["received_at_utc"] == t.replace(minute=5, tzinfo=timezone.utc).timestamp()
+
+
+def test_status_latest_is_built_only_when_its_aggregate_was_read():
+    assert "station_status_latest" in publish.TABLES
+    base = {"solution": [], "transmitter": [], "receiver": [], "waveform": []}
+    assert "station_status_latest" not in publish.build_all(base, BUILT, out=lambda s: None)
+    t = publish.build_all(dict(base, **{"agg:station_status_latest": []}), BUILT,
+                          out=lambda s: None)
+    assert t["station_status_latest"] == []

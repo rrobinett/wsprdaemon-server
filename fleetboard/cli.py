@@ -242,7 +242,7 @@ def cmd_run(a):
         key = alias.load_key()
         fleet = hierarchy.assemble(stations, acts_raw.hosts, read_info(client))
         v3 = board_v3.build_v3(fleet, tables["fleet_board"], live, now, built_at, latest,
-                               alias_key=key)
+                               alias_key=key, status=acts_raw.status)
         # The private snapshot keeps the raw station key, not its public alias:
         # a station's history must not change name when the alias key does.
         raw = {board_v3._public_name(k, key): k for k in fleet.stations}

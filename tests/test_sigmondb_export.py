@@ -686,9 +686,9 @@ NEW = ("iono_model_hourly", "iono_driver", "iono_cell_hourly", "iono_source_hour
 
 
 def test_every_public_table_publish_knows_goes_out_and_nothing_else():
-    assert set(export.EXPORT_TABLES) == set(publish.SCHEMAS) - {"iri_indices"} \
+    assert set(export.EXPORT_TABLES) == set(publish.SCHEMAS) - {"iri_indices", "station_status_latest"} \
         == WD30_PUBLIC_2026_12_02
-    assert "iri_indices" in publish.TABLES and export.NOT_EXPORTED == ("iri_indices",)
+    assert "iri_indices" in publish.TABLES and export.NOT_EXPORTED == ("iri_indices", "station_status_latest")
     assert len(export.EXPORT_TABLES) == len(set(export.EXPORT_TABLES))
     assert set(NEW) == set(export.JOB_TABLES) <= set(export.HISTORY_TABLES)
     assert not set(NEW) & set(publish.ALL_TABLES)

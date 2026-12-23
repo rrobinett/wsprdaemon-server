@@ -17,7 +17,7 @@ from fleetboard.board import _unix  # noqa: E402
 from fleetboard.board_v3 import SCHEMAS_V3, build_v3 as _build_v3  # noqa: E402
 from fleetboard.hierarchy import assemble  # noqa: E402
 from fleetboard.info import Info  # noqa: E402
-from fleetboard.sources import HostReport, ReceiverRef  # noqa: E402
+from fleetboard.sources import HostReport, ReceiverRef, StatusRow  # noqa: E402
 from fleetboard.stations import Station  # noqa: E402
 
 NOW = datetime(2026, 12, 3, 12, 0)
@@ -168,6 +168,7 @@ RULES = {
     "worst": r"off|warn|ok|grey", "verdict": r"off|warn|ok|grey", "attached": _PLAIN, "kind": r"receiver|reporter",
     "level": r"fleet|station|receiver", "state": r"open|acknowledged", "check": r"[a-z_]+",
     "capacity": None, "archive": None,
+    "status_verdict": r"[A-Z_]{0,16}", "status_reason": r"[A-Za-z0-9 ,:;()_+-]{0,120}",
 }
 JSON_COLS = ("numbers", "sources", "spots_vs_usual", "actions")
 # The station's own report, published in public shape only (NULL for a schema-1 report).
@@ -454,3 +455,30 @@ def test_lagging_compares_abbreviated_shas_by_prefix():
                     "hf-timestd": {"sha": "1234567", "want": "1234567890abcdef"},
                     "short": {"sha": "12ab", "want": "12abcdef"}}
     assert json.loads(_lagging(R())) == ["ka9q-radio", "short"]
+
+
+def test_fleet_station_carries_status():
+    status = {"AC0G-B2": StatusRow("INVALID", "doctor: 2 findings", NOW - timedelta(seconds=90))}
+    t = build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, "v3.95.6", status=status)
+    r = row(t["fleet_station"], station="AC0G-B2")
+    assert (r["status_verdict"], r["status_reason"], r["status_age_s"]) == (
+        "INVALID", "doctor: 2 findings", 90)
+    cols = dict(SCHEMAS_V3["fleet_station"])
+    assert cols["status_verdict"] == "String" and cols["status_reason"] == "String"
+    assert cols["status_age_s"] == "Nullable(UInt32)"
+
+
+def test_station_without_status_reads_empty_and_null_age():
+    t = build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, "v3.95.6")
+    r = row(t["fleet_station"], station="AC0G-ND")
+    assert (r["status_verdict"], r["status_reason"], r["status_age_s"]) == ("", "", None)
+
+
+def test_status_attaches_by_station_key_and_the_reason_is_shape_checked():
+    # keyed as the fleet keys it, whatever the case; a reason that is not plain text stays out
+    status = {"AC0G-ND": StatusRow("OK", "see /etc/secret on 10.1.2.3", NOW - timedelta(seconds=5)),
+              "NOBODY": StatusRow("OK", "", NOW)}
+    t = build_v3(FLEET, BOARD_ROWS, [], NOW, BUILT, "v3.95.6", status=status)
+    nd = row(t["fleet_station"], station="AC0G-ND")
+    assert (nd["status_verdict"], nd["status_reason"], nd["status_age_s"]) == ("OK", "", 5)
+    assert "10.1.2.3" not in json.dumps(t)
