@@ -126,6 +126,10 @@ SUFFIXES = [
     # page showed a phantom "DASI-006.W3USR_06-vm-contest" machine whose ssh
     # link was refused (rob, 2026-11-08).
     ('-vm-contest', 'web', 'http', 'shareable', 'Contest'),
+    # rob, 2026-12-24: KFS-MAIN's Kiwi ADC-overload dashboard (VM :8090,
+    # 51800+rac).  Without this suffix it showed as a phantom
+    # "KFS-MAIN-vm-kiwiov" station row; now it is a link in KFS-MAIN's row.
+    ('-vm-kiwiov', 'web', 'http', 'shareable', 'Kiwi overload'),
     # rob, 2026-11-24: the WSPR/FST4W carrier browser (wspr-recorder's
     # wspr-carrier-browser, VM :8089), off by default, so few stations carry
     # it.  Band 41800+rac, beside GRAPE's 40800.
@@ -160,6 +164,7 @@ COLUMNS = [
     # the Proxmox host.  Like every web cell it is probed, so it reads
     # "open" only when the page actually answers.
     ('VM Contest',      ['Contest'],                 'web'),
+    ('VM Kiwi overload', ['Kiwi overload'],          'web'),  # rob 2026-12-24: only KFS-MAIN has it
     # --- the Proxmox host underneath it ---
     ('Proxmox UI',      ['Proxmox UI'],              'web'),
     ('Proxmox box SSH', ['host SSH'],                'ssh'),
