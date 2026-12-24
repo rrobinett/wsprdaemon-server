@@ -1,9 +1,10 @@
-# The fleet mirror of the IGS ionosphere maps and CAS satellite biases (sigmondb ionex-fetch, sigmondb-ionex-fetch.timer).
+# The fleet mirror of the IGS and CODE ionosphere maps and CAS satellite biases (sigmondb ionex-fetch, sigmondb-ionex-fetch.timer).
 # Paste inside the wd30.wsprdaemon.org server {} block of /etc/nginx/sites-enabled/wsprdaemon.conf,
 # beside `location /sigmondb/daily/`.  Then: sudo nginx -t && sudo systemctl reload nginx.
 # hf-timestd stations read it with IONEX_MIRROR_URL=https://wd30.wsprdaemon.org/gnss-products/ in
 # /etc/hf-timestd/environment; hamsci-physics stations with GNSS_BIAS_MIRROR_URL (same URL).
-# Both are IGS products, free to redistribute.
+# The maps include the CODE rapid map (COD0OPSRAP) and the CODE forecasts for today and tomorrow
+# (COD0OPSP0D, COD0OPSP1D), fetched every 3 h.  All files are IGS or CODE products, free to redistribute.
 location /gnss-products/ {
     alias /srv/wd_data/gnss-products/;
     autoindex on;

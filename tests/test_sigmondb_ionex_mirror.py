@@ -1,5 +1,5 @@
-"""sigmondb ionex-fetch: wd30 keeps one copy of the IGS global ionosphere maps and the CAS
-satellite code biases for the fleet.
+"""sigmondb ionex-fetch: wd30 keeps one copy of the global ionosphere maps (IGS, CODE and CODE
+forecasts) and the CAS satellite code biases for the fleet.
 
 Each file covers the globe (or the constellation) for one day, so one Earthdata login on wd30
 serves every station; nginx serves the directory flat at /gnss-products/.  hf-timestd stations
@@ -8,7 +8,7 @@ No network here: a fake `get` stands for CDDIS."""
 import gzip
 import os
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -135,3 +135,112 @@ def test_old_bias_files_are_pruned(tmp_path):
     ionex_mirror.update(str(tmp_path), get=FakeCDDIS({}), today=TODAY, days=1, keep_days=60,
                         out=lambda s: None)
     assert os.listdir(tmp_path) == [bias(new)]
+
+
+# --- CODE hourly maps and forecasts -------------------------------------------------------------
+
+GZ_OLD = gzip.compress(b"old forecast\n")
+GZ_NEW = gzip.compress(b"new forecast\n")
+
+
+class AnswerAll:
+    """Answers every URL with a gzip body and records the URLs."""
+
+    def __init__(self, body=GZ):
+        self.body, self.urls = body, []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        return 200, self.body
+
+
+def test_cod_names():
+    d = date(2026, 12, 23)
+    assert ionex_mirror.gim_filename(d, "P0D") == "COD0OPSP0D_20263570000_01D_01H_GIM.INX.gz"
+    assert ionex_mirror.gim_filename(d, "P1D") == "COD0OPSP1D_20263570000_01D_01H_GIM.INX.gz"
+    assert ionex_mirror.gim_filename(d, "CODRAP") == "COD0OPSRAP_20263570000_01D_01H_GIM.INX.gz"
+    assert ionex_mirror.gim_filename(d, "RAP") == "IGS0OPSRAP_20263570000_01D_02H_GIM.INX.gz"
+    assert ionex_mirror.gim_filename(d, "FIN") == "IGS0OPSFIN_20263570000_01D_02H_GIM.INX.gz"
+    assert ionex_mirror.filename(d, "RAP") == ionex_mirror.gim_filename(d, "RAP")
+
+
+def test_forecasts_fetched_for_today_and_tomorrow(tmp_path):
+    fake = AnswerAll()
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=2, out=lambda s: None)
+    assert any("/2026/357/COD0OPSP0D_2026357" in u for u in fake.urls)
+    assert any("/2026/358/COD0OPSP1D_2026358" in u for u in fake.urls)
+
+
+def test_current_forecasts_refetched_every_run(tmp_path):
+    fake = AnswerAll()
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=1, out=lambda s: None)
+    fake.urls.clear()
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=1, out=lambda s: None)
+    assert sorted(u.rsplit("/", 1)[1][:10] for u in fake.urls) == ["COD0OPSP0D", "COD0OPSP1D"]
+
+
+def test_past_forecast_not_refetched(tmp_path):
+    (tmp_path / "COD0OPSP0D_20263560000_01D_01H_GIM.INX.gz").write_bytes(GZ)
+    fake = AnswerAll()
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=1, out=lambda s: None)
+    assert not any("COD0OPSP0D_2026356" in u or "COD0OPSP1D_2026356" in u for u in fake.urls)
+
+
+def test_past_days_fetch_code_rapid(tmp_path):
+    fake = AnswerAll()
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=1, out=lambda s: None)
+    assert (tmp_path / "COD0OPSRAP_20263560000_01D_01H_GIM.INX.gz").exists()
+
+
+def test_forecast_404_is_not_a_failure(tmp_path):
+    rc = ionex_mirror.update(str(tmp_path), get=FakeCDDIS({}), today=TODAY, days=1,
+                             out=lambda s: None)
+    assert rc == 0
+
+
+def test_prune_covers_cod_names(tmp_path):
+    old = tmp_path / "COD0OPSP1D_20260010000_01D_01H_GIM.INX.gz"
+    old.write_bytes(GZ)
+    ionex_mirror.update(str(tmp_path), get=AnswerAll(), today=TODAY, days=1, keep_days=60,
+                        out=lambda s: None)
+    assert not old.exists()
+
+
+def test_refreshed_forecast_replaced_atomically(tmp_path):
+    p = tmp_path / "COD0OPSP0D_20263570000_01D_01H_GIM.INX.gz"
+    p.write_bytes(GZ_OLD)
+    ionex_mirror.update(str(tmp_path), get=AnswerAll(GZ_NEW), today=TODAY, days=1,
+                        out=lambda s: None)
+    assert p.read_bytes() == GZ_NEW
+    assert not [n for n in os.listdir(tmp_path) if n.startswith(".incoming-")]
+
+
+def _p0d_late(tmp_path, hour, today=TODAY):
+    lines = []
+    ionex_mirror.update(str(tmp_path), get=FakeCDDIS({}), today=today, days=1,
+                        out=lines.append,
+                        now=datetime(2026, 12, 23, hour, 30, tzinfo=timezone.utc))
+    return [l for l in lines if "COD0OPSP0D" in l and "404" in l]
+
+
+def test_late_p0d_warns_after_ten_utc(tmp_path):
+    assert len(_p0d_late(tmp_path, 10)) == 1
+
+
+def test_missing_p0d_before_ten_utc_is_quiet(tmp_path):
+    assert _p0d_late(tmp_path, 9) == []
+
+
+def test_present_p0d_does_not_warn(tmp_path):
+    fake = AnswerAll()
+    lines = []
+    ionex_mirror.update(str(tmp_path), get=fake, today=TODAY, days=1, out=lines.append,
+                        now=datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc))
+    assert not [l for l in lines if "404" in l]
+
+
+def test_today_defaults_to_the_utc_date(tmp_path):
+    fake = FakeCDDIS({})
+    ionex_mirror.update(str(tmp_path), get=fake, days=1, out=lambda s: None,
+                        now=datetime(2026, 12, 23, 23, 30, tzinfo=timezone.utc))
+    assert any("/2026/357/COD0OPSP0D" in u for u in fake.asked)
