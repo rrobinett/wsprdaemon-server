@@ -421,8 +421,11 @@ def pool_with_siblings(rows: List[SpotRow], siblings: List[SpotRow], *,
 
     `rows` is this pass's fetch; `siblings` is what `fetch_siblings` found
     for the same minutes outside it.  "Same spot" is the key forward_rows
-    itself uses: the reporter group (call, grid, version) plus
-    dedup_for_wsprnet's key.  Returns (rows to forward, dropped, late).
+    itself dedups on: the reporter identity (call, grid) plus
+    dedup_for_wsprnet's key.  Version is NOT part of it: receivers merged
+    under one call may run different software, and their reports of one
+    transmission are still one spot (see group_by_identity).
+    Returns (rows to forward, dropped, late).
 
     * A row whose spot an EARLIER pass already handled (a sibling with
       ingested_at <= since) is dropped.  It arrived too late to win, and
@@ -439,7 +442,7 @@ def pool_with_siblings(rows: List[SpotRow], siblings: List[SpotRow], *,
     def ident(row):
         call, grid = reporter_for(row, overrides)
         key = _dedup_key(row)
-        return None if key is None else (call, grid, wsprnet_version(row), key)
+        return None if key is None else (call, grid, key)
 
     done = set()
     late: Dict[Tuple, List[SpotRow]] = {}
@@ -617,13 +620,36 @@ def group_by_reporter(rows: List[SpotRow], overrides: Dict[str, Dict[str, str]]
     one POST misattributes the spots; two versions in one POST tells
     wsprnet the wrong software produced half of them.
 
-    In practice a site runs one version, so this splits nothing extra —
-    except across an upgrade, which is exactly when it matters.
+    ⛔ SPLIT ONLY AFTER DEDUP.  This buckets rows for POSTing; it must
+    never decide which rows are the same spot.  A merged site's receivers
+    can run different software (KPH, KFS: one host on SigMonD, another
+    still on wsprdaemon 4.0), and deduping inside these buckets posted
+    every spot they both heard twice under one call -- wsprnet keeps both,
+    because the version field differs.  forward_rows dedups per
+    group_by_identity first and buckets the survivors here.
     """
     out: Dict[Tuple[str, str, str], List[SpotRow]] = {}
     for row in rows:
         call, grid = reporter_for(row, overrides)
         out.setdefault((call, grid, wsprnet_version(row)), []).append(row)
+    return out
+
+
+def group_by_identity(rows: List[SpotRow], overrides: Dict[str, Dict[str, str]]
+                      ) -> Dict[Tuple[str, str], List[SpotRow]]:
+    """Rows bucketed by the (call, grid) they post under -- the DEDUP unit.
+
+    One wsprnet reporter is one identity, whatever software each of its
+    receivers runs.  2026-12-24: KPH1 declared SigMonD while KPH2 still
+    sent wsprdaemon 4.0; grouped by version, both merged into "KPH" and
+    each posted its own copy of every spot they shared (4,974 duplicates
+    in one day on wspr.rocks).  Before any receiver declared its software
+    every copy said WD_4.0 and wsprnet discarded the second as an exact
+    duplicate, which hid the defect.
+    """
+    out: Dict[Tuple[str, str], List[SpotRow]] = {}
+    for row in rows:
+        out.setdefault(reporter_for(row, overrides), []).append(row)
     return out
 
 
@@ -952,13 +978,23 @@ def forward_rows(rows: List[SpotRow], *, url: str, version: str = "",
     # first would let one site's spot delete 54 other sites' independent
     # reports of the same transmission.
     #
+    # ⛔ DEDUP PER IDENTITY, NOT PER VERSION.  Receivers merged under one
+    # call can run different software; deduping inside each version's
+    # group posted their shared spots once per version (see
+    # group_by_identity).  So: best SNR across the whole identity, THEN
+    # split the survivors by version, because version is a FORM field.
+    #
     # Each row stays paired with its line, so a cut at line k names row k:
     # the rows posted, not the rows fetched, are what wsprnet counted.
     prepared = []
-    for (call, grid, ver), group in group_by_reporter(rows, overrides).items():
-        pairs = [(r, ln) for r in dedup_for_wsprnet(group)
-                 for ln in (row_to_mept(r),) if ln]
-        if pairs:
+    for (call, grid), group in group_by_identity(rows, overrides).items():
+        winners = dedup_for_wsprnet(group)
+        by_ver: Dict[str, list] = {}
+        for r in winners:
+            ln = row_to_mept(r)
+            if ln:
+                by_ver.setdefault(wsprnet_version(r), []).append((r, ln))
+        for ver, pairs in by_ver.items():
             prepared.append((call, grid, ver, pairs))
 
     if on_wsprnet is not None and prepared:

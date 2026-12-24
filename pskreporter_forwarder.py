@@ -563,6 +563,43 @@ def flush_on_stop(cache: Dict[Tuple[str, str], object], *,
     return queued - unsent, unsent
 
 
+def software_for_identity(call: str,
+                          overrides: Optional[Dict[str, Dict[str, str]]],
+                          software: Optional[Dict[str, str]]) -> Optional[str]:
+    """The ONE declared decodingSoftware a reporter identity reports as.
+
+    ⛔ ONE PER IDENTITY, NEVER ONE PER RECEIVER.  The software is part of
+    the PskReporter instance key (ftlib fixes it per instance), and ftlib
+    de-duplicates only inside an instance.  Receivers merged under one call
+    that declare different software -- KFS on 2026-12-24, some hosts on
+    SigMonD and one still on wsprdaemon 4.0 -- would each get an instance
+    and PSKReporter would get every shared spot once per instance.
+
+    Chosen from the declarations of EVERY receiver that resolves to `call`
+    (not from this pass's rows), so the choice holds from pass to pass and
+    the instance does not flip.  Mixed declarations pick the highest string,
+    which is deterministic; mixed releases inside one site are a transient
+    of an upgrade.  None means no receiver of `call` declared any, and the
+    instance keeps its classic (call, grid) key.
+    """
+    if not software:
+        return None
+    cands = set()
+    for rx, sw in software.items():
+        if not sw:
+            continue
+        decl = (overrides or {}).get(rx)
+        if decl and decl.get("call"):
+            rx_call = decl["call"]
+        elif _merge_base_enabled():
+            rx_call = rx.split("/", 1)[0]
+        else:
+            rx_call = rx
+        if rx_call == call:
+            cands.add(sw)
+    return max(cands) if cands else None
+
+
 def forward_rows(
     rows: Sequence[PskRow],
     *,
@@ -574,14 +611,17 @@ def forward_rows(
     """Enqueue rows into PskReporter (ftlib).  Returns count enqueued.
 
     ``software`` maps a row's own rx_sign to its station's declared
-    decodingSoftware (load_declared_software); a row absent from it is
-    reported as forward_software(), as before.
+    decodingSoftware (load_declared_software).  Each reporter identity
+    reports ONE of them (software_for_identity), so merged receivers share
+    one instance and one dedup pool; an identity none of whose receivers
+    declared reports forward_software(), as before.
 
     Skips rows with an unrecognized mode and rows missing the spot
     timestamp.  Doesn't block on actual delivery — the library has
     its own background timer that fans out to UDP.
     """
     enq = 0
+    sw_by_call: Dict[str, Optional[str]] = {}
     for row in rows:
         mode_up = _MODE_MAP.get(row.mode)
         if mode_up is None:
@@ -589,9 +629,12 @@ def forward_rows(
             continue
         try:
             call, grid = reporter_for(row, overrides)
+            if call not in sw_by_call:
+                sw_by_call[call] = software_for_identity(
+                    call, overrides, software)
             inst = _pskreporter_for_station(
                 psk_cache, rx_sign=call, rx_loc=grid, dummy=dummy,
-                software=(software or {}).get(row.rx_sign),
+                software=sw_by_call[call],
             )
             inst.spot(
                 callsign=row.tx_call,
