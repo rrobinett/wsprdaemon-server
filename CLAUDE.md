@@ -358,6 +358,13 @@ Four properties carry the weight, and each would be a real incident:
   lines are **byte-identical**; once the server posts on a station's behalf
   there are two implementations of one wire format, and a drift between them
   is invisible because wsprnet accepts both.
+- **⛔ Dedup per reporter identity (call, grid), never per version.**  Receivers
+  merged under one call can run different software.  Deduping inside each
+  version's group posted KPH's and KFS's shared spots twice on 2026-12-24
+  (SigMonD hosts beside wsprdaemon 4.0 hosts); wsprnet kept both because the
+  version field differed.  Survivors are split by version only for the POSTs.
+  The PSKReporter forwarder likewise gives each identity one software string
+  (`software_for_identity`), so merged receivers share one ftlib dedup pool.
 - **⛔ No leader information means NOT leader.**  Losing the elector is
   exactly when three servers must not each decide they are in charge —
   wsprnet would get every spot three times from three addresses.

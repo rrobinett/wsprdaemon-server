@@ -1456,7 +1456,7 @@ def _kfs(rx, snr, ingested, **kw):
 
 def _posted_snrs(rows, overrides=KFS):
     out = []
-    for _g, grp in wf.group_by_reporter(rows, overrides).items():
+    for _g, grp in wf.group_by_identity(rows, overrides).items():
         out += [r.snr for r in wf.dedup_for_wsprnet(grp)]
     return out
 
@@ -1530,15 +1530,73 @@ def test_ANOTHER_SITES_report_never_joins_or_silences_ours():
     assert (out, dropped, late) == ([ours], 0, 0)
 
 
-def test_two_VERSIONS_are_not_siblings():
-    """forward_rows posts them in separate transactions, so pooling them
-    would compare reports that are never deduped against each other."""
+def test_two_VERSIONS_of_one_reporter_ARE_siblings():
+    """One merged call, two softwares (KFS/OMNI on wsprdaemon 4.0, KFS/NW
+    on SigMonD): still one spot.  Keeping them apart here is half of the
+    2026-12-24 KPH/KFS double-posting."""
     omni = _kfs("KFS/OMNI", -20.0, SINCE + timedelta(seconds=30))
     nw = wf.replace(_kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=95)),
-                    version="3.9")
+                    version="SigMonD_3.99")
     out, _d, late = wf.pool_with_siblings([omni], [nw], since=SINCE,
                                           overrides=KFS)
-    assert out == [omni] and late == 0
+    assert late == 1
+    assert _posted_snrs(out) == [-8.0]
+
+
+def test_an_earlier_pass_under_ANOTHER_VERSION_still_handled_the_spot():
+    earlier = _kfs("KFS/OMNI", -20.0, SINCE - timedelta(seconds=30))
+    nw = wf.replace(_kfs("KFS/NW", -8.0, SINCE + timedelta(seconds=30)),
+                    version="SigMonD_3.99")
+    out, dropped, _l = wf.pool_with_siblings([nw], [earlier], since=SINCE,
+                                             overrides=KFS)
+    assert (out, dropped) == ([], 1)
+
+
+# ---------- 2026-12-24: merged receivers on different software ----------
+#
+# KPH1/KPH3 hosts declared SigMonD; KPH2 still sent wsprdaemon 4.0.  All
+# merge into "KPH".  Grouped by version before dedup, each group posted
+# its own copy of every shared spot, and because the version FORM field
+# differed wsprnet kept both: 4,974 duplicates in one day.
+
+KPH = {"KPH1": {"call": "KPH", "grid": "CM87mc"},
+       "KPH2": {"call": "KPH", "grid": "CM87mc"}}
+
+
+def _kph(rx, snr, version, **kw):
+    return _row(rx_sign=rx, rx_loc="CM87mc", rx_id=rx, snr=snr,
+                version=version, **kw)
+
+
+def test_one_spot_heard_by_receivers_on_DIFFERENT_software_posts_ONCE():
+    calls = []
+    rows = [_kph("KPH1", -15.0, "SigMonD_3.99"), _kph("KPH2", -12.0, "4.0")]
+    posted, failed, _cut = wf.forward_rows(rows, url="http://x/", overrides=KPH,
+                                           opener=_ok_opener(calls))
+    assert (posted, failed) == (1, 0)
+    assert len(calls) == 1
+    # The best-SNR report wins, and goes out under ITS station's version.
+    assert _version_field(calls[0]) == b"WD_4.0"
+    assert b"-12" in calls[0].data
+
+
+def test_different_spots_under_one_call_still_post_by_version():
+    calls = []
+    rows = [_kph("KPH1", -15.0, "SigMonD_3.99", tx_sign="W2NAF"),
+            _kph("KPH2", -12.0, "4.0", tx_sign="K3LR")]
+    posted, failed, _cut = wf.forward_rows(rows, url="http://x/", overrides=KPH,
+                                           opener=_ok_opener(calls))
+    assert (posted, failed) == (2, 0)
+    assert {_version_field(c) for c in calls} == {b"SigMonD_3.99", b"WD_4.0"}
+
+
+def test_unmerged_sites_on_different_software_are_never_deduped():
+    calls = []
+    rows = [_row(rx_sign="AC0G", version="SigMonD_3.99"),
+            _row(rx_sign="N8UR", rx_loc="FN20", version="4.0")]
+    posted, _f, _c = wf.forward_rows(rows, url="http://x/", overrides={},
+                                     opener=_ok_opener(calls))
+    assert posted == 2
 
 
 def test_fetch_pending_bounds_by_UNTIL_only_when_given():

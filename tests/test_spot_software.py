@@ -283,3 +283,39 @@ def test_load_declared_software_failure_is_empty():
         def execute(self, sql, params=None):
             raise RuntimeError("no table")
     assert pf.load_declared_software(_Ch()) == {}
+
+
+# ---- 2026-12-24: one merged identity, receivers on different software ----
+
+KFS_DECL = {"KFS/OMNI": {"call": "KFS", "grid": "CM87tj"},
+            "KFS/NW": {"call": "KFS", "grid": "CM87tj"}}
+KFS_SW = {"KFS/NW": "SigMonD 3.99"}          # OMNI declares nothing (WD 4.0)
+
+
+def test_merged_receivers_on_different_software_share_ONE_instance(fake_ftlib):
+    """ftlib dedups only inside an instance.  Two instances for one call
+    sent PSKReporter every spot both receivers heard, twice."""
+    cache = {}
+    pf.forward_rows([_psk("KFS/OMNI", "CM87tj"), _psk("KFS/NW", "CM87tj")],
+                    psk_cache=cache, overrides=KFS_DECL, software=KFS_SW)
+    assert len(fake_ftlib.instances) == 1
+    [inst] = fake_ftlib.instances
+    assert (inst.callsign, inst.software) == ("KFS", "SigMonD 3.99")
+    assert len(inst.spots) == 2     # both reach ftlib's spotEquals pool
+
+
+def test_the_identitys_software_does_not_flip_between_passes(fake_ftlib):
+    """A pass holding only the undeclared receiver's rows must reuse the
+    same instance, or the pool splits across passes."""
+    cache = {}
+    pf.forward_rows([_psk("KFS/NW", "CM87tj")], psk_cache=cache,
+                    overrides=KFS_DECL, software=KFS_SW)
+    pf.forward_rows([_psk("KFS/OMNI", "CM87tj")], psk_cache=cache,
+                    overrides=KFS_DECL, software=KFS_SW)
+    assert len(fake_ftlib.instances) == 1
+
+
+def test_software_for_identity_never_borrows_another_sites_declaration():
+    assert pf.software_for_identity("KFS", KFS_DECL, KFS_SW) == "SigMonD 3.99"
+    assert pf.software_for_identity("AC0G/B4", KFS_DECL, KFS_SW) is None
+    assert pf.software_for_identity("KFS", KFS_DECL, {}) is None
