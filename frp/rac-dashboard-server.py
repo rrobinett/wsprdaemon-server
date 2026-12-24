@@ -463,6 +463,13 @@ def record(online, now):
     con.close()
 
 
+# Rows left off the main page although their station is still connected: the
+# tunnel and the history page (?h=NAME) keep working, so access is untouched.
+# rob, 2026-12-24: KFS-44NET-GW and KFS-Airspy are live legacy-RAC machines he
+# does not want listed.  Per-gateway, so dashboard.conf's hide_names overrides.
+HIDE_NAMES = set(CFG.get('hide_names', ['KFS-44NET-GW [legacy]', 'KFS-Airspy [legacy]']))
+
+
 def migrated_legacy(names, rac_for):
     """The ' [legacy]' rows that a non-legacy row supersedes: same base name,
     or same RAC number. A station upgraded from the open tier to the secure
@@ -750,7 +757,7 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
             return (not active, -ls, name.lower())
         return (name.lower(),)
     names = sorted(set(stat) | set(vis), key=sort_key, reverse=desc)
-    hidden = migrated_legacy(names, lambda n: row_facts(n)[0])
+    hidden = migrated_legacy(names, lambda n: row_facts(n)[0]) | HIDE_NAMES
     names = [n for n in names if n not in hidden]
 
     heading = ' Wsprsonde status' if only_sonde else ' Remote Access Channel (RAC)'
