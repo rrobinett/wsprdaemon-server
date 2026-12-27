@@ -845,6 +845,26 @@ systemctl enable --now ch-sync-peers.timer ch-sync-peers-daily.timer
 echo "  Enabled: ch-sync-peers.timer (every 15 min), ch-sync-peers-daily.timer (04:30 UTC)"
 
 # ============================================================================
+# Install ch-mirror-tables + timers (exact copies of small tables from one peer)
+# ============================================================================
+echo ""
+echo "Installing ch-mirror-tables and its timers..."
+chmod +x "$SCRIPT_DIR/ch-mirror-tables.sh"
+ln -sf "$SCRIPT_DIR/ch-mirror-tables.sh" /usr/local/sbin/ch-mirror-tables
+echo "  Symlink: /usr/local/sbin/ch-mirror-tables -> $SCRIPT_DIR/ch-mirror-tables.sh"
+install -m 644 "$SCRIPT_DIR/ch-mirror-tables.service"       /etc/systemd/system/ch-mirror-tables.service
+install -m 644 "$SCRIPT_DIR/ch-mirror-tables.timer"         /etc/systemd/system/ch-mirror-tables.timer
+install -m 644 "$SCRIPT_DIR/ch-mirror-tables-daily.service" /etc/systemd/system/ch-mirror-tables-daily.service
+install -m 644 "$SCRIPT_DIR/ch-mirror-tables-daily.timer"   /etc/systemd/system/ch-mirror-tables-daily.timer
+if [[ ! -f /etc/wsprdaemon/ch-mirror-tables.conf ]]; then
+    install -m 644 "$SCRIPT_DIR/ch-mirror-tables.conf.example" /etc/wsprdaemon/ch-mirror-tables.conf
+    echo "  Installed default /etc/wsprdaemon/ch-mirror-tables.conf (all settings commented out: mirrors nothing)"
+fi
+systemctl daemon-reload
+systemctl enable --now ch-mirror-tables.timer ch-mirror-tables-daily.timer
+echo "  Enabled: ch-mirror-tables.timer (every 15 min), ch-mirror-tables-daily.timer (05:20 UTC)"
+
+# ============================================================================
 # Create/update configuration files
 # ============================================================================
 

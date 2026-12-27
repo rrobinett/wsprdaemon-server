@@ -1,0 +1,10 @@
+[Unit]
+Description=Mirror the daily list of ClickHouse tables from a peer WD server
+
+[Timer]
+OnCalendar=*-*-* 05:20:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

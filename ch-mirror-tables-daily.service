@@ -1,0 +1,14 @@
+[Unit]
+Description=Mirror small ClickHouse tables from a peer WD server (daily list)
+After=clickhouse-server.service network-online.target
+Requires=clickhouse-server.service
+
+[Service]
+Type=oneshot
+User=wsprdaemon
+Group=wsprdaemon
+ExecStart=/usr/local/sbin/ch-mirror-tables --daily
+Nice=10
+TimeoutStartSec=1h
+StandardOutput=null
+StandardError=journal

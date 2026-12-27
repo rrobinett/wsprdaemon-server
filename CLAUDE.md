@@ -88,6 +88,15 @@ Each service reads a JSON config file (path passed as a CLI argument or defaulti
 
 `database-tools/` contains standalone scripts for ClickHouse migration, backup, sync, and schema inspection. Each has its own README.
 
+## Peer sync between WD servers (`ch-sync-peers.sh`, `ch-mirror-tables.sh`)
+
+Two timers keep ClickHouse tables in step between WD10, WD20 and WD30. Both read the admin login from `/etc/wsprdaemon/clickhouse.conf`, pull from peers with `remote()`, and run as `wsprdaemon`.
+
+- `ch-sync-peers` compares distinct rows per hour over a window (48 h every 15 min, 30 days daily) and copies only the rows this host lacks. It suits big, append-only, time-stamped tables. Its per-hour copy assumes the time column is named `time`; `TABLE_TIME_COL` only reaches the whole-chunk fast path.
+- `ch-mirror-tables` (2026-12-27) copies a peer's whole table into `<table>__mirror_new` with `optimize_on_insert = 0`. It checks that the row count equals the peer's, then swaps the copy in with `EXCHANGE TABLES`. On a failure or mismatch it leaves the current table alone. It suits small lookup and state tables whose old rows change. `TABLES` runs every 15 min, `DAILY_TABLES` once a day. It does nothing when both are empty, and it refuses to run if `PEER` names this host.
+
+Since 2026-12-27, WD10 and WD20 hold backup copies of WD30's `sigmondb` and `fleet` databases. The schemas come from WD30's `SHOW CREATE`, including the `heard` materialized view, so `heard_state` is rebuilt locally from `arrival` and appears in neither list. The 11 tables whose time column is named `time` are in ch-sync-peers with `TABLE_PEERS[...]="wd30"`. The other 14 small tables are in ch-mirror-tables. `reach_prediction_monthly` (63.6 M rows) is in `DAILY_TABLES`. Nothing on WD10 or WD20 writes to these databases. A new sigmondb table on WD30 must be created on the peers by hand before either tool will copy it, because both skip tables missing locally.
+
 ## Common Patterns
 
 - All three services loop indefinitely; they are controlled solely via systemd.

@@ -1,0 +1,18 @@
+# /etc/wsprdaemon/ch-mirror-tables.conf - settings for ch-mirror-tables (bash syntax)
+#
+# Exact copies of small tables from one peer, swapped in atomically. Leave TABLES and
+# DAILY_TABLES empty on the host that owns the data (WD30 for sigmondb/fleet): the script
+# does nothing then, and it refuses to run if PEER names this host.
+#
+#PEER="wd30"
+#
+# Every 15 min (ch-mirror-tables.timer). On WD10/WD20 since 2026-12-27:
+#TABLES="sigmondb.attribution sigmondb.solution sigmondb.transmitter sigmondb.waveform sigmondb.receiver sigmondb.set_aside sigmondb.chirp sigmondb.chirp_log sigmondb.chirp_reject_local fleet.alarm fleet.alarm_ack fleet.station_daily fleet.station_info fleet.station_map"
+#
+# Once a day (ch-mirror-tables-daily.timer), for tables too big to copy every 15 min:
+#DAILY_TABLES="sigmondb.reach_prediction_monthly"
+#
+# The time-stamped sigmondb tables (arrival, capture, hfdl_*, path, station_status,
+# station_drift, scout_dwell, sweep) go to ch-sync-peers instead, with
+# TABLE_PEERS[...]="wd30". sigmondb.heard_state is built locally by the sigmondb.heard
+# materialized view from arrival, so it is in neither list.

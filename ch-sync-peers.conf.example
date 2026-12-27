@@ -16,3 +16,12 @@
 # so every other host pulls it from WD10 alone (and WD10 itself never pulls it).
 #declare -A TABLE_PEERS
 #TABLE_PEERS[pskreporter.rx]="wd10"
+#
+# WD10/WD20 since 2026-12-27: also back up WD30's sigmondb. Add the time-stamped tables to
+# TABLES and pull them from WD30 directly (on WD20 that means PEERS="wd10 wd30", with the
+# original tables pinned to wd10 through TABLE_PEERS). Only tables whose time column is
+# named `time` work here: the per-hour copy hard-codes it. Small and lookup tables go to
+# ch-mirror-tables instead (see ch-mirror-tables.conf.example).
+#TABLE_PEERS[sigmondb.arrival]="wd30"        # likewise capture, hfdl_frame, hfdl_heard,
+#                                            # hfdl_squitter, hfdl_listen, path, station_status,
+#                                            # station_drift, scout_dwell, sweep
