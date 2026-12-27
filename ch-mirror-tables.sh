@@ -27,7 +27,7 @@
 # ch-sync-peers; the same admin account must exist on the peer.
 
 set -uo pipefail
-VERSION="1.0.2"
+VERSION="1.0.3"
 CH_CONF="/etc/wsprdaemon/clickhouse.conf"
 CONF="/etc/wsprdaemon/ch-mirror-tables.conf"
 LOG="/var/log/wsprdaemon/ch-mirror-tables.log"
@@ -59,8 +59,25 @@ if [[ -z "$TABLES" ]]; then exit 0; fi
 if [[ -z "$PEER" ]]; then log "ERROR: PEER is not set in $CONF"; exit 1; fi
 if [[ "${PEER,,}" == "$SELF" ]]; then log "ERROR: PEER=$PEER is this host; refusing to mirror a table onto itself"; exit 1; fi
 
-exec 9>"${LOCK_DIR}/ch-mirror-tables-$(echo "$TABLES" | md5sum | cut -c1-8).lock"
+# Open the lock read-only: flock needs no write access, so a lock file left by another user
+# (an older root-run version, or a manual run) still works.
+LOCK="${LOCK_DIR}/ch-mirror-tables-$(echo "$TABLES" | md5sum | cut -c1-8).lock"
+[[ -e "$LOCK" ]] || : > "$LOCK" 2>/dev/null
+if ! exec 9<"$LOCK"; then log "ERROR: cannot open lock file $LOCK"; exit 1; fi
 flock -n 9 || { log "another run with the same tables is active; exiting"; exit 0; }
+
+# Lowest acceptable staged count for a table with a row-delete TTL: ClickHouse drops rows that
+# have already expired while writing the copy, but the peer keeps them until its next merge.
+# Prints nothing if the table has no simple TTL.
+ttl_live_count() {
+    local t="$1" rem="$2" ef expr
+    ef=$(ch "SELECT engine_full FROM system.tables WHERE database='${t%%.*}' AND name='${t#*.}'")
+    [[ "$ef" =~ \ TTL\ (.+)$ ]] || return 0
+    expr="${BASH_REMATCH[1]%% SETTINGS *}"
+    local complex='(,| TO | WHERE | GROUP BY | RECOMPRESS )'
+    [[ "$expr" =~ $complex ]] && return 0
+    ch "SELECT countIf(NOT ((${expr}) <= now())) FROM ${rem}"
+}
 
 T0=$(date +%s); rc=0; n_ok=0
 for t in $TABLES; do
@@ -76,6 +93,10 @@ for t in $TABLES; do
         log "ERROR $t: copy from ${PEER} failed"; ch "DROP TABLE IF EXISTS ${stage} SYNC"; rc=1; continue
     fi
     pc=$(ch "SELECT count() FROM ${rem}"); sc=$(ch "SELECT count() FROM ${stage}")
+    if [[ -n "$pc" && -n "$sc" && "$pc" != "$sc" ]] && (( sc < pc )); then
+        live=$(ttl_live_count "$t" "$rem")
+        [[ -n "$live" ]] && (( sc >= live )) && pc="$sc"   # short only by TTL-expired rows
+    fi
     if [[ -z "$pc" || "$pc" != "$sc" ]]; then
         log "ERROR $t: ${PEER} has ${pc:-?} rows, staged ${sc:-?}; not swapped"; ch "DROP TABLE IF EXISTS ${stage} SYNC"; rc=1; continue
     fi
