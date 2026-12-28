@@ -15,7 +15,7 @@
 #   * ReplacingMergeTree tables on the peer: hash of the peer's ORDER BY key, i.e.
 #     exactly what ReplacingMergeTree dedups on.  Rows whose non-key columns differ
 #     between hosts (e.g. psk.spots.ingested_at) are the same row.
-#   * Other engines (pskreporter.rx on WD10 is a plain MergeTree): hash of the full
+#   * Other engines (pskreporter.rx on WD10 was a plain MergeTree until 2026-12-28): hash of the full
 #     row, so distinct rows with equal keys are all kept.
 #   * If any of the peer's key columns does not exist in the local table (WD30's
 #     pskreporter.rx key ends in a MATERIALIZED row_hash that WD10's table lacks),
