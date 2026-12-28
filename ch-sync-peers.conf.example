@@ -12,16 +12,35 @@
 # Ignore rows newer than this many minutes; they may still be arriving on either side.
 #CUTOFF_MINUTES=20
 #
-# Restrict a table to specific source peers. pskreporter.rx is only ingested on WD10,
-# so every other host pulls it from WD10 alone (and WD10 itself never pulls it).
+# Restrict a table to specific source peers. Any table not listed pulls from every PEER.
 #declare -A TABLE_PEERS
-#TABLE_PEERS[pskreporter.rx]="wd10"
 #
-# WD10/WD20 since 2026-12-27: also back up WD30's sigmondb. Add the time-stamped tables to
-# TABLES and pull them from WD30 directly (on WD20 that means PEERS="wd10 wd30", with the
-# original tables pinned to wd10 through TABLE_PEERS). Only tables whose time column is
-# named `time` work here: the per-hour copy hard-codes it. Small and lookup tables go to
-# ch-mirror-tables instead (see ch-mirror-tables.conf.example).
-#TABLE_PEERS[sigmondb.arrival]="wd30"        # likewise capture, hfdl_frame, hfdl_heard,
-#                                            # hfdl_squitter, hfdl_listen, path, station_status,
-#                                            # station_drift, scout_dwell, sweep
+# ── The WD layout since 2026-12-28: a full mesh ─────────────────────────────────────────
+# Every server ingests the gateway tars and scrapes wsprnet itself, so each one can hold a
+# row the others missed. Each server pulls those tables from BOTH peers, so such a row
+# reaches the other two in one hop, whichever server is down. Copies are idempotent
+# (identity hash + ReplacingMergeTree), so overlapping pulls cost queries, not duplicates.
+# Exceptions, pinned with TABLE_PEERS:
+#   * pskreporter.rx: WD30 runs the only pskhouse-loader (PSKReporter allows one connection
+#     per token). WD10 pulls it from wd30, WD20 from wd10, WD30 never lists it.
+#   * Tables only WD30 computes (sigmondb.path here; the small ones are in
+#     ch-mirror-tables) come from wd30 alone, and WD30 does not list them.
+# The 10 sigmond tables that arrive in the tars' chirp/ subdir (arrival, capture,
+# hfdl_frame, hfdl_heard, hfdl_listen, hfdl_squitter, scout_dwell, station_drift,
+# station_status, sweep) mesh like the spot tables: all three ingest them since 2026-12-27.
+# Only tables whose time column is named `time` work here: the per-hour copy hard-codes it.
+#
+# WD10:
+#PEERS="wd30 wd20"
+#TABLES="wspr.rx wsprdaemon.spots wsprdaemon.noise psk.spots pskreporter.rx psk.reporter wsprdaemon.wsprnet_reporter sigmondb.arrival sigmondb.capture sigmondb.hfdl_frame sigmondb.hfdl_heard sigmondb.hfdl_squitter sigmondb.hfdl_listen sigmondb.path sigmondb.station_status sigmondb.station_drift sigmondb.scout_dwell sigmondb.sweep"
+#TABLE_PEERS[pskreporter.rx]="wd30"
+#TABLE_PEERS[sigmondb.path]="wd30"
+#
+# WD20: the same TABLES, with
+#PEERS="wd10 wd30"
+#TABLE_PEERS[pskreporter.rx]="wd10"
+#TABLE_PEERS[sigmondb.path]="wd30"
+#
+# WD30: no pskreporter.rx (it is the source) and no sigmondb.path (it computes it):
+#PEERS="wd10 wd20"
+#TABLES="wspr.rx wsprdaemon.spots wsprdaemon.noise psk.spots psk.reporter wsprdaemon.wsprnet_reporter sigmondb.arrival sigmondb.capture sigmondb.hfdl_frame sigmondb.hfdl_heard sigmondb.hfdl_listen sigmondb.hfdl_squitter sigmondb.scout_dwell sigmondb.station_drift sigmondb.station_status sigmondb.sweep"
