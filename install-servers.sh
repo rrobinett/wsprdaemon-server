@@ -734,6 +734,20 @@ chmod 644 /etc/systemd/system/wsprnet_scraper@.service
 chmod 644 /etc/systemd/system/wsprdaemon_server@.service
 echo "  Service files created"
 
+# Chirp ingestion: station tars carry sigmond detector data in a chirp/ peer
+# subdir, and the reflectors deliver every tar to every WD server.  A server
+# without this flag silently discards that part of each tar ("0 chirp" in every
+# flush), so its sigmondb arrival/capture/hfdl_*/station_* tables only fill by
+# ch-sync-peers from a server that does ingest.  Same file name as the hand-made
+# drop-ins on WD10/WD20/WD30, so re-running the installer changes nothing there.
+mkdir -p /etc/systemd/system/wsprdaemon_server@wsprdaemon.service.d
+cat > /etc/systemd/system/wsprdaemon_server@wsprdaemon.service.d/chirp.conf << 'CHIRPEOF'
+[Service]
+Environment=WSPRDAEMON_INGEST_CHIRP=1
+CHIRPEOF
+chmod 644 /etc/systemd/system/wsprdaemon_server@wsprdaemon.service.d/chirp.conf
+echo "  Chirp ingestion on: wsprdaemon_server@wsprdaemon.service.d/chirp.conf"
+
 # ============================================================================
 # Install ch-backup-all + weekly timer
 # ============================================================================

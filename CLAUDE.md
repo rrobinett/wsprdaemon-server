@@ -119,7 +119,9 @@ WSPRDAEMON_INGEST_PSK=1 wsprdaemon_server.py ...
 ```
 
 Chirp ingestion (`chirp/` into `sigmondb`) has the same gate:
-`WSPRDAEMON_INGEST_CHIRP=1` or `--ingest-chirp`.
+`WSPRDAEMON_INGEST_CHIRP=1` or `--ingest-chirp`.  `install-servers.sh` turns
+it on with the drop-in `wsprdaemon_server@wsprdaemon.service.d/chirp.conf`
+(on WD10, WD20 and WD30 since 2026-12-27).
 
 Expected tar layout (Phase 2): modes live as **peer subdirs** at the tar
 root, alongside the existing `wsprdaemon/` (or new `wspr/`) wspr tree:
@@ -174,7 +176,8 @@ and `sigmondb.capture` the same way.  The station scout adds two more files in
 the same directory, `sweep.jsonl` (one row per streak) and `scout_dwell.jsonl`
 (one row per dwell), which feed `sigmondb.sweep` and `sigmondb.scout_dwell`.
 The scout's rows carry no timing fields.  Their `time` places a dwell for
-bookkeeping only and never feeds an offset.  Off by default:
+bookkeeping only and never feeds an offset.  Off by default in the code;
+`install-servers.sh` turns it on (see above):
 
 ```bash
 sudo systemctl edit wsprdaemon_server@wsprdaemon   # Environment=WSPRDAEMON_INGEST_CHIRP=1
