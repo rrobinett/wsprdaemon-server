@@ -255,6 +255,11 @@ def fetch_pending(
     decided on that, never on what survived the skip (a pass that dropped
     one unsendable row looked short, and the loop slept instead of
     draining).
+
+    jt9's a7 decodes (message ends in " a7") are never sent: until a
+    station has HamSCI/psk-recorder#8, its a7 pass uses the wrong history
+    and reports stations that were not there.  Remove the filter when
+    stations send a7 decodes that can be trusted.
     """
     order = ("ORDER BY ingested_at DESC, mode, rx_sign, time, frequency "
              if desc else "ORDER BY ingested_at, mode, rx_sign, time, frequency ")
@@ -264,6 +269,7 @@ def fetch_pending(
         f"FROM {db}.{table} "
         f"WHERE forward_to_pskreporter = 1 "
         f"  AND ingested_at > %(since)s "
+        f"  AND NOT endsWith(message, ' a7') "
         + ("  AND ingested_at <= %(until)s " if until is not None else "")
         + order + "LIMIT %(lim)s"
     )

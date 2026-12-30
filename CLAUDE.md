@@ -246,6 +246,10 @@ Per-spot routing flag (set by psk-recorder Phase 2 PR 3):
 | `both`                       | 0     | skip (client posts direct) |
 | `direct`                     | n/a   | row never in psk.spots |
 
+Rows whose `message` ends in ` a7` are never posted, whatever the flag says;
+they stay in `psk.spots`.  jt9's a7 pass used the wrong history on every
+station before HamSCI/psk-recorder#8 (2026-12-30).
+
 ### Reporter identity (`psk.reporter`) — unique by default, merging is DECLARED
 
 rob's rule, 2026-10-27: *"each site should include what its callsign is —
