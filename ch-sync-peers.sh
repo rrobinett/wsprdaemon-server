@@ -28,6 +28,7 @@
 #
 # Usage:
 #   ch-sync-peers [--dry-run] [--lookback HOURS] [--since 'YYYY-MM-DD [HH:MM:SS]']
+#                 [--until 'YYYY-MM-DD [HH:MM:SS]']   (end of window; default now - CUTOFF_MINUTES)
 #                 [--tables db.t1,db.t2] [--peers host1,host2] [--verbose]
 #   ch-sync-peers --version | --help
 #
@@ -45,7 +46,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.6"
+VERSION="1.0.7"
 CONF="/etc/wsprdaemon/ch-sync-peers.conf"
 CH_CONF="/etc/wsprdaemon/clickhouse.conf"
 LOG="/var/log/wsprdaemon/ch-sync-peers.log"
@@ -105,6 +106,7 @@ TABLE_TIME_COL[wsprdaemon.wsprnet_reporter]="updated_at"
 DRY_RUN=0
 VERBOSE=0
 SINCE=""
+UNTIL=""
 OPT_TABLES=""
 OPT_PEERS=""
 
@@ -118,6 +120,7 @@ while (( $# > 0 )); do
         --verbose|-v) VERBOSE=1; shift ;;
         --lookback) LOOKBACK_HOURS="${2:?--lookback needs HOURS}"; shift 2 ;;
         --since)    SINCE="${2:?--since needs a date}"; shift 2 ;;
+        --until)    UNTIL="${2:?--until needs a date}"; shift 2 ;;
         --tables)   OPT_TABLES="${2:?--tables needs a list}"; shift 2 ;;
         --peers)    OPT_PEERS="${2:?--peers needs a list}"; shift 2 ;;
         --version)  echo "ch-sync-peers.sh v${VERSION}"; exit 0 ;;
@@ -157,7 +160,18 @@ vlog() { (( VERBOSE )) && log "$@"; return 0; }
 
 # One lock per distinct table set, so a long one-off history copy of a single
 # table does not block the regular timer runs for the other tables.
-LOCK_FILE="${LOCK_DIR}/ch-sync-peers-$(echo "$TABLES" | md5sum | cut -c1-8).lock"
+# A history copy whose --until ends before the regular runs' window (older than
+# LOOKBACK_HOURS) also keys the lock on its window, so copies of different past
+# months of the same table can run side by side.  Their windows must not overlap.
+lock_key="$TABLES"
+if [[ -n "$UNTIL" ]]; then
+    _until_epoch=$(date -u -d "$UNTIL" +%s 2>/dev/null) || _until_epoch=""
+    if [[ -n "$_until_epoch" ]] && (( _until_epoch < $(date -u +%s) - LOOKBACK_HOURS * 3600 - CUTOFF_MINUTES * 60 )); then
+        lock_key="$TABLES|$SINCE|$UNTIL"
+    fi
+    unset _until_epoch
+fi
+LOCK_FILE="${LOCK_DIR}/ch-sync-peers-$(echo "$lock_key" | md5sum | cut -c1-8).lock"
 exec 9>"$LOCK_FILE" || { echo "ERROR: cannot open $LOCK_FILE" >&2; exit 1; }
 if ! flock -n 9; then
     log "SKIP: another ch-sync-peers run holds $LOCK_FILE"
@@ -179,6 +193,11 @@ sql_str() { echo "${1//\'/\\\'}"; }   # escape a string for a SQL literal
 NOW_EPOCH=$(date -u +%s)
 CUTOFF_EPOCH=$(( NOW_EPOCH - CUTOFF_MINUTES * 60 ))
 CUTOFF_EPOCH=$(( CUTOFF_EPOCH - CUTOFF_EPOCH % 60 ))
+if [[ -n "$UNTIL" ]]; then
+    UNTIL_EPOCH=$(date -u -d "$UNTIL" +%s 2>/dev/null) || { echo "ERROR: cannot parse --until '$UNTIL'" >&2; exit 1; }
+    # Only ever earlier than the usual cutoff: rows still arriving stay out.
+    (( UNTIL_EPOCH < CUTOFF_EPOCH )) && CUTOFF_EPOCH=$UNTIL_EPOCH
+fi
 if [[ -n "$SINCE" ]]; then
     SINCE_EPOCH=$(date -u -d "$SINCE" +%s 2>/dev/null) || { echo "ERROR: cannot parse --since '$SINCE'" >&2; exit 1; }
 else

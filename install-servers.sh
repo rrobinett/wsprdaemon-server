@@ -878,6 +878,12 @@ systemctl daemon-reload
 systemctl enable --now ch-mirror-tables.timer ch-mirror-tables-daily.timer
 echo "  Enabled: ch-mirror-tables.timer (every 15 min), ch-mirror-tables-daily.timer (05:20 UTC)"
 
+# ---------------------------------------------------------------------------
+# Rotate the ch-* script logs in /var/log/wsprdaemon (weekly, or at 20 MB)
+# ---------------------------------------------------------------------------
+install -m 644 "$SCRIPT_DIR/wsprdaemon-ch-logs.logrotate" /etc/logrotate.d/wsprdaemon-ch-logs
+echo "  Installed: /etc/logrotate.d/wsprdaemon-ch-logs (ch-*.log weekly or 20 MB, 8 kept)"
+
 # ============================================================================
 # Create/update configuration files
 # ============================================================================

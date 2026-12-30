@@ -1,0 +1,18 @@
+# /etc/logrotate.d/wsprdaemon-ch-logs  (installed by install-servers.sh)
+#
+# Logs that the ClickHouse maintenance scripts append to: ch-sync-peers,
+# ch-mirror-tables, ch-backup-all (ch-backup-weekly.log), and any later
+# ch-*.log.  The scripts reopen the file on every line (tee -a / >>), but
+# copytruncate is used anyway so a long run that holds the file open keeps
+# writing to the live log.  wsprdaemon_server.log and wsprnet_scraper.log
+# rotate themselves in Python and are deliberately not listed here.
+/var/log/wsprdaemon/ch-*.log {
+    weekly
+    maxsize 20M
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
