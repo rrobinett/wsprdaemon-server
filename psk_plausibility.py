@@ -194,12 +194,14 @@ class Checker:
 
     def merge_history(self, rows: Iterable[tuple]) -> None:
         """Rows of (tx_call, grid, receivers, slots, first, last)."""
-        for call, grid, rxs, slots, _first, last in rows:
+        for call, grid, rxs, slots, first, last in rows:
             call = str(call).strip().upper()
             place = self.calls.setdefault(call, {}).setdefault(grid4(grid), Place())
             place.rxs.update(list(rxs)[:CAP])
             place.slots += int(slots)
             place.last = max(place.last, _epoch(last))
+            # So that one of these, uploaded again, is not a new hearing.
+            place.recent |= {_round(_epoch(first), 7.5), _round(_epoch(last), 7.5)}
             self._learn_field(call, grid4(grid), place)
         self.ready = True
 
@@ -227,10 +229,19 @@ class Checker:
             <= NEAR_COUNTRY_KM
 
     def _known(self, call: str) -> bool:
+        """Heard by two receivers, or in two slots, whatever the grid."""
         places = self.calls.get(call, {}).values()
-        rxs = set().union(*(p.rxs for p in places)) if places else set()
-        return len(rxs) >= 2 or len(set().union(*(p.recent for p in places))) >= 2 \
-            or any(p.slots >= 2 for p in places)
+        if len(set().union(*(p.rxs for p in places))) >= 2:
+            return True
+        # One slot read with two grids is one hearing.
+        twice = (sum(len(p.recent) for p in places)
+                 - len(set().union(*(p.recent for p in places))))
+        return sum(p.slots for p in places) - twice >= 2
+
+    def learn(self, rows: Iterable) -> None:
+        """Add late rows to the history without judging them."""
+        for r in rows:
+            self._learn(r)
 
     # ── the check ───────────────────────────────────────────────────────
 
@@ -442,7 +453,11 @@ def _slot(r) -> float:
     """Start of the transmission slot.  FT4 slots begin on half seconds and
     `time` holds whole ones, so round to the nearest slot."""
     n = JUDGED_MODES.get(r.mode, 15.0)
-    return round(_epoch(r.time) / n) * n
+    return _round(_epoch(r.time), n)
+
+
+def _round(t: float, n: float) -> float:
+    return round(t / n) * n
 
 
 def _plain(message: Optional[str]) -> str:

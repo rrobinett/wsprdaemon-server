@@ -286,6 +286,31 @@ class TestBeforeHistoryAndBounds(unittest.TestCase):
         c.observe([spot("CQ K1ABC FN42", "K1ABC", "FN42", at=3 * 86400)])
         self.assertNotIn("N8TCP", c.calls)
 
+    def history(self, slots=1, hours=20):
+        t = T0 - timedelta(hours=hours)
+        c = checker()
+        c.merge_history([("WB2XYZ", "FN30", ["K3LR/D"], slots, t, t)])
+        return c, t
+
+    def test_a_restart_does_not_make_a_heard_call_new(self):
+        c, _ = self.history()
+        c.observe([spot("W1AW WB2XYZ R-10", "WB2XYZ")])
+        self.assertEqual(c.waiting(), 0)
+
+    def test_a_spot_uploaded_again_after_a_restart_is_still_ONE_hearing(self):
+        c = checker()
+        c.merge_history([("46YL", "", ["K3LR/D"], 1, T0, T0)])
+        c.observe([spot("K1ABC 46YL R-10", "46YL")])
+        self.assertEqual(c.waiting(), 1)
+
+    def test_learning_without_judging(self):
+        c = checker()
+        now = c._now
+        c.learn([spot("W1AW WB2XYZ R-05", "WB2XYZ", at=-7200)])
+        self.assertEqual((c.waiting(), c._now), (0, now))
+        c.observe([spot("W1AW WB2XYZ R-10", "WB2XYZ")])
+        self.assertEqual(c.waiting(), 0)
+
     def test_stop_reports_what_still_waits(self):
         c = checker()
         c.observe([spot("46YL 13MSDH <...> RRR", "13MSDH")])

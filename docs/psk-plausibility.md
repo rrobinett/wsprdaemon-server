@@ -34,11 +34,13 @@ hearing.  If one comes, the outcome is `released`; if not, `withheld`.
 | `contradicted` | Was this grid heard once, while two or more receivers read the same transmission without it? |
 
 A second hearing means another receiver or another time slot.  A different grid
-does not confirm the first one.  History covers three days.
+does not confirm the first one.  History covers three days.  `grid_jump` trusts
+an old grid only when two receivers, or five time slots, have it.
 
-Two notes are `flagged` and never hold a spot: `two_places`, one callsign with
-two confirmed grids and no time to travel between them, and `grid_country` on
-a confirmed grid.  Remote stations and shared callsigns do this, so the spots
+Two notes are `flagged` and never hold a spot.  Both ask for two receivers and
+two time slots, so one receiver alone never raises them: `two_places`, one callsign with
+two such grids and no time to travel between them, and `grid_country` on
+such a grid.  Remote stations and shared callsigns do this, so the spots
 are real, but the transmitter's position is uncertain.
 
 A grid fits a country when it lies within 1,500 km of the country's centre, or
@@ -50,7 +52,7 @@ All 2,184,485 forwardable rows wd30 took in from 2026-12-29 22:30 to
 2026-12-30 00:30 UTC, after three days of history:
 
 - 521 FT8 and FT4 spots withheld as doubtful, plus 155 whose "callsign" was a
-  word or a number.  12 were questioned and then released.  17 flagged.
+  word or a number.  11 were questioned and then released.  17 flagged.
 - The 518 withheld as `first_hearing` hold 517 callsigns.  In PSKReporter's
   own feed, receivers outside our network reported 6 of them (3 by two or more
   receivers) in the 26 hours around the replay.  So about 1 in 86 withheld
@@ -65,8 +67,8 @@ at the grid alone.
 ## Limits
 
 - Two hours is a short test.  The report-only run should decide the numbers.
-- Backlog rows (`forward_cursor.py`) are posted unjudged: they arrive newest
-  first, and the check reads time forwards.
+- Backlog rows (`forward_cursor.py`) join the history but are not judged: they
+  arrive newest first, and the check reads time forwards.
 - MSK144 adds to the history and is not judged.
 - A receiver that repeats the same false decode confirms itself.
 - Evidence that arrives after a spot was judged cannot un-post it.
@@ -93,7 +95,8 @@ itself.  Then read:
 
 From the shared fault classes: a check must not share a term with what it checks
 (4), so confirmation needs another receiver or another slot; a consumer can look
-healthy while it produces nothing (7), so the log carries an hourly count;
+healthy while it produces nothing (7), so the log carries an hourly count, with
+any outcomes it could not write;
 memory fills (9), so history expires after three days and the table after 90;
 one-shot triggers (12), so the history load retries; and data passed over before
 delivery (14), so `psk.spots` is never touched.

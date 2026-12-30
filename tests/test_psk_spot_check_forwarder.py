@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,8 +29,8 @@ def row(msg, call, grid="", rx="K3LR/D", ago=200):
             14_076_600, -10, 0.1, msg)
 
 
-BAD = row("46YL 13MSDH <...> RRR", "13MSDH")
-GOOD = row("CQ HC1DAZ FI09", "HC1DAZ", "FI09")
+BAD = row("46YL 13MSDH <...> RRR", "13MSDH", ago=300)
+GOOD = row("CQ HC1DAZ FI09", "HC1DAZ", "FI09", ago=300)
 
 
 class Ch:
@@ -49,7 +51,8 @@ class Ch:
             return self.history
         if "ingested_at > %(since)s" in sql and "max(" not in sql:
             since = params["since"].replace(tzinfo=None)
-            return [r for r in self.rows if r[1] > since][:params["lim"]]
+            until = params.get("until", NOW + timedelta(days=1)).replace(tzinfo=None)
+            return [r for r in self.rows if since < r[1] <= until][:params["lim"]]
         return []
 
 
@@ -74,6 +77,7 @@ class TestSpotCheck(unittest.TestCase):
         self.assertEqual(ch.inserted, [])
         later = self.fetched(row("CQ HC1DAZ FI09", "HC1DAZ", "FI09", ago=60))
         sc.observe(later)
+        sc.close()
         self.assertEqual([(r["tx_call"], r["outcome"], r["reason"], r["mode_run"])
                           for r in ch.inserted],
                          [("13MSDH", "withheld", "first_hearing", "report")])
@@ -100,6 +104,37 @@ class TestSpotCheck(unittest.TestCase):
         sc.observe(self.fetched(BAD))
         self.assertEqual(sc.checker.waiting(), 1)
 
+    def judged(self, ch, **kw):
+        """A check that has just withheld one spot."""
+        sc = pf.SpotCheck(lambda: ch, hold_sec=0, **kw)
+        sc.start(until=NOW)
+        pump(sc)
+        sc.observe(self.fetched(BAD))
+        return sc
+
+    def test_a_database_that_hangs_does_not_hold_up_posting(self):
+        ch, gate = Ch(), threading.Event()
+        real = ch.execute
+        ch.execute = lambda sql, p=None: (
+            gate.wait(5) if sql.startswith("INSERT") else None, real(sql, p))[1]
+        t0 = time.monotonic()
+        sc = self.judged(ch, close_sec=0.05)
+        sc.close()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        gate.set()
+
+    def test_writing_resumes_when_the_database_returns(self):
+        ch = Ch(fail=("INSERT INTO",))
+        with self.assertLogs(pf.logger, "WARNING"):
+            sc = self.judged(ch, retry_sec=0.02)
+            time.sleep(0.1)
+            self.assertIn("1 not written", sc.summary())
+            ch.fail = ()
+            time.sleep(0.1)
+        self.assertEqual([r["tx_call"] for r in ch.inserted], ["13MSDH"])
+        self.assertNotIn("not written", sc.summary())
+        sc.close()
+
     def test_a_bug_in_the_check_turns_it_off_and_never_raises(self):
         sc = pf.SpotCheck(lambda: Ch())
         sc.start(until=NOW)
@@ -118,13 +153,14 @@ class TestSpotCheck(unittest.TestCase):
 
 
 class TestTheLoopPostsEverything(unittest.TestCase):
-    def run_once(self, check, **ch_kw):
+    def run_once(self, check, behind=300, catchup=0, **ch_kw):
         base._install_fake_pskreporter()
         ch = Ch([BAD, GOOD], **ch_kw)
         d = Path(tempfile.mkdtemp())
-        pf.write_watermark(d / "watermark", NOW - timedelta(seconds=300))
+        pf.write_watermark(d / "watermark", NOW - timedelta(seconds=behind))
         cfg = pf.ForwarderConfig(this_host="wd30", pin_leader="wd30",
-                                 watermark_path=d / "watermark", check=check)
+                                 watermark_path=d / "watermark", check=check,
+                                 catchup_after_sec=catchup)
         pf._STOP = False
         old = pf._interruptible_sleep
 
@@ -153,6 +189,26 @@ class TestTheLoopPostsEverything(unittest.TestCase):
         posted, _ = self.run_once("report", fail=("CREATE TABLE", "GROUP BY call, g",
                                                   "INSERT INTO psk.spot_check"))
         self.assertEqual(posted, ["13MSDH", "HC1DAZ"])
+
+    def test_history_reaches_over_a_gap_set_aside_for_catch_up(self):
+        seen = []
+        old = pf.SpotCheck.start
+        pf.SpotCheck.start = lambda sc, *, until: seen.append(until)
+        try:
+            self.run_once("report", behind=7200, catchup=600)
+        finally:
+            pf.SpotCheck.start = old
+        self.assertGreater(seen[0], NOW - timedelta(seconds=120))
+
+    def test_backlog_rows_are_learned(self):
+        seen = []
+        old = pf.SpotCheck.learn
+        pf.SpotCheck.learn = lambda sc, rows: seen.extend(r.tx_call for r in rows)
+        try:
+            self.run_once("report", behind=7200, catchup=600)
+        finally:
+            pf.SpotCheck.learn = old
+        self.assertEqual(sorted(seen), ["13MSDH", "HC1DAZ"])
 
 
 if __name__ == "__main__":
