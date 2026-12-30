@@ -315,6 +315,15 @@ half of `tests/test_psk_ingest.py` (22) — fakes for clickhouse-driver,
 ftlib PskReporter, and the leader URL fetch.  No ClickHouse or network
 required.  13 mutations across the two, all caught.
 
+### Plausibility check (`psk_plausibility.py`, 0.5.0) — REPORT ONLY
+
+`PSKREPORTER_FORWARDER_CHECK=report` judges each FT8/FT4 spot after posting
+it and records in `psk.spot_check` what would have been withheld, and why.
+Every spot is posted either way; there is no enforcing mode yet, and `off`
+is the default.  ⛔ No failure of the check may reach the posting loop.
+Rules, measurements and limits: `docs/psk-plausibility.md`.
+Tests: `tests/test_psk_plausibility.py`, `tests/test_psk_spot_check_forwarder.py`.
+
 ## The software a spot names (`CLIENT_SOFTWARE`)
 
 Ledger item spot-software-name-sigmond: a SigMonD station's spots reach
