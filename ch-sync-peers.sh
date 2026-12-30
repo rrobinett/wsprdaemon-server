@@ -45,7 +45,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.5"
+VERSION="1.0.6"
 CONF="/etc/wsprdaemon/ch-sync-peers.conf"
 CH_CONF="/etc/wsprdaemon/clickhouse.conf"
 LOG="/var/log/wsprdaemon/ch-sync-peers.log"
@@ -225,21 +225,25 @@ for table in $TABLES; do
         rm -f /tmp/ch-sync-peers.err.$$
         if [[ -z "$meta" ]]; then vlog "SKIP $table <- $peer: not present on peer"; continue; fi
         peer_engine="${meta%%$'\t'*}"; peer_key="${meta#*$'\t'}"
-        # Columns readable locally (MATERIALIZED included: SELECT can name them).
-        local_all_cols=" $(ch "SELECT arrayStringConcat(groupArray(name), ' ') FROM system.columns WHERE database = '$(sql_str "$db")' AND table = '$(sql_str "$tbl")'") " || { log "ERROR $table: cannot read local columns"; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
+        # Full-row identity: an explicit column list, not *, so both sides hash
+        # the same columns even when one table has extra ones.  Wrapped in
+        # tuple() because cityHash64(a, b, ...) is NULL when any argument is
+        # NULL: before 1.0.6 every row of a table with a NULL in a Nullable
+        # column hashed to NULL, uniqExact counted 0 on both sides, and the
+        # table was never copied (sigmondb.arrival, 2026-12-30).
+        full_ident="cityHash64(tuple(${cols}))"
         if [[ "$peer_engine" == Replacing* && -n "$peer_key" ]]; then
-            ident="cityHash64(${peer_key})"
-            for kc in ${peer_key//,/ }; do
-                if [[ ! "$kc" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "$local_all_cols" != *" $kc "* ]]; then
-                    vlog "$table <- $peer: peer key column '$kc' not usable locally; identity = full row"
-                    ident="cityHash64(${cols})"
-                    break
-                fi
-            done
+            # Use the peer's sorting key as written if it evaluates against the
+            # local table.  Asking ClickHouse instead of splitting on commas
+            # keeps keys with expressions, e.g. intDiv(delay_ns, 1000), usable.
+            if ch "SELECT cityHash64(${peer_key}) FROM ${table} LIMIT 0" >/dev/null 2>&1; then
+                ident="cityHash64(${peer_key})"
+            else
+                vlog "$table <- $peer: peer key '$peer_key' not usable locally; identity = full row"
+                ident="$full_ident"
+            fi
         else
-            # Explicit list, not *: the same columns on both sides even when one
-            # table has extra columns.
-            ident="cityHash64(${cols})"
+            ident="$full_ident"
         fi
         tcol="${TABLE_TIME_COL[$table]:-time}"
         where_win="${tcol} >= toDateTime(${CH_SINCE}) AND ${tcol} < toDateTime(${CH_UNTIL})"
