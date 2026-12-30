@@ -23,6 +23,9 @@
 #        # this host so the forwarder skips the gw1 elector URL fetch
 #        # entirely.  Drop once nginx-on-gw1 is in place.
 #        PSKREPORTER_FORWARDER_PIN_LEADER=wd30
+#        # Optional: judge each spot's plausibility and record in
+#        # psk.spot_check what would be withheld.  Posts everything.
+#        PSKREPORTER_FORWARDER_CHECK=report
 #   5. systemctl enable --now pskreporter-forwarder
 [Unit]
 Description=PSKReporter forwarder (wsprdaemon-server)

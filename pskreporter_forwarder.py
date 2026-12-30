@@ -59,7 +59,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger("pskreporter-forwarder")
 
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 # ── Constants / defaults ────────────────────────────────────────────────────
@@ -67,6 +67,7 @@ VERSION = "0.4.0"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forward_election as fe  # noqa: E402
 import forward_cursor as fc  # noqa: E402
+import psk_plausibility as pp  # noqa: E402
 
 SERVICE = "pskreporter"
 DEFAULT_WATERMARK_PATH = Path("/var/lib/wsprdaemon/pskreporter_forwarder/watermark")
@@ -230,6 +231,7 @@ class PskRow:
     frequency: int        # Hz (absolute)
     snr_db: Optional[int]
     dt: Optional[float]
+    message: str = ""
 
 
 def fetch_pending(
@@ -260,7 +262,7 @@ def fetch_pending(
              if desc else "ORDER BY ingested_at, mode, rx_sign, time, frequency ")
     sql = (
         f"SELECT time, ingested_at, mode, rx_sign, rx_loc, tx_call, "
-        f"grid, frequency, snr_db, dt "
+        f"grid, frequency, snr_db, dt, message "
         f"FROM {db}.{table} "
         f"WHERE forward_to_pskreporter = 1 "
         f"  AND ingested_at > %(since)s "
@@ -278,7 +280,7 @@ def fetch_pending(
         out.last_ingested = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
     for r in rows:
         (rtime, ringested, rmode, rxs, rxl, txc,
-         grid, freq, snr, dt) = r
+         grid, freq, snr, dt) = r[:10]
         if not rxs or not txc:
             continue
         # ch-driver returns naive datetimes assuming the column's TZ
@@ -295,6 +297,7 @@ def fetch_pending(
             frequency=int(freq or 0),
             snr_db=int(snr) if snr is not None else None,
             dt=float(dt) if dt is not None else None,
+            message=str(r[10] or "") if len(r) > 10 else "",
         ))
     return out
 
@@ -652,6 +655,213 @@ def forward_rows(
     return enq
 
 
+# ── Plausibility check (report only) ────────────────────────────────────────
+
+CHECK_MODES = ("off", "report")
+CHECK_TABLE = "psk.spot_check"
+CHECK_SUMMARY_SEC = 3600
+CHECK_RETRY_SEC = 300
+CHECK_CLOSE_SEC = 5        # wait for the last write; systemd allows 180 in all
+CHECK_MAX_UNWRITTEN = 50000
+_HERE = Path(__file__).resolve().parent
+
+
+def check_mode(raw: Optional[str]) -> str:
+    mode = (raw or "off").strip().lower()
+    if mode not in CHECK_MODES:
+        logger.warning("spot check: %r is not one of %s; leaving it off",
+                       raw, "/".join(CHECK_MODES))
+        return "off"
+    return mode
+
+
+class SpotCheck:
+    """Runs psk_plausibility beside the posting and records what it would
+    have withheld in psk.spot_check.
+
+    ⛔ It never decides what is posted, and no failure of its own may reach
+    the posting loop: every entry point catches, warns, and gives up.  All
+    its database work, the history read and the writes, runs on its own
+    threads and connections, so a hung database cannot hold up posting.
+    Spots seen before the history is in are learned from but not judged.
+    """
+
+    def __init__(self, ch_client_factory, *, hold_sec: int = pp.HOLD_SEC,
+                 history_sec: int = pp.HISTORY_SEC,
+                 retry_sec: float = CHECK_RETRY_SEC,
+                 close_sec: float = CHECK_CLOSE_SEC) -> None:
+        self._factory = ch_client_factory
+        self._retry_sec = retry_sec
+        self._closed = threading.Event()
+        self._hold_sec = hold_sec
+        self._history_sec = history_sec
+        self._history: Optional[list] = None
+        self._close_sec = close_sec
+        self._unwritten: List[dict] = []
+        self._lost = 0
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._writer: Optional[threading.Thread] = None
+        self._counts: Dict[Tuple[str, str], int] = {}
+        self._summary_at = time.monotonic() + CHECK_SUMMARY_SEC
+        self.checker: Optional[pp.Checker] = None
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self, *, until: datetime) -> None:
+        try:
+            self.checker = pp.Checker(
+                pp.Countries.load(_HERE / "data" / "cty.dat"),
+                hold_sec=self._hold_sec, history_sec=self._history_sec)
+            self.thread = threading.Thread(
+                target=self._load, args=(until,), name="spot-check-history",
+                daemon=True)
+            self.thread.start()
+            self._writer = threading.Thread(
+                target=self._write_loop, name="spot-check-writer", daemon=True)
+            self._writer.start()
+        except Exception:                           # noqa: BLE001
+            self._off("could not start")
+
+    def _load(self, until: datetime) -> None:
+        """Read the history, trying again until it works or we stop."""
+        warned = False
+        while not self._closed.is_set():
+            try:
+                self._history = self._read_history(until)
+                return
+            except Exception as exc:                # noqa: BLE001
+                (logger.debug if warned else logger.warning)(
+                    "spot check: history unreadable (%s); nothing is judged "
+                    "until it is; trying again every %d s", exc, self._retry_sec)
+                warned = True
+            self._closed.wait(self._retry_sec)
+
+    def _read_history(self, until: datetime) -> list:
+        ch = self._factory()
+        ddl = (_HERE / "schema" / "psk_spot_check.sql").read_text()
+        ch.execute("\n".join(ln for ln in ddl.splitlines()
+                             if not ln.lstrip().startswith("--")).strip().rstrip(";"))
+        t0 = time.monotonic()
+        rows = ch.execute(
+            "SELECT upper(tx_call) AS call, upper(substring(grid, 1, 4)) AS g, "
+            f"groupUniqArray({pp.CAP})(rx_sign), "
+            "uniq(toStartOfInterval(time, INTERVAL 5 SECOND)), "
+            "min(time), max(time) FROM psk.spots "
+            "WHERE time > %(low)s AND ingested_at <= %(until)s "
+            "AND forward_to_pskreporter = 1 AND tx_call != '' "
+            "GROUP BY call, g",
+            {"low": until - timedelta(seconds=self._history_sec),
+             "until": until})
+        logger.info("spot check: history of %d callsign/grid pairs read in "
+                    "%.1f s", len(rows), time.monotonic() - t0)
+        return rows
+
+    def observe(self, rows: Sequence[PskRow]) -> None:
+        """Judge rows that were just posted."""
+        if self.checker is None:
+            return
+        try:
+            if self._history is not None:
+                self.checker.merge_history(self._history)
+                self._history = None
+            self._record(self.checker.observe(rows))
+            if time.monotonic() >= self._summary_at:
+                self._summary_at = time.monotonic() + CHECK_SUMMARY_SEC
+                logger.info("spot check (report only): %s", self.summary())
+                self._counts = {}
+        except Exception:                           # noqa: BLE001
+            self._off("failed")
+
+    def learn(self, rows: Sequence[PskRow]) -> None:
+        """Backlog rows: history, not judged (they come newest first)."""
+        if self.checker is None:
+            return
+        try:
+            self.checker.learn(rows)
+        except Exception:                           # noqa: BLE001
+            self._off("failed")
+
+    def summary(self) -> str:
+        n = "; ".join(f"{o} {r} {k}" for (o, r), k in sorted(self._counts.items()))
+        return (f"{self.checker.judged} judged since start, "
+                f"{self.checker.waiting()} waiting; {n or 'nothing questioned'}"
+                + (f"; {len(self._unwritten)} not written yet"
+                   if self._unwritten else "")
+                + (f"; {self._lost} LOST, the table is missing them"
+                   if self._lost else ""))
+
+    def close(self) -> None:
+        """Record what still waits, then forget everything."""
+        checker, self.checker = self.checker, None
+        try:
+            if checker is not None:
+                self._record(checker.close())
+        except Exception as exc:                    # noqa: BLE001
+            logger.warning("spot check: close failed: %s", exc)
+        self._closed.set()
+        self._wake.set()
+        if self._writer is not None:
+            self._writer.join(self._close_sec)
+        if self._unwritten:
+            logger.warning("spot check: stopped with %d outcome(s) not written",
+                           len(self._unwritten))
+
+    def _record(self, outcomes: Sequence["pp.Outcome"]) -> None:
+        """Queue outcomes for the writer thread."""
+        if not outcomes:
+            return
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        rows = [{
+            "time": o.row.time, "checked_at": now, "mode": o.row.mode,
+            "rx_sign": o.row.rx_sign, "tx_call": o.row.tx_call,
+            "grid": o.row.grid, "frequency": o.row.frequency,
+            "snr_db": o.row.snr_db, "message": o.row.message,
+            "outcome": o.outcome, "reason": o.reason, "detail": o.detail,
+            "waited_s": o.waited_s, "mode_run": "report", "version": VERSION,
+        } for o in outcomes]
+        for o in outcomes:
+            k = (o.outcome, o.reason)
+            self._counts[k] = self._counts.get(k, 0) + 1
+        with self._lock:
+            room = max(0, CHECK_MAX_UNWRITTEN - len(self._unwritten))
+            self._unwritten += rows[:room]
+            self._lost += len(rows) - len(rows[:room])
+        self._wake.set()
+
+    def _write_loop(self) -> None:
+        """Write queued outcomes, keeping them until ClickHouse has them."""
+        ch, warned = None, False
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            while self._unwritten:
+                with self._lock:
+                    rows = list(self._unwritten)
+                try:
+                    if ch is None:
+                        ch = self._factory()
+                    ch.execute(f"INSERT INTO {CHECK_TABLE} "
+                               f"({', '.join(rows[0])}) VALUES", rows)
+                    with self._lock:
+                        del self._unwritten[:len(rows)]
+                    warned = False
+                except Exception as exc:            # noqa: BLE001
+                    ch = None
+                    (logger.debug if warned else logger.warning)(
+                        "spot check: %d outcome(s) not written yet (%s); "
+                        "trying again every %s s", len(rows), exc, self._retry_sec)
+                    warned = True
+                    if self._closed.wait(self._retry_sec):
+                        return
+            if self._closed.is_set():
+                return
+
+    def _off(self, what: str) -> None:
+        self.checker = None
+        logger.exception("spot check %s; it is off until the next start. "
+                         "Posting is not affected.", what)
+
+
 # ── Main loop ───────────────────────────────────────────────────────────────
 
 @dataclass
@@ -677,6 +887,7 @@ class ForwarderConfig:
     # object, DEFAULT_CATCHUP_AFTER_SEC from the command line.
     catchup_after_sec: int = 0
     backlog_batch: int = DEFAULT_BACKLOG_BATCH
+    check: str = "off"                # CHECK_MODES
 
 
 def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
@@ -709,6 +920,7 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
     # Until the first clean pass, "last good" is the start (see wsprnet's).
     last_ok: Optional[datetime] = datetime.now(timezone.utc)
     was_leader: Optional[bool] = None
+    spot_check: Optional[SpotCheck] = None
     if cfg.pin_leader is not None:
         logger.info(
             "leader: static pin to %r — gw1 elector URL fetch skipped",
@@ -751,6 +963,9 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
                     write_watermark(cfg.watermark_path, watermark)
                 if last_role != "leader":
                     backlog.clear()
+            if spot_check is not None:
+                spot_check.close()
+                spot_check = None
             role = ("dry-run" if cfg.dummy else "leader") if is_leader else "idle"
             if role != last_role:
                 fe.write_role(role_path, role, log=logger.warning)
@@ -791,6 +1006,11 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
             watermark = split
             write_watermark(cfg.watermark_path, watermark)
 
+        # After the split, so the history covers a gap just set aside.
+        if spot_check is None and cfg.check == "report":
+            spot_check = SpotCheck(ch_client_factory)
+            spot_check.start(until=watermark)
+
         def whole_group(t):
             return fetch_pending(ch, since=t - fc.ONE_SECOND,
                                  batch_size=10 ** 7, until=t)
@@ -818,8 +1038,11 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
         if new_wm is not None and new_wm > watermark:
             watermark = new_wm
             write_watermark(cfg.watermark_path, watermark)
+        # After posting, so a slow check can delay nothing already queued.
+        if spot_check is not None and rows:
+            spot_check.observe(rows)
         if backlog:
-            more = _backlog_step(ch, cfg, backlog)
+            more = _backlog_step(ch, cfg, backlog, spot_check)
             full = full or more
         # If we got a full batch, loop again immediately to drain.
         if full:
@@ -828,10 +1051,13 @@ def run_loop(cfg: ForwarderConfig, *, ch_client_factory=None) -> int:
     status.stop()
     logger.info("stop requested; exiting")
     flush_on_stop(cfg.psk_cache)
+    if spot_check is not None:
+        spot_check.close()
     return 0
 
 
-def _backlog_step(ch, cfg: ForwarderConfig, backlog: "fc.Backlog") -> bool:
+def _backlog_step(ch, cfg: ForwarderConfig, backlog: "fc.Backlog",
+                  spot_check: Optional[SpotCheck] = None) -> bool:
     """Send one batch of the newest backlog range, newest first.  True
     while more backlog remains."""
     r = backlog.ranges[0]
@@ -857,6 +1083,8 @@ def _backlog_step(ch, cfg: ForwarderConfig, backlog: "fc.Backlog") -> bool:
     overrides = load_declared_identities(ch)
     enq = forward_rows(rows, psk_cache=cfg.psk_cache, overrides=overrides,
                        dummy=cfg.dummy) if rows else 0
+    if spot_check is not None and rows:
+        spot_check.learn(rows)
     # Complete down through `bound`; next time start just below it.
     nxt = bound - fc.ONE_SECOND if full else None
     if nxt is None:
@@ -916,6 +1144,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="behind by more than this, send the gap newest "
                         "first after the live rows (0 = oldest first). "
                         "Env: PSKREPORTER_FORWARDER_CATCHUP_AFTER_SEC")
+    p.add_argument("--check",
+                   default=os.environ.get("PSKREPORTER_FORWARDER_CHECK"),
+                   help="off (default) or report: judge each spot's "
+                        "plausibility and record in psk.spot_check what would "
+                        "be withheld.  Every spot is posted either way. "
+                        "Env: PSKREPORTER_FORWARDER_CHECK")
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     p.add_argument("-v", "--verbose", action="count", default=0)
     args = p.parse_args(argv)
@@ -944,6 +1178,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         dummy=args.dummy,
         catchup_after_sec=max(0, args.catchup_after_sec),
         pin_leader=args.pin_leader,
+        check=check_mode(args.check),
     )
     try:
         return run_loop(cfg)
