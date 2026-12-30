@@ -164,6 +164,14 @@ class TestFetchPending(unittest.TestCase):
                                 batch_size=10)
         self.assertEqual(len(rows), 1)
 
+    def test_a7_decodes_are_never_fetched(self):
+        for kw in ({}, {"desc": True, "until": datetime(2026, 12, 30, tzinfo=UTC)}):
+            ch = _FakeCh([])
+            pf.fetch_pending(ch, since=datetime(2026, 12, 29, tzinfo=UTC),
+                             batch_size=10, **kw)
+            where, _, _ = ch.queries[0][0].partition("ORDER BY")
+            self.assertIn("AND NOT endsWith(message, ' a7')", where)
+
 
 # ── forward_rows / PskReporter enqueue ──────────────────────────────────────
 
