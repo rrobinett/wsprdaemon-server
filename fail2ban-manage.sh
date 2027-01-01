@@ -39,7 +39,7 @@ get_maxretry() {
         cat "$MAXRETRY_FILE"
     else
         # Try to read from config
-        grep -h "^maxretry" /etc/fail2ban/jail.d/permanent-ban-invalidusers.conf 2>/dev/null | head -1 | awk '{print $3}'
+        sed -n '/^\[sshd-root\]/,$p' /etc/fail2ban/jail.d/permanent-ban-invalidusers.conf 2>/dev/null | grep "^maxretry" | head -1 | awk '{print $3}'
     fi
 }
 
@@ -57,7 +57,7 @@ case "$1" in
         # Show maxretry setting
         maxretry=$(get_maxretry)
         if [ ! -z "$maxretry" ]; then
-            echo "Invalid user/root ban threshold: $maxretry failed attempts"
+            echo "Root ban threshold: $maxretry failed attempts"
         fi
         echo ""
         fail2ban-client status
@@ -248,13 +248,13 @@ case "$1" in
             echo "=== Max Retry Settings ==="
             current=$(get_maxretry)
             if [ ! -z "$current" ]; then
-                echo "Current setting for invalid users/root: $current failed attempts before ban"
+                echo "Current setting for root: $current failed attempts before ban"
             else
                 echo "No custom maxretry setting found"
             fi
             echo ""
             echo "Usage: $0 maxretry <number>"
-            echo "       Sets max failed attempts before ban for invalid users and root"
+            echo "       Sets max failed attempts before ban for root"
             echo ""
             echo "Example: $0 maxretry 3"
             exit 0
@@ -267,7 +267,7 @@ case "$1" in
         
         NEW_MAXRETRY="$2"
         
-        echo "Setting maxretry to $NEW_MAXRETRY for invalid users/root..."
+        echo "Setting maxretry to $NEW_MAXRETRY for root..."
         
         # Save to tracking file
         echo "$NEW_MAXRETRY" > "$MAXRETRY_FILE"
@@ -275,7 +275,7 @@ case "$1" in
         # Update jail config
         JAIL_CONF="/etc/fail2ban/jail.d/permanent-ban-invalidusers.conf"
         if [ -f "$JAIL_CONF" ]; then
-            sed -i "s/^maxretry = .*/maxretry = $NEW_MAXRETRY/" "$JAIL_CONF"
+            sed -i "/^\[sshd-root\]/,\$ s/^maxretry = .*/maxretry = $NEW_MAXRETRY/" "$JAIL_CONF"
             echo "  ✓ Updated $JAIL_CONF"
         else
             echo "  ⚠ Config file not found: $JAIL_CONF"
@@ -288,7 +288,7 @@ case "$1" in
         
         echo "✓ Max retry set to $NEW_MAXRETRY"
         echo ""
-        echo "Invalid users and root login attempts will be banned after $NEW_MAXRETRY failed attempts"
+        echo "Root login attempts will be banned after $NEW_MAXRETRY failed attempts"
         ;;
     
     investigate)
@@ -396,7 +396,7 @@ case "$1" in
         # Show maxretry setting
         maxretry=$(get_maxretry)
         if [ ! -z "$maxretry" ]; then
-            echo "  Invalid user/root threshold: $maxretry attempts"
+            echo "  Root threshold: $maxretry attempts"
         fi
         
         # Calculate totals
