@@ -169,7 +169,7 @@ def test_anything_but_one_plain_key_never_reaches_a_gateway(gw, monkeypatch, bad
         wds._provision_sftp_user_on_gw("gw", "KPH2", bad)
 
 
-@pytest.mark.parametrize("name", ["AB", "x" * 33, "12345", "___"])
+@pytest.mark.parametrize("name", ["AB", "x" * 33, "12345", "___", "-rf1"])
 def test_unusable_names_never_reach_a_gateway(gw, monkeypatch, name):
     sent = []
     monkeypatch.setattr(wds.subprocess, "run", lambda *a, **k: sent.append(a))
@@ -189,3 +189,20 @@ def test_ordinary_keys_pass(good):
 def test_a_key_is_one_line(brk):
     assert not wds._valid_ssh_pubkey(key() + brk + key(2))
     assert not wds._valid_ssh_pubkey(key() + brk)
+
+
+@pytest.mark.parametrize("reporter, account", [
+    ("K9TRV-5", "K9TRV-5"), ("AC0G/B1", "AC0G_B1"), ("W7WKR_2", "W7WKR_2"), ("KA7OEI-9/P", "KA7OEI-9_P"),
+])
+def test_the_account_is_the_name_the_station_logs_in_with(gw, reporter, account):
+    gw.upload(reporter, key())
+    assert gw.keys(account) == key() + "\n"
+
+
+def test_a_rac_account_with_the_same_key_becomes_an_upload_account(gw):
+    """K9TRV-4/-5: the RAC registrar made the account, outside sftponly and without uploads/."""
+    gw.account("K9TRV-5", key(comment="wd-rac-K9TRV-5") + "\n")
+    gw.upload("K9TRV-5", key(comment="wd-rac-K9TRV-5"))
+    assert gw.keys("K9TRV-5") == key(comment="wd-rac-K9TRV-5") + "\n"
+    assert "usermod -aG sftponly K9TRV-5" in gw.calls
+    assert (gw.tmp / "home/K9TRV-5/uploads").is_dir()
