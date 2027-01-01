@@ -29,7 +29,7 @@ import clickhouse_driver        # native TCP client — used for the hot insert 
 import logging
 
 # Version
-VERSION = "2.31.1"  # upload accounts: check the key; an upload never adds a second one
+VERSION = "2.31.2"  # upload accounts keep the - in a reporter id, as the station logs in
 
 # Default configuration
 DEFAULT_CONFIG = {
@@ -2354,12 +2354,16 @@ _SSH_KEY_TYPES = (
     'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com',
 )
 _SSH_COMMENT_RE = re.compile(r'[A-Za-z0-9 _.,:@+=/()#-]{0,100}')
-_SFTP_USERNAME_RE = re.compile(r'(?=.*[A-Za-z])[A-Za-z0-9_]{3,32}')
+_SFTP_USERNAME_RE = re.compile(r'(?=.*[A-Za-z])[A-Za-z0-9_][A-Za-z0-9_-]{2,31}')
 
 
 def _sftp_username(reporter_id: str) -> str:
-    """Derive Linux SFTP username from reporter ID: AC0G/B1 -> AC0G_B1."""
-    return re.sub(r'[^a-zA-Z0-9_]', '_', reporter_id)
+    """Derive Linux SFTP username from reporter ID: AC0G/B1 -> AC0G_B1, K9TRV-5 -> K9TRV-5.
+
+    It must be the name the station logs in with.  hs-uploader (WsprdaemonTarSftp._sftp_user)
+    changes only the '/', and the RAC registrar keeps the '-' too.
+    """
+    return re.sub(r'[^a-zA-Z0-9_-]', '_', reporter_id)
 
 
 def _valid_ssh_pubkey(line: str) -> bool:
