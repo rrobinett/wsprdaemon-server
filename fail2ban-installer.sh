@@ -13,11 +13,11 @@ NC='\033[0m' # No Color
 # Protected networks that should never be banned
 LOCAL_NETWORKS="10.0.0.0/8 172.30.31.0/24"
 
-# Default maxretry for invalid users/root (configurable)
+# Default maxretry for root (configurable)
 DEFAULT_MAXRETRY=3
 
 echo -e "${GREEN}=== Fail2ban Installer for WSPRDAEMON v2.1 ===${NC}"
-echo "This will set up fail2ban with permanent banning for invalid users and root attempts"
+echo "This will set up fail2ban with 1-hour bans for invalid users and permanent bans for root attempts"
 echo -e "${YELLOW}Protected networks (never banned): $LOCAL_NETWORKS${NC}"
 echo ""
 
@@ -28,14 +28,14 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # Get maxretry setting
-echo -e "${YELLOW}Enter max failed attempts before ban for invalid users/root (default: $DEFAULT_MAXRETRY):${NC}"
+echo -e "${YELLOW}Enter max failed root attempts before a permanent ban (default: $DEFAULT_MAXRETRY):${NC}"
 read -p "Max retries: " MAXRETRY_INPUT
 if [ -z "$MAXRETRY_INPUT" ]; then
     MAXRETRY_INVALID=$DEFAULT_MAXRETRY
 else
     MAXRETRY_INVALID=$MAXRETRY_INPUT
 fi
-echo -e "${GREEN}Will ban after $MAXRETRY_INVALID failed attempts for invalid users/root${NC}"
+echo -e "${GREEN}Will ban after $MAXRETRY_INVALID failed root attempts${NC}"
 
 # Get additional IP to whitelist
 echo -e "${YELLOW}Enter additional management IP to whitelist (or press Enter to skip):${NC}"
@@ -131,7 +131,7 @@ findtime = 86400
 maxretry = 3
 EOF
 
-echo -e "\n${GREEN}[6/8] Creating permanent ban configuration for invalid users...${NC}"
+echo -e "\n${GREEN}[6/8] Creating ban configuration for invalid users and root...${NC}"
 cat > /etc/fail2ban/jail.d/permanent-ban-invalidusers.conf << EOF
 [sshd-invalidusers]
 enabled = true
@@ -139,10 +139,10 @@ port = 0:65535
 filter = sshd-invalidusers
 backend = systemd
 journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd
-maxretry = $MAXRETRY_INVALID
-# 10 years = essentially permanent
-bantime = 315360000
-findtime = 86400
+# A station whose account is missing or misspelled lands here too, so the ban is short; [recidive] bans repeaters for a day.
+maxretry = 5
+bantime = 3600
+findtime = 600
 action = %(action_)s
 $WHITELIST_SETTING
 
@@ -153,6 +153,7 @@ filter = sshd-root
 backend = systemd
 journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd
 maxretry = $MAXRETRY_INVALID
+# 10 years = essentially permanent
 bantime = 315360000
 findtime = 86400
 action = %(action_)s
@@ -205,7 +206,7 @@ case "$1" in
         echo ""
         echo -e "${YELLOW}Protected Networks:${NC} 10.0.0.0/8, 172.30.31.0/24"
         if [ -f /etc/fail2ban/maxretry-invalidusers ]; then
-            echo -e "${YELLOW}Invalid user/root ban threshold:${NC} $(cat /etc/fail2ban/maxretry-invalidusers) attempts"
+            echo -e "${YELLOW}Root ban threshold:${NC} $(cat /etc/fail2ban/maxretry-invalidusers) attempts"
         fi
         echo ""
         for jail in $(sudo fail2ban-client status | grep "Jail list" | sed 's/.*://;s/,//g'); do
@@ -316,7 +317,7 @@ case "$1" in
     set-maxretry)
         if [ -z "$2" ]; then
             echo "Usage: $0 set-maxretry <number>"
-            echo "Sets the max failed attempts before ban for invalid users/root"
+            echo "Sets the max failed root attempts before ban"
             if [ -f /etc/fail2ban/maxretry-invalidusers ]; then
                 echo "Current setting: $(cat /etc/fail2ban/maxretry-invalidusers)"
             fi
@@ -328,8 +329,8 @@ case "$1" in
         fi
         echo "$2" | sudo tee /etc/fail2ban/maxretry-invalidusers > /dev/null
         # Update the jail config
-        sudo sed -i "s/^maxretry = .*/maxretry = $2/" /etc/fail2ban/jail.d/permanent-ban-invalidusers.conf
-        echo -e "${GREEN}Set maxretry to $2 for invalid users/root jails${NC}"
+        sudo sed -i "/^\[sshd-root\]/,\$ s/^maxretry = .*/maxretry = $2/" /etc/fail2ban/jail.d/permanent-ban-invalidusers.conf
+        echo -e "${GREEN}Set maxretry to $2 for the root jail${NC}"
         echo "Restarting fail2ban..."
         sudo systemctl restart fail2ban
         echo -e "${GREEN}Done${NC}"
@@ -366,7 +367,7 @@ case "$1" in
         echo "Uptime: $(sudo fail2ban-client status | grep "Number of jail" | head -1)"
         echo -e "${YELLOW}Protected Networks:${NC} 10.0.0.0/8, 172.30.31.0/24"
         if [ -f /etc/fail2ban/maxretry-invalidusers ]; then
-            echo -e "${YELLOW}Invalid user/root ban threshold:${NC} $(cat /etc/fail2ban/maxretry-invalidusers) attempts"
+            echo -e "${YELLOW}Root ban threshold:${NC} $(cat /etc/fail2ban/maxretry-invalidusers) attempts"
         fi
         echo ""
         total_banned=0
@@ -390,7 +391,7 @@ case "$1" in
         echo "  ban          - Manually ban an IP (blocked for local IPs)"
         echo "  check-local  - Check if any local IPs are banned"
         echo "  whitelist    - Show whitelist configuration"
-        echo "  set-maxretry - Set max failed attempts before ban (invalid users/root)"
+        echo "  set-maxretry - Set max failed root attempts before ban"
         echo "  test         - Test configuration"
         echo "  logs         - Follow fail2ban logs"
         echo "  watch        - Watch for invalid login attempts"
