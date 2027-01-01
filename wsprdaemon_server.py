@@ -6,6 +6,7 @@ Usage: wsprdaemon_server.py --clickhouse-user <user> --clickhouse-password <pass
 
 import io
 import argparse
+import base64
 import hashlib
 import json
 import sys
@@ -13,6 +14,7 @@ import time
 import os
 import re
 import tarfile
+import shlex
 import shutil
 import subprocess
 import queue
@@ -27,7 +29,7 @@ import clickhouse_driver        # native TCP client — used for the hot insert 
 import logging
 
 # Version
-VERSION = "2.31.0"  # noise.ingested_at — the fleet board reads noise arrival by the server's clock
+VERSION = "2.31.1"  # upload accounts: check the key; an upload never adds a second one
 
 # Default configuration
 DEFAULT_CONFIG = {
@@ -2343,39 +2345,111 @@ def stage_tbz_files_to_ram(tbz_files: List[Path], staging_dir: Path,
 GW_HOSTS = ['gw1', 'gw2']
 
 
+# Home directories on the gateways; the tests point it at a scratch directory.
+GW_HOME_ROOT = '/home'
+
+_SSH_KEY_TYPES = (
+    'ssh-ed25519', 'ssh-rsa',
+    'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521',
+    'sk-ssh-ed25519@openssh.com', 'sk-ecdsa-sha2-nistp256@openssh.com',
+)
+_SSH_COMMENT_RE = re.compile(r'[A-Za-z0-9 _.,:@+=/()#-]{0,100}')
+_SFTP_USERNAME_RE = re.compile(r'(?=.*[A-Za-z])[A-Za-z0-9_]{3,32}')
+
+
 def _sftp_username(reporter_id: str) -> str:
     """Derive Linux SFTP username from reporter ID: AC0G/B1 -> AC0G_B1."""
     return re.sub(r'[^a-zA-Z0-9_]', '_', reporter_id)
 
 
-def _provision_sftp_user_on_gw(gw: str, username: str, pubkey: str) -> None:
-    """Create SFTP-only Linux user and install pubkey on a gateway — idempotent.
+def _valid_ssh_pubkey(line: str) -> bool:
+    """True when `line` is one plain OpenSSH public key: type, base64 blob, optional comment.
 
-    Uses useradd exit code 9 (user exists) as a safe no-op so multiple WD
-    servers racing on the same client_upload_info don't conflict.
+    No authorized_keys options, and the blob must itself name the type in front of it.
+    The line is judged, never rewritten: frps identifies a station by the hash of the whole
+    line, comment included.
     """
+    parts = line.split(' ', 2)
+    if len(parts) < 2 or parts[0] not in _SSH_KEY_TYPES:
+        return False
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return False
+    name = parts[0].encode()
+    if not blob.startswith(len(name).to_bytes(4, 'big') + name) or len(blob) < len(name) + 4 + 32:
+        return False
+    return _SSH_COMMENT_RE.fullmatch(parts[2] if len(parts) == 3 else '') is not None
+
+
+# Runs on the gateway.  USERNAME, PUBKEY and HOME_ROOT are set, quoted, in front of it.
+# The first key an account gets is its owner's.  After that, an upload may repeat that key
+# but never add another: a new key for an existing station is installed by an admin.
+# Exit 3 = refused, and nothing was changed.
+_PROVISION_SCRIPT = r"""
+refuse() { echo "refused: $*" >&2; exit 3; }
+main() {
+    local home="$HOME_ROOT/$USERNAME" entry uid dir shell keys="" p
+    local ak="$home/.ssh/authorized_keys"
+    if entry=$(getent passwd "$USERNAME"); then
+        IFS=: read -r _ _ uid _ _ dir shell <<< "$entry"
+        [ "$uid" -ge 1000 ] && [ "$dir" = "$home" ] || refuse "$USERNAME is not a station account"
+        case "$shell" in
+            /bin/false|/usr/bin/false|/sbin/nologin|/usr/sbin/nologin) ;;
+            *) refuse "$USERNAME is not a station account" ;;
+        esac
+        for p in "$home" "$home/.ssh" "$ak" "$home/uploads"; do
+            if sudo test -L "$p"; then refuse "$p is a symbolic link"; fi
+        done
+        if sudo test -e "$ak"; then keys=$(sudo cat "$ak"); fi
+        if grep -qE '^[[:space:]]*[^#[:space:]]' <<< "$keys"; then
+            awk -v want="$PUBKEY" 'BEGIN { split(want, w, " ") }
+                $1 == w[1] && $2 == w[2] { found = 1 } END { exit !found }' <<< "$keys" \
+                || refuse "$USERNAME already has another key; an admin must add this one"
+        else
+            keys=""
+        fi
+    else
+        sudo useradd -m -s /bin/false -G sftponly "$USERNAME"
+    fi
+    # An account the RAC registrar created first may lack sftponly (useradd -G applies only on
+    # create), and then sshd's Match Group sftponly never chroots it and the login is refused.
+    sudo usermod -aG sftponly "$USERNAME"
+    if [ -z "$keys" ]; then
+        sudo mkdir -p "$home/.ssh"
+        printf '%s\n' "$PUBKEY" | sudo tee "$ak" > /dev/null
+        sudo chmod 700 "$home/.ssh"
+        sudo chmod 600 "$ak"
+        sudo chown "$USERNAME:$USERNAME" "$home/.ssh" "$ak"
+    elif ! grep -qxF -- "$PUBKEY" <<< "$keys"; then
+        # Same key, other comment: frps hashes the whole line.  Written as the station's own
+        # user, which controls this file and could have swapped it for a link since the check.
+        printf '\n%s\n' "$PUBKEY" | sudo -u "$USERNAME" tee -a "$ak" > /dev/null
+    fi
+    sudo chown root:root "$home"
+    sudo chmod 755 "$home"
+    sudo mkdir -p "$home/uploads"
+    sudo chown -h "$USERNAME:$USERNAME" "$home/uploads"
+    echo ok
+}
+main
+"""
+
+
+def _provision_sftp_user_on_gw(gw: str, username: str, pubkey: str) -> None:
+    """Create an SFTP-only Linux user with this key on a gateway — idempotent.
+
+    Both values come from an upload, so they are checked here as well as quoted.  WD servers
+    racing on the same client_upload_info don't conflict: the slower one finds the account.
+    """
+    if not _SFTP_USERNAME_RE.fullmatch(username) or not _valid_ssh_pubkey(pubkey):
+        raise ValueError("bad account name or SSH public key")
     script = (
-        "set -e\n"
-        f"USERNAME='{username}'\n"
-        f"PUBKEY='{pubkey}'\n"
-        "sudo useradd -m -s /bin/false -G sftponly \"$USERNAME\" 2>/dev/null || "
-        "{ RC=$?; [ $RC -eq 9 ] || exit $RC; }\n"
-        # An account the RAC registrar created first has no sftponly (useradd -G applies only on
-        # create), so sshd's Match Group sftponly never chroots it and the login is refused.
-        'sudo usermod -aG sftponly "$USERNAME"\n'
-        'SSH_DIR="/home/$USERNAME/.ssh"\n'
-        'sudo mkdir -p "$SSH_DIR"\n'
-        'sudo chmod 700 "$SSH_DIR"\n'
-        'if ! sudo grep -qxF "$PUBKEY" "$SSH_DIR/authorized_keys" 2>/dev/null; then\n'
-        '    echo "$PUBKEY" | sudo tee -a "$SSH_DIR/authorized_keys" > /dev/null\n'
-        'fi\n'
-        'sudo chmod 600 "$SSH_DIR/authorized_keys"\n'
-        'sudo chown root:root "/home/$USERNAME"\n'
-        'sudo chmod 755 "/home/$USERNAME"\n'
-        'sudo mkdir -p "/home/$USERNAME/uploads"\n'
-        'sudo chown "$USERNAME:$USERNAME" "/home/$USERNAME/uploads"\n'
-        'sudo chown -R "$USERNAME:$USERNAME" "$SSH_DIR"\n'
-        'echo ok\n'
+        "set -euo pipefail\n"
+        f"USERNAME={shlex.quote(username)}\n"
+        f"PUBKEY={shlex.quote(pubkey)}\n"
+        f"HOME_ROOT={shlex.quote(GW_HOME_ROOT)}\n"
+        + _PROVISION_SCRIPT
     )
     result = subprocess.run(
         ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new',
@@ -2388,7 +2462,7 @@ def _provision_sftp_user_on_gw(gw: str, username: str, pubkey: str) -> None:
         log(f"Provisioned SFTP user {username} on {gw}", "INFO")
     else:
         log(f"Failed to provision {username} on {gw}: "
-            f"{result.stderr.decode().strip()}", "WARNING")
+            f"{result.stderr.decode(errors='replace').strip()}", "WARNING")
 
 
 def maybe_provision_sftp(worker_dir) -> None:
@@ -2415,6 +2489,12 @@ def maybe_provision_sftp(worker_dir) -> None:
         log("client_upload_info.txt missing reporter_id or ssh_public_key — skipping", "WARNING")
         return
     username = _sftp_username(reporter_id)
+    if not _SFTP_USERNAME_RE.fullmatch(username):
+        log(f"client_upload_info.txt: unusable reporter_id {reporter_id[:40]!r} — skipping", "WARNING")
+        return
+    if not _valid_ssh_pubkey(pubkey):
+        log(f"client_upload_info.txt from {username}: not a plain SSH public key — skipping", "WARNING")
+        return
     log(f"client_upload_info found: reporter={reporter_id} user={username} — provisioning gateways", "INFO")
     for gw in GW_HOSTS:
         try:

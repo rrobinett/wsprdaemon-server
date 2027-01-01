@@ -21,6 +21,8 @@ sys.path.insert(0, str(HERE.parent))
 
 import wsprdaemon_server as wds  # noqa: E402
 
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB test"
+
 
 def _provision_script(monkeypatch):
     seen = {}
@@ -29,7 +31,7 @@ def _provision_script(monkeypatch):
         seen["script"] = input.decode()
         return subprocess.CompletedProcess(argv, 0, b"ok\n", b"")
     monkeypatch.setattr(wds.subprocess, "run", run)
-    wds._provision_sftp_user_on_gw("gw2.example", "N8UR_SIGMOND", "ssh-ed25519 AAAA test")
+    wds._provision_sftp_user_on_gw("gw2.example", "N8UR_SIGMOND", KEY)
     return seen["script"]
 
 
