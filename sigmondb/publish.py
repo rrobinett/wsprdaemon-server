@@ -943,6 +943,11 @@ def build_groups_heard(source, built_at, out=print):
     if skipped:
         out("groups/heard: skipped %d path(s) with no station position, no candidate "
             "or no transmitter position" % skipped)
+    unplaced = sorted({r["reporter_id"] for r in source.get("agg:heard") or []}
+                      - set(index["stations"]))
+    if unplaced:
+        out("groups/heard: NOT ON THE MAP, no receiver position (add them to "
+            "sigmondb/seed/receivers.toml): %s" % ", ".join(unplaced))
     return ([groups[k] for k in sorted(groups)], [heard[k] for k in sorted(heard)])
 
 

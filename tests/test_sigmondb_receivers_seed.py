@@ -12,6 +12,9 @@ ARRIVAL_REPORTERS = {
     "AB4EJ": "EM63fj", "AB4EJ-RX888": "EM63fj", "AC0G/B1B": "EM38ww", "AC0G/S": "EM38ww",
     "AC1SN": "FN42hn", "KJ6MKI": "CM88oi",
     "KPH2": "CM88mc", "N8UR-SIGMOND": "EM79vr", "W0WWV": "DN70mq",
+    "W3USR/PENTHOUSE": "FN21ej", "KE9AEY": "EN53tj", "KV0S/B4": "EM38tv", "WW0WWV": "DN70mq",
+    "WB7ABP": "CM88ok", "KFS/NW": "CM87tj", "KFS/SE": "CM87tj", "KFS/SW": "CM87tj",
+    "KFS/OMNI": "CM87tj",
 }
 
 
