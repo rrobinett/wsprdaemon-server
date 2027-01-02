@@ -46,7 +46,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.7"
+VERSION="1.0.8"
 CONF="/etc/wsprdaemon/ch-sync-peers.conf"
 CH_CONF="/etc/wsprdaemon/clickhouse.conf"
 LOG="/var/log/wsprdaemon/ch-sync-peers.log"
@@ -96,6 +96,20 @@ select_cols() {
             echo "$cols" | sed -E 's/(^|, )ingested_at(, |$)/\1now() AS ingested_at\2/' ;;
         *) echo "$cols" ;;
     esac
+}
+
+# shared_cols <cols> <peer cols>: the columns of the first list that the second
+# has too, in the first list's order.  Both are ", "-separated.  The servers are
+# upgraded one at a time, so a new column exists here before it does on a peer;
+# naming it in the peer's SELECT would fail every copy of that table.
+shared_cols() {
+    local c out=""
+    local -a names
+    IFS=',' read -ra names <<< "${1// /}"
+    for c in "${names[@]}"; do
+        case ",${2// /}," in *",${c},"*) out+="${out:+, }${c}" ;; esac
+    done
+    echo "$out"
 }
 
 declare -A TABLE_TIME_COL
@@ -227,8 +241,7 @@ for table in $TABLES; do
     if [[ -z "$local_engine" ]]; then
         vlog "SKIP $table: not present locally"; continue
     fi
-    cols=$(ch "SELECT arrayStringConcat(groupArray(name), ', ') FROM (SELECT name FROM system.columns WHERE database = '$(sql_str "$db")' AND table = '$(sql_str "$tbl")' AND default_kind NOT IN ('ALIAS','MATERIALIZED') ORDER BY position)") || { TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
-    scols=$(select_cols "$table" "$cols")
+    local_cols=$(ch "SELECT arrayStringConcat(groupArray(name), ', ') FROM (SELECT name FROM system.columns WHERE database = '$(sql_str "$db")' AND table = '$(sql_str "$tbl")' AND default_kind NOT IN ('ALIAS','MATERIALIZED') ORDER BY position)") || { TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
     (( CHUNK_NO == 1 )) && TOTAL_TABLES=$((TOTAL_TABLES+1))
 
     peers_for_table="${TABLE_PEERS[$table]:-$PEERS}"
@@ -244,6 +257,11 @@ for table in $TABLES; do
         rm -f /tmp/ch-sync-peers.err.$$
         if [[ -z "$meta" ]]; then vlog "SKIP $table <- $peer: not present on peer"; continue; fi
         peer_engine="${meta%%$'\t'*}"; peer_key="${meta#*$'\t'}"
+        peer_cols=$(ch "SELECT arrayStringConcat(groupArray(name), ', ') FROM $(rem "$peer" system.columns) WHERE database = '$(sql_str "$db")' AND table = '$(sql_str "$tbl")'") || { log "ERROR $table <- $peer: cannot read peer columns"; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
+        cols=$(shared_cols "$local_cols" "$peer_cols")
+        [[ -n "$cols" ]] || { log "ERROR $table <- $peer: no columns in common"; TOTAL_ERRORS=$((TOTAL_ERRORS+1)); continue; }
+        [[ "$cols" == "$local_cols" ]] || vlog "$table <- $peer: copying only the columns the peer has"
+        scols=$(select_cols "$table" "$cols")
         # Full-row identity: an explicit column list, not *, so both sides hash
         # the same columns even when one table has extra ones.  Wrapped in
         # tuple() because cityHash64(a, b, ...) is NULL when any argument is

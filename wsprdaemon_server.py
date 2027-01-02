@@ -5,6 +5,7 @@ Usage: wsprdaemon_server.py --clickhouse-user <user> --clickhouse-password <pass
 """
 
 import io
+import itertools
 import argparse
 import base64
 import hashlib
@@ -29,7 +30,7 @@ import clickhouse_driver        # native TCP client — used for the hot insert 
 import logging
 
 # Version
-VERSION = "2.31.2"  # upload accounts keep the - in a reporter id, as the station logs in
+VERSION = "2.32.0"  # upload_account: which gateway login delivered each spot
 
 # Default configuration
 DEFAULT_CONFIG = {
@@ -361,6 +362,7 @@ def setup_clickhouse_tables(admin_user: str, admin_password: str,
             rx_status     LowCardinality(String) DEFAULT 'No Info' CODEC(LZ4),
             band_m        Int16                             CODEC(T64, ZSTD(1)),
             ingested_at   DateTime DEFAULT toDateTime(0)    CODEC(Delta(4), ZSTD(3)),
+            upload_account LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
             id            UInt64 ALIAS cityHash64(rx_sign, tx_sign, band, rx_id, time, frequency)
         )
         ENGINE = ReplacingMergeTree()
@@ -388,7 +390,8 @@ def setup_clickhouse_tables(admin_user: str, admin_password: str,
             band       LowCardinality(String)  CODEC(LZ4),
             rms_level  Float32                 CODEC(Delta(4), ZSTD(3)),
             c2_level   Float32                 CODEC(Delta(4), ZSTD(3)),
-            ov         Int32                   CODEC(T64, ZSTD(1))
+            ov         Int32                   CODEC(T64, ZSTD(1)),
+            upload_account LowCardinality(String) DEFAULT '' CODEC(ZSTD(1))
         )
         ENGINE = ReplacingMergeTree()
         PARTITION BY toYYYYMM(time)
@@ -401,10 +404,17 @@ def setup_clickhouse_tables(admin_user: str, admin_password: str,
         ensure_spots_ingested_at(admin_client, config)
         ensure_noise_ingested_at(admin_client, config)
 
+        ensure_upload_account(admin_client, config['clickhouse_database'],
+                              config['clickhouse_spots_table'])
+        ensure_upload_account(admin_client, config['clickhouse_database'],
+                              config['clickhouse_noise_table'])
+
         setup_wsprnet_reporter_table(admin_client, config)
 
         if config.get('ingest_psk'):
             setup_psk_tables(admin_client, config)
+            ensure_upload_account(admin_client, config['clickhouse_psk_database'],
+                                  config['clickhouse_psk_spots_table'])
             setup_psk_reporter_table(admin_client, config)
             setup_psk_software_table(admin_client, config)
 
@@ -664,6 +674,91 @@ def ensure_noise_ingested_at(admin_client, config: Dict) -> None:
         # Not fatal: ingest continues, the fleet monitor lacks arrival times.
         log(f"Could not add {db}.{table}.ingested_at ({e}) — the fleet "
             f"monitor will not see noise arrivals", "ERROR")
+
+
+# ---------- upload_account: who delivered the tar ----------
+#
+# The reflector (2.8.0) queues a tar as `@<login>@<name as uploaded>`, where
+# <login> is the gateway account the file was uploaded to.  It is the only
+# identity in the chain the sender cannot choose: rx_sign, rx_site, rx_id and
+# host_id all come out of the tar.
+#
+#   ''            unknown: a row from before this, or an older gateway
+#   noisegraphs   the FTP login every old station shares: says nothing about who
+#   anything else the station's own account
+#
+# ⛔ Store and report only.  Never reject a row because the account and the
+# reporter differ: one account may upload for several reporters.
+UPLOAD_ACCOUNT_COLUMN = 'upload_account'
+UPLOAD_ACCOUNT_RE = re.compile(r'^@([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})@')
+SHARED_UPLOAD_ACCOUNTS = frozenset({'noisegraphs'})
+
+# Tables that could not be given the column: inserts leave it out, because one
+# unknown column fails the whole insert and would stop ingest.
+_TABLES_WITHOUT_UPLOAD_ACCOUNT: set = set()
+
+
+def upload_account_from_name(name: str) -> str:
+    """The gateway login in a queued tar's name, '' when there is none."""
+    m = UPLOAD_ACCOUNT_RE.match(name)
+    return m.group(1) if m else ''
+
+
+def ensure_upload_account(admin_client, database: str, table: str) -> None:
+    """Add `upload_account` to an existing table (idempotent, metadata-only).
+
+    Old rows read as '' without being rewritten.  A failure is not fatal.
+    """
+    full = f"{database}.{table}"
+    try:
+        admin_client.command(
+            f"ALTER TABLE {full} ADD COLUMN IF NOT EXISTS "
+            f"`{UPLOAD_ACCOUNT_COLUMN}` LowCardinality(String) DEFAULT '' "
+            f"CODEC(ZSTD(1))")
+        _TABLES_WITHOUT_UPLOAD_ACCOUNT.discard(full)
+        log(f"Column {full}.{UPLOAD_ACCOUNT_COLUMN} ready", "INFO")
+    except Exception as e:
+        _TABLES_WITHOUT_UPLOAD_ACCOUNT.add(full)
+        log(f"Could not add {full}.{UPLOAD_ACCOUNT_COLUMN} ({e}) — rows go in "
+            f"without the account that uploaded them", "ERROR")
+
+
+def _insert_columns(record: Dict, database: str, table: str) -> List[str]:
+    """The record's columns, less upload_account where the table lacks it."""
+    skip = f"{database}.{table}" in _TABLES_WITHOUT_UPLOAD_ACCOUNT
+    return [c for c in record if not (skip and c == UPLOAD_ACCOUNT_COLUMN)]
+
+
+def account_matches_reporter(account: str, reporter: str) -> bool:
+    """Is this account plausibly the reporter's own?
+
+    An account name cannot hold '/', so W0CWA/K uploads as W0CWA-K or W0CWA_K.
+    One operator's stations share the first part (K9TRV-2, K9TRV/4), so only
+    that part is compared.  It decides what is logged, never what is stored.
+    """
+    def words(s):
+        return [w for w in re.split(r'[^A-Z0-9]+', s.upper()) if w]
+    a, r = words(account), words(reporter)
+    return bool(a and r) and a[0] == r[0]
+
+
+_mismatch_last_warned: Dict[Tuple[str, str], str] = {}
+
+
+def warn_account_mismatches(rows: List[Dict]) -> None:
+    """Log each (account, reporter) pair that differs, once per UTC day."""
+    pairs = {(r.get(UPLOAD_ACCOUNT_COLUMN) or '', str(r.get('rx_sign') or '')) for r in rows}
+    today = datetime.utcnow().strftime('%Y-%m-%d')
+    for account, reporter in sorted(pairs):
+        if (not account or not reporter or account in SHARED_UPLOAD_ACCOUNTS
+                or account_matches_reporter(account, reporter)
+                or _mismatch_last_warned.get((account, reporter)) == today):
+            continue
+        if len(_mismatch_last_warned) >= 10000:   # a sender can invent reporters
+            _mismatch_last_warned.clear()
+        _mismatch_last_warned[(account, reporter)] = today
+        log(f"UPLOAD ACCOUNT MISMATCH: account {account} uploaded spots as "
+            f"reporter {reporter[:40]!r} (stored; may be legitimate)", "WARNING")
 
 
 WSPRNET_REPORTER_TABLE = 'wsprnet_reporter'
@@ -987,6 +1082,7 @@ def setup_psk_tables(admin_client, config: Dict) -> None:
         `spectral_width_hz`     Nullable(Float32) CODEC(ZSTD(3)),
         `forward_to_pskreporter` UInt8    DEFAULT 1 CODEC(ZSTD(3)),
         `processing_version`    LowCardinality(String) CODEC(ZSTD(3)),
+        `upload_account`        LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
         INDEX rx_sign_idx rx_sign TYPE bloom_filter GRANULARITY 1,
         INDEX tx_call_idx tx_call TYPE bloom_filter GRANULARITY 1
     )
@@ -1501,6 +1597,7 @@ def convert_psk_spot_to_clickhouse(row: Dict) -> Dict:
         'spectral_width_hz':     row.get('spectral_width_hz'),
         'forward_to_pskreporter': 1 if row.get('forward_to_pskreporter', True) else 0,
         'processing_version':    row.get('processing_version') or '',
+        'upload_account':        row.get('upload_account') or '',
     }
 
 
@@ -1532,7 +1629,7 @@ def insert_psk_spots(client, rows: List[Dict], database: str, table: str,
         return True
 
     try:
-        column_names = list(good_records[0].keys())
+        column_names = _insert_columns(good_records[0], database, table)
         cols_sql = ','.join(column_names)
         sql = f"INSERT INTO {database}.{table} ({cols_sql}) VALUES"
         total = len(good_records)
@@ -2069,6 +2166,7 @@ def convert_spot_to_clickhouse(spot: Dict) -> Dict:
         'band_m':        spot.get('band_m', spot.get('band', 0)),
         'version':       spot.get('client_version', None),
         'rx_status':     'No Info',
+        'upload_account': spot.get('upload_account') or '',
     }
     _clamp_unsigned_spot_fields(ch_record)
 
@@ -2110,7 +2208,7 @@ def insert_spots(client, spots: List[Dict], database: str, table: str,
 
     try:
         # clickhouse-driver wants `INSERT INTO ... (cols) VALUES` + list-of-tuples
-        column_names = list(good_records[0].keys())
+        column_names = _insert_columns(good_records[0], database, table)
         cols_sql = ','.join(column_names)
         sql = f"INSERT INTO {database}.{table} ({cols_sql}) VALUES"
         total = len(good_records)
@@ -2263,7 +2361,7 @@ def insert_noise(client, noise_records: List[Dict], database: str, table: str,
         return True
 
     try:
-        column_names = list(noise_records[0].keys())
+        column_names = _insert_columns(noise_records[0], database, table)
         cols_sql = ','.join(column_names)
         sql = f"INSERT INTO {database}.{table} ({cols_sql}) VALUES"
         total = len(noise_records)
@@ -2584,6 +2682,11 @@ def extract_and_parse_tbz(tbz_file: Path, base_extraction_dir: Path,
                 psk_sw = psk_software_string(software)
                 for row in psk_rows:
                     row['_software'] = psk_sw
+
+        # From the gateway's name for the tar, over anything a row says itself.
+        account = upload_account_from_name(tbz_file.name)
+        for row in itertools.chain(spots, noise_records, psk_rows):
+            row[UPLOAD_ACCOUNT_COLUMN] = account
 
         status_rows: List[Dict] = []
         if status_subdir:
@@ -3047,6 +3150,8 @@ def main():
                 psk_rows = item[3] if len(item) > 3 else []
                 status_rows = item[4] if len(item) > 4 else []
                 chirp_rows = item[5] if len(item) > 5 else {}
+                warn_account_mismatches(spots)
+                warn_account_mismatches(psk_rows)
                 pending_spots.extend(spots)
                 pending_noise.extend(noise_records)
                 pending_psk.extend(psk_rows)

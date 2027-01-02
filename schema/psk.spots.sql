@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS psk.spots
     -- Processing-pipeline version (psk-recorder build identifier)
     `processing_version`    LowCardinality(String) CODEC(ZSTD(3)),
 
+    -- Gateway login that uploaded the tar; '' = unknown (docs/UPLOAD-ACCOUNT.md)
+    `upload_account`        LowCardinality(String) DEFAULT '' CODEC(ZSTD(1)),
+
     INDEX rx_sign_idx rx_sign TYPE bloom_filter GRANULARITY 1,
     INDEX tx_call_idx tx_call TYPE bloom_filter GRANULARITY 1
 )

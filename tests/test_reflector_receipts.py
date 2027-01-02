@@ -279,7 +279,7 @@ def test_receipt_failure_still_queues_and_deletes(tmp_path):
     (tmp_path / "home" / "alice" / "receipts").write_text("x")
     s.process_file(p)
     assert not os.path.exists(p)
-    assert [n for n, _ in _snapshot(tmp_path)] == ["A/a.tbz", "B/a.tbz"]
+    assert [n for n, _ in _snapshot(tmp_path)] == ["A/@alice@a.tbz", "B/@alice@a.tbz"]
     assert s.receipts.failures >= 1
 
 
@@ -315,8 +315,8 @@ def test_run_cycle_prunes(tmp_path):
     s.receipts.prune.assert_called_once()
 
 
-def test_version_is_2_7_0():
-    assert rf.VERSION == "2.7.0"
+def test_version_is_2_8_0():
+    assert rf.VERSION == "2.8.0"
 
 
 def test_symlinked_upload_refused_no_hash_oracle(tmp_path):
