@@ -1105,3 +1105,17 @@ def test_t6_arrivals_read_only_the_menus_recent_window():
     (i,) = [i for i, s in enumerate(src.sql) if s.startswith("/* agg:t6_arrival */")]
     assert src.params[i] == {"hours": int(rules.menu.t6_recent_days * 24)} == {"hours": 168}
     assert src.params[i] != __import__("sigmondb.chirp_evidence", fromlist=["x"]).agg_params(rules)
+
+
+def test_build_groups_heard_names_the_stations_it_cannot_place():
+    row = {"reporter_id": "K1NEW", "tx_id": "", "group_key": "g", "centre_hz": 4.5e6,
+           "rate_hz_per_s": -25733.0, "n_24h": 5, "t6_24h": 0, "n_7d": 5, "t6_7d": 0,
+           "first_t": BUILT, "last_t": BUILT}
+    logs = []
+    src = {"receiver": [], "transmitter": [], "waveform": [],
+           "agg:heard": [row, dict(row, reporter_id="K0OLD"), row]}
+    publish.build_groups_heard(src, BUILT, logs.append)
+    assert [x for x in logs if "NOT ON THE MAP" in x and x.endswith(": K0OLD, K1NEW")]
+    logs.clear()
+    publish.build_groups_heard(dict(src, **{"agg:heard": []}), BUILT, logs.append)
+    assert not logs

@@ -169,3 +169,84 @@ grid = "DN70mq"
 antenna = ""
 receiver_chain = ""
 coherence_group = ""
+
+[[receiver]]
+reporter_id = "W3USR/PENTHOUSE"
+host_id = ""
+radiod_id = ""
+grid = "FN21ej"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KE9AEY"
+host_id = ""
+radiod_id = ""
+grid = "EN53tj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KV0S/B4"
+host_id = ""
+radiod_id = ""
+grid = "EM38tv"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "WW0WWV"
+host_id = ""
+radiod_id = ""
+grid = "DN70mq"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "WB7ABP"
+host_id = ""
+radiod_id = ""
+grid = "CM88ok"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KFS/NW"
+host_id = ""
+radiod_id = ""
+grid = "CM87tj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KFS/SE"
+host_id = ""
+radiod_id = ""
+grid = "CM87tj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KFS/SW"
+host_id = ""
+radiod_id = ""
+grid = "CM87tj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""
+
+[[receiver]]
+reporter_id = "KFS/OMNI"
+host_id = ""
+radiod_id = ""
+grid = "CM87tj"
+antenna = ""
+receiver_chain = ""
+coherence_group = ""

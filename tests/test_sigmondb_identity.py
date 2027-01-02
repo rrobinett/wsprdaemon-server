@@ -102,8 +102,8 @@ def test_grid_centre():
 
 def test_receivers_seed_rows_are_unique():
     rows = load_receivers(SEED)
-    assert len(rows) == 18
-    assert len({r["reporter_id"] for r in rows}) == 18
+    assert len(rows) == 27
+    assert len({r["reporter_id"] for r in rows}) == 27
     assert all(r["lat"] is not None and r["lon"] is not None for r in rows)
     assert all(set(r) == set(ddl.COLUMNS["receiver"]) for r in rows)
     assert all(r["pos_source"] == "typed_grid" for r in rows)
