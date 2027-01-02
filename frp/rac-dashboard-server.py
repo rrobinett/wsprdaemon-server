@@ -197,8 +197,16 @@ STATION_ACCOUNT = CFG.get('station_account', DEFAULT_ACCOUNT)
 SIGMOND_ACCOUNT = CFG.get('sigmond_account', 'sigmond')
 SIGMOND_MARKERS = ('host SSH', 'Proxmox UI')
 
+# ⚠ "Runs sigmond" and "is a Sigmond appliance" are two facts.  A station
+# converted from WsprDaemon (wd-to-sigmond.sh) runs sigmond on bare metal: it
+# has no Proxmox host channel, and it keeps its WD tunnel and its WD login.
+# Its `sigmond` account has no shell, so SIGMOND_ACCOUNT must never reach it.
+# Nothing in a WD tunnel says what the station runs, so system_of() takes the
+# administrator's mark ("system" in LOGINS_FILE, set with the button beside the
+# name) or a tunnel's own metadatas.system.
+
 # Per-RAC login names the operator saved with the pencil next to an ssh link:
-# {"<rac>": {"vm": "<user>", "host": "<user>"}}.  They win over everything
+# {"<rac>": {"vm": "<user>", "host": "<user>", "system": "sigmond"}}.  They win over everything
 # else, so a station whose account is not the default is fixed once and stays
 # fixed (rob, 2026-11-03: "a way to edit it so it's remembered by the RAC").
 LOGINS_FILE = CFG.get('logins_file',
@@ -217,7 +225,8 @@ def load_logins():
 
 
 def save_login(rac, which, user):
-    """Set (or with user '' clear) the saved login for one RAC's VM or host."""
+    """Set (or with user '' clear) the saved login for one RAC's VM or host,
+    or its "system" mark."""
     with _LOGINS_LOCK:
         d = load_logins()
         ent = d.get(str(rac)) or {}
@@ -285,6 +294,10 @@ STYLE = (
     'border-bottom:2px solid transparent;font-size:.92rem}'
     '.tabs span{border-bottom-color:#1a6dd6;font-weight:600;color:#222}'
     'td.name{font-family:ui-monospace,Menlo,monospace;font-weight:600}'
+    '.sys{margin-left:.45rem;padding:.05rem .4rem;border-radius:4px;background:#e8f1fd;color:#1a4f94;'
+    'font:600 .7rem system-ui,-apple-system,sans-serif}'
+    'button.mark{margin-left:.35rem;padding:0 .3rem;border:0;background:none;color:#767676;cursor:pointer}'
+    'button.mark:hover,button.mark:focus-visible{color:#1a6dd6}'
     'a{color:#1a6dd6;text-decoration:none}a:hover{text-decoration:underline}'
     'code{background:#f4f4f4;padding:.1rem .35rem;border-radius:4px;font-size:.82rem;color:#555}'
     '.dot{color:#ccc}.on{color:#28a745;font-weight:600}.off-row td{opacity:.5}'
@@ -343,6 +356,15 @@ SCRIPT = ("<script>function cp(el,t){var a=document.createElement('textarea');"
           "'Content-Type':'application/x-www-form-urlencoded'},"
           "body:'rac='+encodeURIComponent(d.rac)+'&w='+encodeURIComponent(d.slot)"
           "+'&u='+encodeURIComponent(u.trim())}).then(function(r){return r.text().then("
+          "function(t){if(!r.ok)alert(t);location.reload();});});}"
+          # The + (or x) beside a name: mark the station as running sigmond.
+          "function mk(el){var d=el.dataset;"
+          "if(!confirm((d.v?'Mark ':'Take the sigmond mark off ')+d.n+' (RAC '+d.rac+')'"
+          "+(d.v?' as running sigmond?':'?')))return;"
+          "fetch('/login',{method:'POST',headers:{'X-RAC-Login':'1',"
+          "'Content-Type':'application/x-www-form-urlencoded'},"
+          "body:'rac='+encodeURIComponent(d.rac)+'&w=system&u='+encodeURIComponent(d.v)})"
+          ".then(function(r){return r.text().then("
           "function(t){if(!r.ok)alert(t);location.reload();});});}"
           "function fg(el){var n=el.dataset.n;"
           "if(!confirm('Remove '+n+' from this list? Its connection history goes too. '"
@@ -588,6 +610,21 @@ def host_of(svcs):
     return None, None
 
 
+def is_appliance(svcs):
+    """True for a Sigmond appliance: a decoder VM on a Proxmox host, whose
+    login is SIGMOND_ACCOUNT."""
+    return bool(host_of(svcs)[0]) or any(m in svcs for m in SIGMOND_MARKERS)
+
+
+def system_of(svcs, saved):
+    """'sigmond' when the station is known to run sigmond, else None.
+    svcs: its live channels; saved: its LOGINS_FILE entry."""
+    if (is_appliance(svcs) or saved.get('system') == 'sigmond'
+            or any(s.get('system') == 'sigmond' for s in svcs.values())):
+        return 'sigmond'
+    return None
+
+
 def is_sonde(rac):
     return rac is not None and 2000 <= rac <= 2099
 
@@ -660,6 +697,7 @@ def live_services():
             'port': port,
             'user': meta.get('user'),
             'radiod': meta.get('radiod') or None,   # which radiod this ka9q-web shows (multi-radiod VMs)
+            'system': meta.get('system') or None,   # what the station runs, when its tunnel says
             'host': meta.get('host') or None,
             'host_rac': meta.get('host_rac') or None}
     online = {c: rac_of(svcs) for c, svcs in clients.items()}
@@ -820,8 +858,24 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
         if not active and tier == 'mesh' and name in stat:
             st += (f'<button class="forget" data-n="{html.escape(name)}" '
                    'onclick="fg(this)" title="remove this offline entry">&times;</button>')
+        svcs_all = clients.get(name, {})
+        saved = logins.get(str(rac), {}) if rac is not None else {}
+        system = system_of(svcs_all, saved)
+        badge = ('<span class="sys" title="This station runs sigmond">sigmond</span>'
+                 if system else '')
+        ### The mark is for a station nothing else identifies, and only the
+        ### mark can be taken off again.
+        if tier == 'mesh' and rac is not None and not is_sonde(rac) and (
+                not system or saved.get('system')):
+            badge += ('<button class="mark" data-n="%s" data-rac="%s" data-v="%s" '
+                      'onclick="mk(this)" title="%s">%s</button>'
+                      % (html.escape(name, quote=True), rac,
+                         '' if saved.get('system') else 'sigmond',
+                         'take the sigmond mark off' if saved.get('system')
+                         else 'mark this station as running sigmond',
+                         '&times;' if saved.get('system') else '+'))
         b.append(f'<tr{rowcls} id="row-{html.escape(name, quote=True)}"><td class="name">'
-                 f'<a href="?h={html.escape(name)}">{html.escape(name)}</a></td>'
+                 f'<a href="?h={html.escape(name)}">{html.escape(name)}</a>{badge}</td>'
                  f'<td class="name">{rac if rac is not None else "&mdash;"}</td>'
                  f'<td>{st}</td>')
         if show_host:
@@ -852,9 +906,8 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
         ### Non-mesh tiers do not load creds, so this is '' there.
         c = creds.get(str(rac)) if rac is not None else None
         svcs = vis.get(name, {})
-        saved = logins.get(str(rac), {}) if rac is not None else {}
-        is_sigmond = bool(host_of(clients.get(name, {}))[0]) or any(m in clients.get(name, {}) for m in SIGMOND_MARKERS)
-        login_acct = '' if is_sigmond else ((c or {}).get('account') or '')
+        appliance = is_appliance(svcs_all)
+        login_acct = '' if appliance else ((c or {}).get('account') or '')
         login_pw = (c or {}).get('password') or ''
         for _h, labels, kind in present:
             found = [svcs[l] for l in labels if l in svcs]   # column order = labels order
@@ -875,6 +928,12 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
                                      'data-proto="%s" data-port="%s" href="%s://%s:%s/">%s</a>'
                                      % (sv['port'], sv['proto'], sv['port'], sv['proto'],
                                         link_ip, sv['port'], lab))
+                    elif sv['label'] == 'GRAPE charts' and system and not appliance:
+                        ### WD's strip-chart page.  The WD tunnel a converted
+                        ### station keeps still carries the channel, but
+                        ### sigmond does not serve that page: not a fault.
+                        parts.append('<span class="dot" title="a wsprdaemon page; this station '
+                                     'runs sigmond, which does not serve it">&middot;</span>')
                     else:
                         parts.append('<span class="dead" title="tunnel up, but nothing is '
                                      'listening on %s yet">%s</span>'
@@ -895,7 +954,7 @@ def render_main(gw_ip, tier, sort='name', desc=False, only_sonde=False):
                                                           DEFAULT_ACCOUNT))
                 _host_login = svc['label'] in ('host SSH',)
                 slot = login_slot(svc['label'])
-                if is_sigmond and not _host_login and svc['tier'] != 'sonde':
+                if appliance and not _host_login and svc['tier'] != 'sonde':
                     default_user = SIGMOND_ACCOUNT
                 user = (saved.get(slot)
                         or (not _host_login and login_acct)
@@ -1003,19 +1062,19 @@ def render_api(tier):
         c = creds.get(str(rac)) if rac is not None else None
         # Sigmond first: their rac-creds entries are left over from the WD box
         # the appliance replaced (same rule as the page's ssh links).
-        if not from_meta and (host_of(clients.get(name, {}))[0]
-                              or any(m in clients.get(name, {}) for m in SIGMOND_MARKERS)):
+        if not from_meta and is_appliance(clients.get(name, {})):
             account = SIGMOND_ACCOUNT
         elif not from_meta and c and c.get('account'):
             account = c['account']
-        saved = logins.get(str(rac), {}).get('vm') if rac is not None else None
-        if saved:
-            account = saved
+        ent = logins.get(str(rac), {}) if rac is not None else {}
+        if ent.get('vm'):
+            account = ent['vm']
         station = {
             'name': name,
             'rac': rac,
             'account': account,
             'ssh_port': ssh_port,
+            'system': system_of(clients.get(name, {}), ent),
             'legacy': name.endswith(' [legacy]'),
             'active': bool(stat.get(name, {}).get('active') or name in clients),
             'last_seen': stat.get(name, {}).get('last_seen'),
@@ -1179,7 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_login(self, reply):
         """POST /login rac=<n>&w=vm|host&u=<user>: the pencil beside an ssh
-        link.  Same guard as /forget: mesh tier (checked by the caller) plus
+        link; w=system&u=sigmond (or blank): the mark beside a name.  Same guard as /forget: mesh tier (checked by the caller) plus
         a custom header no cross-site form can send."""
         if self.headers.get('X-RAC-Login') != '1':
             return reply(403, 'forbidden: use the pencil on the page')
@@ -1193,8 +1252,10 @@ class Handler(BaseHTTPRequestHandler):
         rac = (q.get('rac') or [''])[0]
         which = (q.get('w') or [''])[0]
         user = (q.get('u') or [''])[0].strip()
-        if not rac.isdigit() or which not in ('vm', 'host'):
+        if not rac.isdigit() or which not in ('vm', 'host', 'system'):
             return reply(400, 'bad RAC or slot')
+        if which == 'system' and user not in ('', 'sigmond'):
+            return reply(400, 'not a system this page knows: %r' % user)
         if user and not _LOGIN_RE.match(user):
             return reply(400, 'not a valid login name: %r' % user)
         try:
