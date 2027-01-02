@@ -10,6 +10,11 @@ Simple design:
   4. If ALL queues successful -> delete source file
   5. Rsync workers check free space on destination, then sync with --remove-source-files
 
+v2.8.0 changes:
+  - The queued name starts with the login that uploaded the file:
+    `@<login>@<name as uploaded>`.  The servers store the login with the spots.
+  - relay_logins: logins of other gateways, whose `@<login>@` names are kept.
+
 v2.7.0 changes:
   - Receipts: one line per tarball verdict (queued or corrupt) in
     /home/<login>/receipts/YYYY-MM-DD.tsv, written before the original goes.
@@ -19,7 +24,7 @@ v2.6.5 changes:
   - Treat timeout/error as "unknown" and skip sync to be safe
 """
 
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 
 import sys as _sys
 if '--version' in _sys.argv:
@@ -29,6 +34,7 @@ if '--version' in _sys.argv:
 import argparse
 import fnmatch
 import json
+import re
 import sys
 import time
 import os
@@ -46,6 +52,10 @@ import logging
 DEFAULT_CONFIG = {
     'receipts_enabled': True,
     'receipt_retain_days': 14,
+    # Logins of OTHER GATEWAYS that forward station uploads to this one.  Their
+    # files already carry the station's `@<login>@`, which is kept.  List a
+    # login here only when that gateway runs reflector 2.8.0 or later.
+    'relay_logins': [],
     'incoming_pattern': '/home/*/uploads/*.tbz',
     'queue_base_dir': '/var/spool/wsprdaemon/reflector',
     'destinations': [],
@@ -499,6 +509,42 @@ def receipt_login(filepath: str, home_dir: Path = Path('/home')) -> Optional[str
     if len(rel.parts) == 3 and rel.parts[1] == 'uploads':
         return rel.parts[0]
     return None
+
+
+# ---------- who uploaded it: `@<login>@<name as uploaded>` ----------
+#
+# The login is known only here: it is the folder the file landed in, and sshd
+# let nobody else write there.  Everything inside the tar, and the tar's own
+# name, is the sender's claim.  So the login travels in the queued NAME, which
+# survives the hard link, rsync and sftp, and which a server too old to know
+# about it treats as any other .tbz.
+#
+# ⛔ ALWAYS ADD IT, even to a name that already starts with `@`.  Otherwise a
+# station could upload `@SOMEONE@x.tbz` and be stored as SOMEONE.  The server
+# reads the first login only.  The one exception is relay_logins.
+LOGIN_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+TAGGED_NAME_RE = re.compile(r'@[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}@.')
+# A file name may have 255 bytes.  The queue adds `.` and `.tmp`, sftp adds
+# `.part`, and the server makes a folder called `worker_<thread id>_<name>`.
+QUEUED_NAME_MAX = 200
+
+
+def queued_name(filename: str, login: Optional[str], relay_logins=()) -> str:
+    """The name a tarball gets in the queues, starting with who uploaded it.
+
+    A login that is unknown or has odd characters gives `@@<name>`, which the
+    server stores as "unknown" and never as the sender's own claim.
+    """
+    if login in relay_logins and TAGGED_NAME_RE.match(filename):
+        name = filename
+    else:
+        if not (login and LOGIN_RE.fullmatch(login)):
+            login = ''
+        name = f"@{login}@{filename}"
+    if len(os.fsencode(name)) > QUEUED_NAME_MAX:
+        digest = hashlib.sha256(os.fsencode(filename)).hexdigest()
+        name = f"@{name[1:].split('@', 1)[0]}@long-name-{digest}.tbz"
+    return name
 
 
 class ReceiptLog:
@@ -998,7 +1044,9 @@ class FileScanner(threading.Thread):
 
     def process_file(self, filepath: str):
         """Queue file to all destinations. Delete source only if ALL succeed."""
-        filename = os.path.basename(filepath)
+        filename = queued_name(os.path.basename(filepath),
+                               receipt_login(filepath, Path(self.config.get('receipts_home_dir') or '/home')),
+                               self.config.get('relay_logins') or ())
         source_dir = os.path.dirname(filepath)
         use_hardlink = self.check_hardlink_support(source_dir)
         
