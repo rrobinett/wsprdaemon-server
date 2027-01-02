@@ -14,7 +14,7 @@ from datetime import date, datetime
 
 from sigmondb.ingest import _callsign
 
-from .sources import (MODE_MIN_PARENT, MODES, SOURCES, Activity, DriftRow, WsprnetLag,
+from .sources import (MODE_MIN_PARENT, MODES, SOURCES, Activity, DriftRow, Health, WsprnetLag,
                       status_key, usual_share)
 
 MAP_KEYS = ("name", "grid6", "source", "reporter", "is_alias", "expect_add", "expect_drop")
@@ -41,6 +41,7 @@ class StationActivity:
     modes: dict[str, tuple[int, float]] = field(default_factory=dict)
     drift: DriftRow | None = None   # the station's latest drift row
     wsprnet: WsprnetLag | None = None   # its proxied WSPR spots against wspr.rx
+    health: Health | None = None    # what its heartbeat says of its instruments, time and uploads
 
 
 def _check_row(r) -> str | None:
@@ -162,6 +163,10 @@ def fold(activity: Activity, stations: list[Station]) -> dict[str, StationActivi
                     for t, n in h.items():
                         total[t] = total.get(t, 0) + n
                 sa.hourly[source] = total
+        # Under the station's own name, else a reporter id or alias of it: the map
+        # calls AC0G-SIGMA "AC0G-S".
+        for name in (st.name, *sorted(set().union(*st.reporters.values()))):
+            sa.health = sa.health or activity.health.get(status_key(name))
         # Several wspr_spots reporters: the one furthest behind speaks for the station.
         lags = [activity.wsprnet[n] for n in st.reporters.get("wspr_spots", ())
                 if n in activity.wsprnet]

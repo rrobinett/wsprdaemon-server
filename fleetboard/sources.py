@@ -74,6 +74,14 @@ DRIFT_WINDOW_DAYS = 30
 DRIFT_FUTURE_S = 600
 STATUS_TABLE = _SPEC["status"][0]
 
+# What the heartbeat says of the station itself (checks._health_findings).
+HEALTH_WINDOW_DAYS = 30     # an instrument that worked this recently is expected
+TIER_WINDOW_DAYS = 7
+GPS_TIERS = ("T4", "T5", "T6")      # time that a GPS clock reaches, by any route
+# The instruments judged.  A TS-1 that goes unheard shows in the tier; a KiwiSDR's
+# state is never known.
+INSTRUMENTS = ("rx888", "gpsdo", "magnetometer")
+
 
 def status_key(name: str) -> str:
     """The key a station's status rows and its fleet key share: a status row names
@@ -165,6 +173,41 @@ class StatusRow:
 
 
 @dataclass(frozen=True)
+class DeviceHealth:
+    """One instrument type at one station.  Times are naive UTC, the server's clock."""
+    first: datetime             # the first status row in the window that lists any device
+    last: datetime              # the newest one
+    last_ok: datetime | None    # the newest row with a working one of this type
+    last_bad: datetime | None   # the newest row that reads fault, bootloader or unlocked
+    last_lost: datetime | None  # the newest row that reads absent for one known to exist
+
+
+@dataclass(frozen=True)
+class TierHealth:
+    last: datetime              # the newest status row
+    last_gps: datetime | None   # the newest row on a GPS_TIERS tier
+    gps_share: float            # of the rows of TIER_WINDOW_DAYS
+    tier: str                   # the newest row's tier, "" for none
+
+
+@dataclass(frozen=True)
+class UploadHealth:
+    """One upload pipeline, over the last day."""
+    first: datetime
+    last: datetime
+    last_clear: datetime | None     # the newest row with nothing waiting to be retried
+    waiting: int                    # in the newest row
+    new_dead: int                   # dead letters gained over the day
+
+
+@dataclass
+class Health:
+    devices: dict[str, DeviceHealth] = field(default_factory=dict)    # type -> health
+    tier: TierHealth | None = None
+    uploads: dict[str, UploadHealth] = field(default_factory=dict)    # pipeline -> health
+
+
+@dataclass(frozen=True)
 class Activity:
     last_arrival: dict[Key, datetime] = field(default_factory=dict)
     days_active: dict[Key, frozenset[date]] = field(default_factory=dict)
@@ -176,6 +219,7 @@ class Activity:
     hosts: dict[str, HostReport] = field(default_factory=dict)  # station -> newest report
     wsprnet: dict[str, WsprnetLag] = field(default_factory=dict)  # wspr_spots reporter -> lag
     status: dict[str, StatusRow] = field(default_factory=dict)  # status_key -> newest row
+    health: dict[str, Health] = field(default_factory=dict)  # status_key -> what it reports
 
 
 def usual_share(activity: Activity, mode: str) -> float | None:
@@ -273,6 +317,50 @@ def queries(now: datetime) -> dict[str, str]:
         f"WHERE received_at > {_lit(now)} - INTERVAL {LAST_WINDOW_DAYS} DAY "
         f"AND time <= received_at + INTERVAL {DRIFT_FUTURE_S} SECOND "
         f"ORDER BY reporter_id, received_at DESC, time DESC LIMIT 1 BY reporter_id"
+    )
+    # The same guard against a wrong station clock; `time` prunes the partitions.
+    def status_rows(days: int) -> str:
+        return (f"FROM {STATUS_TABLE} "
+                f"WHERE received_at > {_lit(now)} - INTERVAL {days} DAY "
+                f"AND received_at <= {_lit(now)} "
+                f"AND time > {_lit(now)} - INTERVAL {days + 1} DAY "
+                f"AND time <= received_at + INTERVAL {DRIFT_FUTURE_S} SECOND")
+    state = "JSONExtractString(d, 'state')"
+    # "absent" alone says only that the software expects one: a station that never had
+    # a magnetometer reads the same.  A serial number, or the station's own word
+    # (detail.seen_before, sigmond v4.1), says that it was there.
+    known = ("(JSONExtractString(d, 'serial') != '' "
+             "OR JSONExtractBool(d, 'detail', 'seen_before'))")
+    out["status_devices"] = (
+        f"SELECT reporter_id AS reporter, JSONExtractString(d, 'type') AS kind, "
+        f"maxOrNullIf(received_at, {state} = 'ok'), "
+        f"maxOrNullIf(received_at, {state} IN ('fault', 'bootloader', 'unlocked')), "
+        f"maxOrNullIf(received_at, {state} = 'absent' AND {known}) "
+        f"FROM (SELECT reporter_id, received_at, "
+        f"arrayJoin(JSONExtractArrayRaw(devices_json)) AS d {status_rows(HEALTH_WINDOW_DAYS)}) "
+        f"GROUP BY reporter, kind"
+    )
+    # A row that lists no device (its reader failed) says nothing of them.
+    out["status_span"] = (
+        f"SELECT reporter_id AS reporter, min(received_at), max(received_at) "
+        f"{status_rows(HEALTH_WINDOW_DAYS)} AND JSONLength(devices_json) > 0 GROUP BY reporter"
+    )
+    tier = "JSONExtractString(timing_json, 'tier')"
+    gps = f"{tier} IN ({', '.join(repr(t) for t in GPS_TIERS)})"
+    out["status_tier"] = (
+        f"SELECT reporter_id AS reporter, max(received_at), maxOrNullIf(received_at, {gps}), "
+        f"countIf({gps}) / count(), argMax({tier}, (received_at, time)) "
+        f"{status_rows(TIER_WINDOW_DAYS)} GROUP BY reporter"
+    )
+    wait, dead = ("JSONExtractUInt(p.2, 'deliverable')", "JSONExtractUInt(p.2, 'dead_letters')")
+    out["status_uploads"] = (
+        f"SELECT reporter_id AS reporter, p.1 AS pipeline, min(received_at), max(received_at), "
+        f"maxOrNullIf(received_at, {wait} = 0), argMax({wait}, (received_at, time)), "
+        f"greatest(0, toInt64(argMax({dead}, (received_at, time))) "
+        f"- toInt64(argMin({dead}, (received_at, time)))) "
+        f"FROM (SELECT reporter_id, received_at, time, "
+        f"arrayJoin(JSONExtractKeysAndValuesRaw(uploads_json)) AS p {status_rows(1)}) "
+        f"WHERE p.1 != '_truncated' GROUP BY reporter, pipeline"
     )
     settled = f"{_lit(now)} - INTERVAL {WSPRNET_SETTLE_S} SECOND"
     recent = f"{_lit(now)} - INTERVAL {WSPRNET_WINDOW_HOURS} HOUR"
@@ -410,6 +498,7 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         status[status_key(rep)] = StatusRow(str(verdict or ""), str(reason or ""),
                                             _naive_utc(received))
     return Activity(
+        health=_health(results),
         drift=drift,
         hosts=hosts,
         last_arrival=last,
@@ -420,6 +509,30 @@ def parse(results: dict[str, list[tuple]], now: datetime | None = None) -> Activ
         modes=modes,
         status=status,
     )
+
+
+def _opt(t: datetime | None) -> datetime | None:
+    return None if t is None else _naive_utc(t)
+
+
+def _health(results: dict) -> dict[str, Health]:
+    out: dict[str, Health] = {}
+    spans = {status_key(rep): (_naive_utc(a), _naive_utc(b))
+             for rep, a, b in results.get("status_span", []) if rep}
+    for rep, kind, ok, bad, lost in results.get("status_devices", []):
+        key = status_key(rep or "")
+        if kind in INSTRUMENTS and key in spans:
+            out.setdefault(key, Health()).devices[kind] = DeviceHealth(
+                *spans[key], _opt(ok), _opt(bad), _opt(lost))
+    for rep, last, last_gps, share, tier in results.get("status_tier", []):
+        if rep:
+            out.setdefault(status_key(rep), Health()).tier = TierHealth(
+                _naive_utc(last), _opt(last_gps), float(share), str(tier or ""))
+    for rep, pipe, first, last, clear, waiting, dead in results.get("status_uploads", []):
+        if rep and pipe:
+            out.setdefault(status_key(rep), Health()).uploads[pipe] = UploadHealth(
+                _naive_utc(first), _naive_utc(last), _opt(clear), int(waiting), int(dead))
+    return out
 
 
 def fetch(client, now: datetime) -> Activity:

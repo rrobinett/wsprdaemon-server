@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 
 CLEAR_AFTER = 3
 LIVE = ("open", "acknowledged")
-_HOURLY_CHECKS = ("off_air", "client_quiet")
+_HOURLY_CHECKS = ("off_air", "no_data", "client_quiet")
 
 
 @dataclass

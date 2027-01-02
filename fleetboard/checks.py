@@ -35,18 +35,33 @@ A client's modes (FT4 beside FT8, FST4W beside WSPR) raise activity_low too, so
 a mode that dies under a healthy total still shows.  A mode is judged against
 the other reporters' share of it on the same day (sources.MODES says why).
 
+The heartbeat (sigmondb.station_status) raises four more, each a condition of the
+station rather than of one client:
+- instrument_down: no working RX888, GPSDO or magnetometer for DOWN_MIN_S at a
+  station that had one.  UACNJ's heartbeat named its RX888 absent for a week of
+  December 2026, and the board held no alarm for it;
+- timing_low: a station that usually runs on GPS time has not for TIMING_LOW_S.
+  One that never does (no GPS clock) raises nothing;
+- uploads_stuck: a pipeline has had something to retry for UPLOADS_STUCK_S, or has
+  given up on something within the day;
+- no_data: the heartbeat arrives and no data does.  The heartbeat counts as an
+  arrival, so without this check it would keep off_air from ever firing.  A lost
+  RX888 explains missing data, so it stands alone.
+A heartbeat that stops proves nothing mended: a live alarm of these checks holds.
+
 Long silence must not read as health.  A live alarm keeps its subject
 expected, and keeps a quiet source quiet after its baseline has aged out,
 until a row arrives; a station with a live off_air alarm is judged, never grey.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
-from .sources import BASELINE_DAYS, MODES, USUAL_SOURCES
+from .sources import BASELINE_DAYS, MODES, USUAL_SOURCES, DeviceHealth
 from .stations import Station, StationActivity
 
 OFF_AIR_MIN_S = 1800
@@ -71,6 +86,13 @@ INGEST_MIN_STATIONS = 4
 
 INGEST_STATION = "wd30"
 
+HEALTH_CHECKS = ("instrument_down", "timing_low", "uploads_stuck", "no_data")
+HEALTH_STALE_S = 1800       # an older heartbeat says nothing of the present
+DOWN_MIN_S = 1800           # a re-enumeration or a radiod restart takes minutes
+TIMING_LOW_S = 3600
+TIMING_USUAL_SHARE = 0.5    # of the week's heartbeats on GPS time
+UPLOADS_STUCK_S = 6 * 3600
+
 # A station lags wsprnet with at least this many pending spots: a lone spot
 # wsprnet refused must not raise an alarm.
 WSPRNET_MIN_PENDING = 10
@@ -84,7 +106,7 @@ TEST_ENDED = "temporary test ended"
 @dataclass(frozen=True)
 class Finding:
     station: str
-    check: str      # off_air | client_quiet | never_started | activity_low | ingest_stalled | wsprnet_lag | drift_fault | test_restore
+    check: str      # off_air | client_quiet | never_started | activity_low | ingest_stalled | wsprnet_lag | drift_fault | test_restore | HEALTH_CHECKS
     subject: str    # source name, or ""
     numbers: dict   # the inputs the verdict used; JSON-serialisable
 
@@ -373,7 +395,16 @@ def evaluate(stations: list[Station], acts: dict[str, StationActivity], now: dat
             if not stalled:
                 out.append(off[st.name])
             continue
-        live_quiet = {subj for check, subj in live.get(st.name, ()) if check == "client_quiet"}
+        own = live.get(st.name, set())
+        health = _health_findings(st, sa, now, own)
+        out += health
+        mute = _no_data(st, sa, now, expected)
+        if mute:
+            # One cause, one alarm: not a quiet client for each source as well.
+            if not any(f.check == "instrument_down" and f.subject == "rx888" for f in health):
+                out.append(mute)
+            continue
+        live_quiet = {subj for check, subj in own if check == "client_quiet"}
         out += _source_findings(st, sa, now, alarm_hours.get(st.name, set()), expected, live_quiet)
     for st in stations:
         out += _drift_findings(st, acts.get(st.name) or StationActivity(), now)
@@ -382,6 +413,86 @@ def evaluate(stations: list[Station], acts: dict[str, StationActivity], now: dat
         out.append(Finding(INGEST_STATION, "ingest_stalled", "",
                            {"n_silent": len(off), "n_with_history": len(with_history),
                             "silent": sorted(off)}))
+    return out
+
+
+def _no_data(station: Station, sa: StationActivity, now: datetime,
+             expected: set[str]) -> Finding | None:
+    """off_air's rule over the data alone, for a station whose heartbeat arrives."""
+    if "status" not in sa.last_arrival:
+        return None
+    data = StationActivity(
+        last_arrival={s: t for s, t in sa.last_arrival.items() if s != "status"},
+        usual_gap_s={s: g for s, g in sa.usual_gap_s.items() if s != "status"})
+    if not data.last_arrival:
+        return None             # it has sent none within the window: nothing to miss
+    f = _off_air(station, data, now, expected - {"status"})
+    return None if f is None else Finding(station.name, "no_data", "", f.numbers)
+
+
+_PIPELINE = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+
+
+def _pipeline_subject(name: str) -> str:
+    """A pipeline's name as an alarm subject, which the public board prints.  One that
+    is not plain (an old pipeline named for a host) becomes an opaque id."""
+    if _PIPELINE.fullmatch(name):
+        return name
+    return "pipeline-" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def _device_state(d: DeviceHealth) -> str | None:
+    """What is wrong with an instrument that has not worked for DOWN_MIN_S: "fault",
+    "absent" or "gone" (it worked, and the heartbeat no longer says anything of it).
+    None while it works, and for one never known to have worked."""
+    if (d.last - (d.last_ok or d.first)).total_seconds() < DOWN_MIN_S:
+        return None
+    # The newest word wins; both are read from the same rows.
+    recent = [(t, s) for t, s in ((d.last_bad, "fault"), (d.last_lost, "absent")) if t is not None
+              and (d.last - t).total_seconds() < DOWN_MIN_S]
+    if recent:
+        return max(recent)[1]
+    return None if d.last_ok is None else "gone"
+
+
+def _health_findings(station: Station, sa: StationActivity, now: datetime,
+                     live: set[tuple[str, str]]) -> list[Finding]:
+    h, out = sa.health, []
+    fresh_checks = set()    # (check, subject) the heartbeat could judge this run
+
+    def fresh(t: datetime) -> bool:
+        return (now - t).total_seconds() <= HEALTH_STALE_S
+
+    def add(check: str, subject: str, numbers: dict):
+        out.append(Finding(station.name, check, subject, numbers))
+
+    if h is not None:
+        for kind, d in sorted(h.devices.items()):
+            if not fresh(d.last):
+                continue
+            fresh_checks.add(("instrument_down", kind))
+            state = _device_state(d)
+            if state:
+                add("instrument_down", kind, {"state": state, "last_ok_utc": _unix(d.last_ok)})
+        t = h.tier
+        if t is not None and fresh(t.last):
+            fresh_checks.add(("timing_low", ""))
+            low = t.last_gps is None or (t.last - t.last_gps).total_seconds() >= TIMING_LOW_S
+            # A live alarm outlasts the week that would make low time look usual.
+            if low and (t.gps_share >= TIMING_USUAL_SHARE or ("timing_low", "") in live):
+                add("timing_low", "", {"tier": t.tier if re.fullmatch(r"T\d", t.tier) else "none",
+                                       "last_gps_utc": _unix(t.last_gps)})
+        for name, u in sorted(h.uploads.items()):
+            subject = _pipeline_subject(name)
+            if not fresh(u.last):
+                continue
+            fresh_checks.add(("uploads_stuck", subject))
+            stuck = u.waiting > 0 and (u.last - (u.last_clear or u.first)).total_seconds() >= UPLOADS_STUCK_S
+            if stuck or u.new_dead > 0:
+                add("uploads_stuck", subject, {"waiting": u.waiting, "new_dead": u.new_dead})
+    for check, subject in sorted(live):
+        if check in HEALTH_CHECKS and check != "no_data" and (check, subject) not in fresh_checks:
+            add(check, subject, {"held_by_alarm": True})
     return out
 
 

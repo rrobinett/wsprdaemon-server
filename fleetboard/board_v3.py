@@ -31,7 +31,7 @@ from .actions import actions as station_actions
 from .alarms import LIVE
 from .alias import alias
 from .board import _public_alarm, _unix
-from .checks import DRIFT_STALE_S, INGEST_STATION
+from .checks import DRIFT_STALE_S, HEALTH_CHECKS, INGEST_STATION
 from .release import version_state
 from sigmondb.status_shape import public_reason, public_verdict
 
@@ -65,7 +65,7 @@ SCHEMAS_V3 = {
 }
 
 _SEVERITY = {"off": 3, "warn": 2, "ok": 1, "grey": 0}
-_STATION_CHECKS = ("drift_fault", "test_restore")
+_STATION_CHECKS = ("drift_fault", "test_restore", *HEALTH_CHECKS)
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_-]*")
 _RELEASE = re.compile(r"v\d+(\.\d+){1,3}")
 _BASELINES = ("blessed", "candidate", "none")
